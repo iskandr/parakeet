@@ -197,6 +197,33 @@ jobs:
             parakeet-c-v1-${{ runner.os }}-${{ steps.hw.outputs.key }}-
       - run: python -m pytest -q tests/test_atomistic_inputs.py tests/test_ragged_ecosystem.py
 
+  alignment:
+    name: alignment (pysam + pyarrow)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Install Parakeet, pysam, and PyArrow
+        run: python -m pip install -e ".[dev]" pysam "pyarrow>=20"
+      - name: Configure compiled cache
+        id: hw
+        if: github.event_name == 'pull_request'
+        run: python tools/ci_cache.py key --github-output --cache-dir "${{ runner.temp }}/parakeet-cache"
+      - name: Restore compiled test cache
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/parakeet-cache
+          key: parakeet-c-v1-${{ runner.os }}-${{ steps.hw.outputs.key }}-${{ github.sha }}
+          restore-keys: |
+            parakeet-c-v1-${{ runner.os }}-${{ steps.hw.outputs.key }}-
+      - name: Run alignment adapter tests
+        run: python -m pytest -v tests/test_alignment_columns.py
+
   cuda-static:
     name: cuda-static (NVRTC + ptxas sm_80/sm_90a/sm_100a)
     runs-on: ubuntu-latest
