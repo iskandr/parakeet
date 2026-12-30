@@ -617,3 +617,39 @@ def test_record_array_multidim_boolean_mask_and_surplus_domain_indices():
     _ = r[mask, 0]
   with pytest.raises(IndexError):
     _ = r[0, 1, :]
+
+
+@pytest.mark.parametrize("width", [2, 3])
+@pytest.mark.parametrize("separator", [(), (Ellipsis,), (None,)])
+def test_record_array_zero_width_ellipsis_index_order_828(width, separator):
+  """#828: RecordArray preserves NumPy advanced-index axis order when an ellipsis spans zero axes."""
+  a = np.zeros((2, 3, 4), dtype=[("x", "i8"), ("z", "f8", (2,))])
+  a["x"] = np.arange(a.size).reshape(a.shape)
+  a["z"] = np.stack((a["x"], -a["x"]), axis=-1)
+  records = par.RecordArray.from_structured(a)
+  idx = (slice(None), np.arange(width), *separator, np.arange(width) + 1)
+  expected = a[idx]
+  got = records[idx]
+  assert isinstance(got, par.RecordArray)
+  assert got.shape == expected.shape
+  for field in ("x", "z"):
+    np.testing.assert_array_equal(got[field], expected[field], strict=True)
+
+
+@pytest.mark.parametrize("offsets, size", [([0, 8], 16), ([0, 0], 9), ([1, 1], 9)])
+def test_overlapping_mixed_dtype_structured_fields_831(offsets, size):
+  """#831: Overlapping structured fields with different dtypes observe live written bytes inside JIT."""
+
+  @par.jit(backend="c")
+  def write_and_read(a, b, value):
+    a["val"][1] = value
+    return b["r"][1]
+
+  dt = np.dtype({"names": ["val", "r"], "formats": ["f8", "u8"], "offsets": offsets, "itemsize": size})
+  actual = np.zeros(3, dtype=dt)
+  expected = np.zeros(3, dtype=dt)
+  for value in (42.0, 3.25):
+    expected["val"][1] = value
+    seen = write_and_read(actual, actual.view(), value)
+    assert int(seen) == int(expected["r"][1])
+    assert actual.tobytes() == expected.tobytes()

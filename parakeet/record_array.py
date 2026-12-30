@@ -18,8 +18,8 @@ from __future__ import annotations
 
 import math
 from collections import namedtuple
+from dataclasses import dataclass, is_dataclass
 from dataclasses import fields as dataclass_fields
-from dataclasses import is_dataclass
 from typing import Any
 
 import numpy as np
@@ -79,72 +79,138 @@ def _normalize_field_buffer(v: Any) -> Any:
   return np.asarray(v)
 
 
-def _consumed_domain_axes(item: Any) -> int:
-  """Number of leading RecordArray domain axes consumed by a single index item."""
-  if item is None or item is Ellipsis or isinstance(item, (bool, np.bool_)):
-    return 0
+@dataclass(frozen=True)
+class _DomainIndexInfo:
+  """Validated domain-index metadata kept separate from the raw NumPy index tokens."""
+
+  items: tuple[Any, ...]
+  explicit_axes: int
+  has_ellipsis: bool
+  is_scalar: bool
+  result_rank: int
+  is_trivial_full_slice: bool
+
+
+def _classify_index_token(item: Any) -> tuple[int, str, int]:
+  """Return ``(consumed_domain_axes, kind, adv_rank)`` for a single index token."""
+  if item is None:
+    return (0, "newaxis", 0)
+  if item is Ellipsis:
+    return (0, "ellipsis", 0)
+  if isinstance(item, (bool, np.bool_)):
+    return (0, "adv_bool", 1)
+  if isinstance(item, slice):
+    return (1, "slice", 0)
+  if isinstance(item, (int, np.integer)):
+    return (1, "scalar_int", 0)
   if isinstance(item, np.ndarray):
-    return item.ndim if item.dtype == np.bool_ else 1
-  if isinstance(item, list):
+    if item.dtype == np.bool_:
+      return (item.ndim, "adv_bool", 1)
+    if item.ndim == 0 and np.issubdtype(item.dtype, np.integer):
+      return (1, "scalar_int_arr", 0)
+    return (1, "adv_int", item.ndim)
+  if _is_device_array(item):
+    dt = np.dtype(item.dtype)
+    if dt == np.bool_:
+      return (item.ndim, "adv_bool", 1)
+    if item.ndim == 0 and np.issubdtype(dt, np.integer):
+      return (1, "scalar_int_arr", 0)
+    return (1, "adv_int", item.ndim)
+  if isinstance(item, (list, tuple)) or hasattr(item, "__array__"):
     arr = np.asarray(item)
-    return arr.ndim if arr.dtype == np.bool_ else 1
-  return 1
+    if arr.dtype == np.bool_:
+      return (arr.ndim, "adv_bool", 1)
+    if arr.ndim == 0 and np.issubdtype(arr.dtype, np.integer):
+      return (1, "scalar_int_arr", 0)
+    return (1, "adv_int", arr.ndim)
+  if hasattr(item, "__index__"):
+    return (1, "scalar_int", 0)
+  return (1, "other", 0)
 
 
-def _expand_domain_index(index: Any, ndim: int) -> tuple[Any, ...]:
-  """Normalize ``index`` strictly against domain rank ``ndim``.
+def _analyze_domain_index(index: Any, ndim: int) -> _DomainIndexInfo:
+  """Validate domain axis consumption and compute result rank while preserving raw tokens.
 
-  Accounts for multidimensional boolean masks, ``Ellipsis``, and ``None``
-  (``np.newaxis``), rejects surplus domain indices, and pads trailing omitted
-  domain axes with ``slice(None)`` so extra indices never spill into subarray
-  field dimensions.
+  Keeping the original tokens intact ensures an explicit ``Ellipsis`` remains a
+  separator between advanced indices even when it spans zero domain axes.
   """
   items = index if isinstance(index, tuple) else (index,)
   n_ell = sum(1 for x in items if x is Ellipsis)
   if n_ell > 1:
     raise IndexError("an index can only have a single ellipsis ('...')")
-  explicit = sum(_consumed_domain_axes(x) for x in items if x is not Ellipsis)
+
+  explicit = 0
+  n_newaxis = 0
+  n_slices = 0
+  adv_rank = 0
+  all_scalar_int = True
+  all_trivial = True
+  for x in items:
+    consumed, kind, ar = _classify_index_token(x)
+    explicit += consumed
+    if kind == "newaxis":
+      n_newaxis += 1
+      all_scalar_int = False
+      all_trivial = False
+    elif kind == "ellipsis":
+      all_scalar_int = False
+    elif kind == "slice":
+      n_slices += 1
+      all_scalar_int = False
+      if x != slice(None):
+        all_trivial = False
+    elif kind in ("scalar_int", "scalar_int_arr"):
+      all_trivial = False
+    elif kind in ("adv_bool", "adv_int"):
+      if ar > adv_rank:
+        adv_rank = ar
+      all_scalar_int = False
+      all_trivial = False
+    else:
+      all_scalar_int = False
+      all_trivial = False
+
   if explicit > ndim:
     raise IndexError(f"too many indices for RecordArray: domain is {ndim}-dimensional, but {explicit} were indexed")
-  if n_ell == 1:
-    fill = ndim - explicit
-    expanded: list[Any] = []
-    for x in items:
-      if x is Ellipsis:
-        expanded.extend([slice(None)] * fill)
-      else:
-        expanded.append(x)
-    return tuple(expanded)
-  if explicit < ndim:
-    return (*items, *(slice(None) for _ in range(ndim - explicit)))
+
+  fill = ndim - explicit
+  result_rank = n_newaxis + n_slices + fill + adv_rank
+  is_scalar = (n_ell == 0) and (explicit == ndim) and all_scalar_int
+  is_trivial_full_slice = (not is_scalar) and all_trivial
+  return _DomainIndexInfo(
+    items=items,
+    explicit_axes=explicit,
+    has_ellipsis=n_ell == 1,
+    is_scalar=is_scalar,
+    result_rank=result_rank,
+    is_trivial_full_slice=is_trivial_full_slice,
+  )
+
+
+def _field_index_tuple(items: tuple[Any, ...], sub_rank: int) -> tuple[Any, ...]:
+  """Append full slices strictly for trailing subarray payload axes."""
+  if sub_rank > 0:
+    return (*items, *(slice(None) for _ in range(sub_rank)))
   return items
 
 
-def _is_scalar_domain_index(items: tuple[Any, ...], ndim: int) -> bool:
-  if len(items) != ndim:
-    return False
-  return all(isinstance(x, (int, np.integer)) and not isinstance(x, bool) for x in items)
-
-
-def _index_field(v: Any, items: tuple[Any, ...], domain_ndim: int, *, scalar: bool) -> Any:
+def _index_field(v: Any, info: _DomainIndexInfo, domain_ndim: int) -> Any:
+  sub_rank = max(0, v.ndim - domain_ndim)
   if _is_record_array(v):
-    idx_arg = items[0] if len(items) == 1 else items
-    return v[idx_arg]
+    if info.is_trivial_full_slice:
+      return v
+    return v[_field_index_tuple(info.items, sub_rank)]
   if _is_device_array(v):
-    # Keep DeviceArray untouched for a trivial full slice `[:]` or `[..., :]`
-    if not scalar and all(isinstance(x, slice) and x == slice(None) for x in items):
+    # Keep DeviceArray untouched for a trivial full slice `[:]`, `[...]`, or `[..., :]`
+    if info.is_trivial_full_slice:
       return v
     arr = v.sync_host()
   else:
     arr = v
-  # Preserve trailing subarray axes strictly from (arr.ndim - domain_ndim),
-  # never from (arr.ndim - len(items)), since boolean masks consume multiple axes
-  # and None/newaxis consumes zero axes.
-  sub_rank = max(0, arr.ndim - domain_ndim)
-  full_items = (*items, *(slice(None) for _ in range(sub_rank))) if sub_rank > 0 else items
-  idx_arg = full_items[0] if len(full_items) == 1 else full_items
-  res = arr[idx_arg]
-  if scalar and sub_rank == 0 and isinstance(res, np.ndarray) and res.ndim == 0:
+  # Preserve trailing subarray axes strictly from (arr.ndim - domain_ndim) while
+  # keeping the original domain tokens (including zero-width Ellipsis) intact.
+  res = arr[_field_index_tuple(info.items, sub_rank)]
+  if info.is_scalar and sub_rank == 0 and isinstance(res, np.ndarray) and res.ndim == 0:
     return res[()]
   return res
 
@@ -298,6 +364,8 @@ class RecordArray:
       col = arr[name]
       if col.dtype.names is not None:
         field_bufs[name] = cls.from_structured(col)
+      elif col.ndim == 0:
+        field_bufs[name] = np.array(col, copy=True)
       else:
         field_bufs[name] = np.ascontiguousarray(col)
     return cls(target_cls, field_bufs, shape=tuple(int(d) for d in arr.shape), dtype=dt, _validate=False)
@@ -418,19 +486,13 @@ class RecordArray:
         raise KeyError(f"RecordArray({self._cls.__name__}) has no field {index!r}")
       return self._fields[index]
     ndim = len(self._shape)
-    items = _expand_domain_index(index, ndim)
-    if _is_scalar_domain_index(items, ndim):
-      vals = tuple(_index_field(self._fields[name], items, ndim, scalar=True) for name in self._names)
+    info = _analyze_domain_index(index, ndim)
+    if info.is_scalar:
+      vals = tuple(_index_field(self._fields[name], info, ndim) for name in self._names)
       return Record(self._cls, self._names).build(vals)
-    sliced_fields = {name: _index_field(self._fields[name], items, ndim, scalar=False) for name in self._names}
-    first_orig = self._fields[self._names[0]]
+    sliced_fields = {name: _index_field(self._fields[name], info, ndim) for name in self._names}
     first_sliced = sliced_fields[self._names[0]]
-    sub_rank = first_orig.ndim - ndim
-    new_rank = first_sliced.ndim - sub_rank
-    if new_rank <= 0:
-      vals = tuple(sliced_fields[name] for name in self._names)
-      return Record(self._cls, self._names).build(vals)
-    new_shape = tuple(int(d) for d in first_sliced.shape[:new_rank])
+    new_shape = tuple(int(d) for d in first_sliced.shape[: info.result_rank])
     return RecordArray(self._cls, sliced_fields, shape=new_shape, dtype=self._dtype, _validate=False)
 
   def __repr__(self) -> str:
