@@ -590,3 +590,107 @@ def test_modular_subfn_sliced_view_ad_exact_gradient():
   with par.options(skip_transforms=("modular subfunctions", "block outlining")):
     g_ref = par.grad(chain_loss)(x)
   np.testing.assert_allclose(g_mod, g_ref, rtol=1e-10, atol=1e-10)
+
+
+def test_modular_subfn_module_closure_and_vjp_apply_parity():
+  """Repeated module-like blocks closing over a Python module (e.g. torch/F) under
+  _vjp_apply_staged (torch_op pullback) modularize cleanly into O(1) fwd+bwd subfunctions."""
+  import math
+  from dataclasses import dataclass
+
+  from parakeet.lib.adverbs import _vjp_apply_staged
+
+  @par.record
+  @dataclass
+  class _WrapTensor:
+    values: object
+
+    def __matmul__(self, other):
+      return _WrapTensor(self.values @ other.values)
+
+    def __add__(self, other):
+      return _WrapTensor(self.values + (other.values if isinstance(other, _WrapTensor) else other))
+
+    def reshape(self, *s):
+      return _WrapTensor(self.values.reshape(s))
+
+    def transpose(self, d0, d1):
+      return _WrapTensor(np.swapaxes(self.values, d0, d1))
+
+  m_ref = math
+
+  def block(x, wq, wk, wv, wo):
+    _ = m_ref
+    b, t, c = x.values.shape
+    d = c // 2
+    q = (x @ wq).reshape(b, t, 2, d).transpose(1, 2).values
+    k = (x @ wk).reshape(b, t, 2, d).transpose(1, 2).values
+    v = (x @ wv).reshape(b, t, 2, d).transpose(1, 2).values
+    sc = np.float32(d**-0.5)
+    s = np.matmul(q, np.swapaxes(k, -1, -2)) * sc
+    pk = np.max(s, axis=-1, keepdims=True)
+    e = np.exp(s - pk)
+    ctx = np.matmul(e / np.sum(e, axis=-1, keepdims=True), v)
+    out = np.ascontiguousarray(np.swapaxes(ctx, 1, 2)).reshape((b, t, c))
+    return _WrapTensor(x.values + out @ wo.values)
+
+  def net(blks, x):
+    h = x
+    for wq, wk, wv, wo in blks:
+      h = block(h, wq, wk, wv, wo)
+    return np.sum(h.values * h.values)
+
+  @par.jit
+  def pb(inputs, ct):
+    _, grads = _vjp_apply_staged(net, inputs, ct)
+    return grads
+
+  rng = np.random.default_rng(101)
+  b, t, c = 2, 8, 16
+  blks = tuple(
+    tuple(_WrapTensor(rng.normal(scale=0.1, size=(c, c)).astype(np.float32)) for _ in range(4)) for _ in range(2)
+  )
+  x = _WrapTensor(rng.normal(scale=0.1, size=(b, t, c)).astype(np.float32))
+
+  g_mod = pb((blks, x), np.float32(1.0))
+  with par.options(skip_transforms=("modular subfunctions", "block outlining")):
+    g_ref = pb((blks, x), np.float32(1.0))
+  for a, b_arr in zip(par.tree_leaves(g_mod), par.tree_leaves(g_ref)):
+    np.testing.assert_allclose(np.asarray(a), np.asarray(b_arr), rtol=1e-4, atol=1e-5)
+  assert len(pb.specializations[0].function.subfunctions) == 2
+
+
+def test_single_call_compact_modular_subfn_inlined_for_groupby_fusion():
+  """Distinct static aggregations in GroupBy.agg produce single-call compact modular
+  subfunctions that must inline in boundary_peel so sibling scatter fusion stays intact."""
+  import parakeet.pandas as ppd
+
+  @par.jit
+  def gb_agg(df):
+    kept = df[df["active"]]
+    gb = kept.groupby("dept", 64)
+    return gb.agg(
+      {
+        "total": ("salary", "sum"),
+        "avg": ("salary", "mean"),
+        "sd": ("salary", "std"),
+        "n": ("salary", "count"),
+      }
+    )
+
+  rng = np.random.default_rng(5)
+  n = 1024
+  df = ppd.DataFrame.from_dict(
+    {
+      "dept": rng.integers(0, 64, size=n, dtype=np.int64),
+      "salary": rng.standard_normal(n),
+      "active": rng.random(n) > 0.3,
+    }
+  )
+  spec = gb_agg.specialize(df)
+  assert not any(sf.name.startswith("mod__dispatch_agg_memo") for sf in spec.function.subfunctions)
+  out_opt = gb_agg(df)
+  with par.options(skip_transforms=("modular subfunctions",)):
+    out_ref = gb_agg(df)
+  for col in ("total", "avg", "sd", "n"):
+    np.testing.assert_allclose(out_opt[col].values, out_ref[col].values, equal_nan=True, rtol=1e-11, atol=1e-11)

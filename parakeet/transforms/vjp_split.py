@@ -32,12 +32,14 @@ from ..ndtypes import BufType, ScalarType
 from ..ssa import frontend_ad as _fad
 from ..ssa.autodiff import ssa_vjp
 from ..ssa.bufferize import bufferize_ssa_to_ir
+from ..syntax import clone as _clone
 from ..syntax import ir
 from ..syntax.ir import (
   Alloc,
   ArrayParam,
   ArrayResult,
   Assign,
+  CallSub,
   Cast,
   Const,
   Expr,
@@ -59,8 +61,9 @@ from ..syntax.ir import (
   Store,
   Var,
 )
-from ..syntax.ops import ONE, ZERO, I, cmp
+from ..syntax.ops import ONE, ZERO, I, cmp, iprod
 from ..syntax.values import ArrayVal, PyFunc, Undefined
+from . import boundary_peel as _boundary_peel
 from . import pipeline as _pipeline
 from .ad_builders import zero_like_leaf, zero_like_tree
 
@@ -244,7 +247,7 @@ def _collect_defined_uids(stmts: list[Stmt]) -> set[int]:
   return out
 
 
-def _collect_written_buf_uids(stmts: list[Stmt]) -> set[int]:
+def _collect_written_buf_uids(stmts: list[Stmt], subfunctions: list[Function] | tuple[Function, ...] = ()) -> set[int]:
   written: set[int] = set()
   for s in ir.walk_stmts(stmts):
     if isinstance(s, Store):
@@ -255,6 +258,12 @@ def _collect_written_buf_uids(stmts: list[Stmt]) -> set[int]:
     elif isinstance(s, IndexTile) and s.monoidal_tile is not None:
       for b in s.monoidal_tile.out_bufs.values():
         written.add(b.uid)
+    elif isinstance(s, CallSub) and 0 <= s.sub_idx < len(subfunctions):
+      sub_fn = subfunctions[s.sub_idx]
+      sub_written = _collect_written_buf_uids(sub_fn.body, sub_fn.subfunctions)
+      for p, a in zip(sub_fn.params, s.args):
+        if isinstance(p, Var) and isinstance(p.type, BufType) and p.uid in sub_written and isinstance(a, Var):
+          written.add(a.uid)
     elif isinstance(s, Assign) and isinstance(s.value, RtCall) and not s.value.pure:
       if s.value.name == "gemm" and len(s.value.args) > 1:
         out_arg = s.value.args[1]
@@ -281,6 +290,10 @@ def _collect_alloc_buf_uids(stmts: list[Stmt]) -> set[int]:
     elif isinstance(s, IndexTile):
       for st in s.stages:
         out.add(st.buf.uid)
+    elif isinstance(s, CallSub):
+      for ov in s.outs:
+        if isinstance(ov.type, BufType):
+          out.add(ov.uid)
   return out
 
 
@@ -593,6 +606,7 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
   # Map top-level definitions in entry_block + fwd_raw for dependency tracing.
   top_assigns: dict[int, tuple[int, Assign]] = {}
   top_allocs: dict[int, Alloc] = {}
+  top_buf_counts: dict[int, Expr] = {}
   all_allocs: dict[int, Alloc] = {}
   released_in_fwd: set[int] = set()
   all_fwd_prefix = el.entry_block + fwd_raw
@@ -605,6 +619,21 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
         top_assigns[st.var.uid] = (order_i, st)
     elif isinstance(st, Alloc):
       top_allocs[st.var.uid] = st
+      top_buf_counts[st.var.uid] = st.count
+    elif isinstance(st, CallSub) and 0 <= st.sub_idx < len(el.subfunctions):
+      sub_fn = el.subfunctions[st.sub_idx]
+      sub_abi = getattr(sub_fn, "_sub_abi", None)
+      if sub_abi is not None:
+        sub_subst: dict[int, Expr] = {
+          p.uid: a for p, a in zip(sub_fn.params, st.args) if isinstance(p, Var) and not isinstance(p.type, BufType)
+        }
+        for sr, co in zip(sub_fn.results, st.outs):
+          if isinstance(sr, Var) and not isinstance(sr.type, BufType):
+            sub_subst[sr.uid] = co
+        for k, ov in enumerate(st.outs):
+          if isinstance(ov.type, BufType) and k in sub_abi.buf_results:
+            shp_exprs = tuple(_clone.subst_expr(d, sub_subst) for d in sub_abi.buf_results[k][1])
+            top_buf_counts[ov.uid] = iprod(shp_exprs) if shp_exprs else ONE
 
   def _collect_if_allocs(stmts: list[Stmt]) -> None:
     for st in stmts:
@@ -626,7 +655,7 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
   ct_param_uids = _param_var_uids(ct_params)
   bwd_def_uids = _collect_defined_uids(bwd_body)
   bwd_used = _collect_used_vars(bwd_body, bwd_results)
-  bwd_written_bufs = _collect_written_buf_uids(bwd_body)
+  bwd_written_bufs = _collect_written_buf_uids(bwd_body, el.subfunctions)
 
   # Identify all variables used in backward that come from forward (not params, not defined in bwd).
   need_from_fwd = {
@@ -642,9 +671,8 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
   # Check whether any output buffer is already an exact full-span contiguous buffer we can reuse.
   out_buf_map: dict[int, int] = {}
   for o_idx, c_out in enumerate(concrete_outs):
-    alloc = top_allocs.get(c_out.buf.uid)
     if (
-      alloc is not None
+      c_out.buf.uid in top_buf_counts
       and c_out.contig
       and isinstance(c_out.offset, Const)
       and int(c_out.offset.value) == 0
@@ -707,7 +735,7 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
   for uid in sorted(need_from_fwd):
     v = need_from_fwd[uid]
     if isinstance(v.type, BufType):
-      if uid in top_allocs:
+      if uid in top_buf_counts:
         # Verify the buffer is owned by fn_scope (not freed early by a nested ReleaseScope).
         if uid not in orig_owned_uids or uid in released_in_fwd:
           return None
@@ -807,7 +835,7 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
       rb_shape = tuple(Var(f"res{bi}_n{k}", I) for k in range(c_out.rank))
       saved_buf_params.append(ArrayParam(bv, rb_off, rb_shape, None))
     else:
-      res_count: Expr = top_allocs[bv.uid].count if bv.uid in top_allocs else if_phi_len_vars[bv.uid]
+      res_count: Expr = top_buf_counts[bv.uid] if bv.uid in top_buf_counts else if_phi_len_vars[bv.uid]
       res_sources.append(("res", res_idx))
       res_idx += 1
       fwd_body.append(Incref(bv))
@@ -848,6 +876,7 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
     src.location(),
     dim_facts=dict(el.dim_facts),
     dim_samples=dict(el.dim_samples),
+    subfunctions=list(el.subfunctions),
   )
   bwd_fn = Function(
     _sanitize(primal.__name__) + "_vjp_bwd",
@@ -858,7 +887,17 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
     src.location(),
     dim_facts=dict(el.dim_facts),
     dim_samples=dict(el.dim_samples),
+    subfunctions=list(el.subfunctions),
   )
+  if el.subfunctions:
+    _boundary_peel._compact_unused_subfunctions(fwd_fn)
+    _boundary_peel._compact_unused_subfunctions(bwd_fn)
+    # If any inert subfunction is shared by both fwd_fn and bwd_fn, clone bwd_fn's copy so
+    # independent pipeline optimization of fwd_fn never mutates bwd_fn's subfunction in place.
+    fwd_sub_ids = {id(sf) for sf in fwd_fn.subfunctions}
+    for si, sf in enumerate(bwd_fn.subfunctions):
+      if id(sf) in fwd_sub_ids:
+        bwd_fn.subfunctions[si] = _clone.clone_function(sf)
 
   fwd_elab = Elaborated(fwd_fn, fwd_result_spec, list(el.implicits), False)
   bwd_elab = Elaborated(bwd_fn, grad_spec, [], False)

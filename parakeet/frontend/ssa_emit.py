@@ -3131,11 +3131,135 @@ class _DirectFunctionBuilder:
 
     out.append(ssa.CallSub(s.sub_idx, tuple(ssa_args), tuple(ssa_outs)))  # type: ignore[arg-type]
 
+  def _inline_modular_callsub_fallback(self, s: ir.CallSub, out: list[ssa.Stmt], *, bound: frozenset[int]) -> None:
+    """Inline a modular ``ir.CallSub`` on the fly and emit its body directly to 5-op SSA."""
+    from ..syntax import clone as _clone
+
+    if not (0 <= s.sub_idx < len(self.fn.subfunctions)):
+      raise _DirectBailout("modular_inline_invalid_sub_idx")
+    sub_ir = self.fn.subfunctions[s.sub_idx]
+    if len(s.args) != len(sub_ir.params) or len(s.outs) != len(sub_ir.results):
+      raise _DirectBailout("modular_inline_arity_mismatch")
+
+    param_uids = {p.uid for p in sub_ir.params if isinstance(p, ir.Var)}
+    local_def_counts: dict[int, int] = {}
+    for st in ir.walk_stmts(sub_ir.body):
+      for dv in ir.stmt_defs(st):
+        local_def_counts[dv.uid] = local_def_counts.get(dv.uid, 0) + 1
+    res_uid_counts: dict[int, int] = {}
+    for r in sub_ir.results:
+      if isinstance(r, ir.Var):
+        res_uid_counts[r.uid] = res_uid_counts.get(r.uid, 0) + 1
+
+    subst: dict[int, ir.Expr] = {p.uid: a for p, a in zip(sub_ir.params, s.args) if isinstance(p, ir.Var)}
+    cloner = _clone.Cloner(subst=subst, home=self.fn.scope)
+    cloner.scopes[id(sub_ir.scope)] = self.fn.scope
+    direct_bound: set[int] = set()
+    for k, (sub_r, call_o) in enumerate(zip(sub_ir.results, s.outs)):
+      if (
+        isinstance(sub_r, ir.Var)
+        and sub_r.uid not in param_uids
+        and local_def_counts.get(sub_r.uid, 0) == 1
+        and res_uid_counts.get(sub_r.uid, 0) == 1
+        and sub_r.type == call_o.type
+      ):
+        cloner.m[sub_r.uid] = call_o
+        direct_bound.add(k)
+
+    inlined = cloner.block(sub_ir.body)
+    for k, (sub_r, call_o) in enumerate(zip(sub_ir.results, s.outs)):
+      if k not in direct_bound:
+        inlined.append(ir.Assign(call_o, cloner.expr(sub_r)))
+
+    # Propagate DirectSSAEmitter provenance metadata from cloned sub_ir nodes to the fresh inlined nodes
+    # so direct 5-op SSA lifting resolves loads, stores, and allocs without stride reverse-engineering.
+    arr_clone_cache: dict[int, ArrayVal] = {}
+
+    def _clone_arr(arr: ArrayVal) -> ArrayVal:
+      hit = arr_clone_cache.get(id(arr))
+      if hit is not None:
+        return hit
+      nbuf = cloner.var(arr.buf) if arr.buf is not None else None
+      noff = cloner.expr(arr.offset) if arr.offset is not None else None
+      nshp = tuple(cloner.expr(d) for d in arr.shape)
+      nstr = tuple(cloner.expr(st) for st in arr.strides) if arr.strides is not None else None
+      npar = _clone_arr(arr.view_parent) if arr.view_parent is not None else None
+      nspec = arr.view_spec
+      if nspec is not None:
+        if nspec[0] == "slice":
+          nspec = (
+            "slice",
+            tuple(cloner.expr(e) for e in nspec[1]),
+            tuple(cloner.expr(e) for e in nspec[2]),
+            tuple(cloner.expr(e) for e in nspec[3]),
+          )
+        elif nspec[0] == "remap":
+          nspec = (
+            "remap",
+            tuple((j, cloner.expr(b), cloner.expr(st)) for j, b, st in nspec[1]),
+          )
+        elif nspec[0] == "reshape":
+          nspec = (
+            "reshape",
+            tuple(cloner.expr(d) for d in nspec[1]),
+            tuple(cloner.expr(d) for d in nspec[2]),
+          )
+      res = ArrayVal(
+        arr.elt,
+        nshp,
+        buf=nbuf,
+        offset=noff,
+        strides=nstr,
+        contig=arr.contig,
+      )
+      res.view_parent = npar
+      res.view_spec = nspec
+      arr_clone_cache[id(arr)] = res
+      return res
+
+    def _mirror_meta(orig_block: list[ir.Stmt], new_block: list[ir.Stmt]) -> None:
+      for ost, nst in zip(orig_block, new_block):
+        if isinstance(ost, ir.Alloc) and isinstance(nst, ir.Alloc):
+          am = self.emitter.alloc_meta.get(ost.var.uid)
+          if am is not None:
+            elt, shp, is_zero = am
+            self.emitter.alloc_meta[nst.var.uid] = (elt, tuple(cloner.expr(d) for d in shp), is_zero)
+        elif isinstance(ost, ir.Store) and isinstance(nst, ir.Store):
+          sm = self.emitter.store_meta.get(id(ost))
+          if sm is not None:
+            arr, coords = sm
+            self.emitter.record_store(nst, _clone_arr(arr), tuple(cloner.expr(c) for c in coords))
+        for oe, ne in zip(ir.stmt_exprs(ost), ir.stmt_exprs(nst)):
+          for on, nn in zip(ir.walk_expr(oe), ir.walk_expr(ne)):
+            if isinstance(on, ir.Load) and isinstance(nn, ir.Load):
+              lm = self.emitter.load_meta.get(id(on))
+              if lm is not None:
+                arr, coords, is_flat = lm
+                self.emitter.record_load(nn, _clone_arr(arr), tuple(cloner.expr(c) for c in coords), flat=is_flat)
+        for ob, nb in zip(ir.sub_blocks(ost), ir.sub_blocks(nst)):
+          _mirror_meta(ob, nb)
+
+    _mirror_meta(sub_ir.body, inlined)
+    for st in ir.walk_stmts(inlined):
+      for dv in ir.stmt_defs(st):
+        self.def_counts[dv.uid] = self.def_counts.get(dv.uid, 0) + 1
+    self._emit_block(inlined, out, bound=bound, allow_legacy=False)
+
   def _emit_ad_hook_callsub(self, s: ir.CallSub, out: list[ssa.Stmt], *, bound: frozenset[int]) -> None:
     hook = self.ad_hooks.get(s.sub_idx)
     if hook is None:
-      self._emit_modular_callsub(s, out, bound=bound)
-      return
+      out_len = len(out)
+      saved_bufs = dict(self.buf_states)
+      saved_vars = dict(self.var_to_ssa)
+      try:
+        self._emit_modular_callsub(s, out, bound=bound)
+        return
+      except _DirectBailout:
+        del out[out_len:]
+        self.buf_states = saved_bufs
+        self.var_to_ssa = saved_vars
+        self._inline_modular_callsub_fallback(s, out, bound=bound)
+        return
     sub_fn = self.fn.subfunctions[s.sub_idx]
     kind = hook[0]
 
