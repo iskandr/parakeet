@@ -2512,26 +2512,7 @@ class WgmmaSmemDesc:
     )
 
 
-def emit_wgmma_smem_desc_helper() -> str:
-  """Return inline CUDA C++ device helpers for 64-bit SMEM matrix descriptors."""
-  return r"""__device__ __forceinline__ unsigned int parakeet_smem_ptr_to_u32(const void* ptr) {
-#if !defined(PARAKEET_CUDA_SIMULATE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  unsigned int s;
-  asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n"
-      : "=r"(s) : "l"(ptr));
-  return s;
-#else
-  return (unsigned int)((unsigned long long)ptr & 0x3FFFFULL);
-#endif
-}
-__device__ __forceinline__ unsigned long long parakeet_make_smem_desc(
-    unsigned int smem_addr,
-    unsigned int lbo_bytes,
-    unsigned int sbo_bytes,
-    unsigned int swizzle_mode,
-    unsigned int version = 0u,
-    unsigned int base_offset = 0u) {
-  unsigned long long d = 0ULL;
+_SMEM_DESC_BITPACK_BODY = r"""  unsigned long long d = 0ULL;
   d |= (unsigned long long)((smem_addr >> 4) & 0x3FFFu);
   d |= (unsigned long long)((lbo_bytes >> 4) & 0x3FFFu) << 16;
   d |= (unsigned long long)((sbo_bytes >> 4) & 0x3FFFu) << 32;
@@ -2542,8 +2523,46 @@ __device__ __forceinline__ unsigned long long parakeet_make_smem_desc(
   } else {
     d |= (unsigned long long)(swizzle_mode & 0x3u) << 62;
   }
-  return d;
-}"""
+  return d;"""
+
+
+def emit_wgmma_smem_desc_helper(
+  *,
+  qualifier: str = "__device__ __forceinline__",
+  include_device_asm: bool = True,
+) -> str:
+  """Return inline CUDA/C++ helpers for 64-bit SMEM matrix descriptors.
+
+  Single source of truth shared by the CUDA device prelude, the host C++
+  simulator shim, and descriptor parity tests.
+  """
+  if include_device_asm:
+    ptr_body = (
+      "#if !defined(PARAKEET_CUDA_SIMULATE) && defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800\n"
+      "  unsigned int s;\n"
+      '  asm("{\\n .reg .u64 smem64;\\n cvta.to.shared.u64 smem64, %1;\\n cvt.u32.u64 %0, smem64;\\n}\\n"\n'
+      '      : "=r"(s) : "l"(ptr));\n'
+      "  return s;\n"
+      "#else\n"
+      "  return (unsigned int)((unsigned long long)ptr & 0x3FFFFULL);\n"
+      "#endif"
+    )
+  else:
+    ptr_body = "  return (unsigned int)((unsigned long long)ptr & 0x3FFFFULL);"
+  return (
+    f"{qualifier} unsigned int parakeet_smem_ptr_to_u32(const void* ptr) {{\n"
+    f"{ptr_body}\n"
+    f"}}\n"
+    f"{qualifier} unsigned long long parakeet_make_smem_desc(\n"
+    f"    unsigned int smem_addr,\n"
+    f"    unsigned int lbo_bytes,\n"
+    f"    unsigned int sbo_bytes,\n"
+    f"    unsigned int swizzle_mode,\n"
+    f"    unsigned int version = 0u,\n"
+    f"    unsigned int base_offset = 0u) {{\n"
+    f"{_SMEM_DESC_BITPACK_BODY}\n"
+    f"}}"
+  )
 
 
 def encode_tcgen05_inst_desc(
@@ -4107,6 +4126,7 @@ def emit_wgmma_cuda_kernel(
   ws_tx_ir = tuple(
     (op.tmap_param, op.stage_bytes, 1 if (is_clustered and op.side in ("row", "col")) else 0) for op in ws_ops_tuple
   )
+  wg_atom = select_mma_atom("wgmma", mma_dtype, shape=cfg.wgmma_shape)
   kfn = _verify_tiled_kernel_fn(
     plan,
     scalars,
@@ -4123,7 +4143,7 @@ def emit_wgmma_cuda_kernel(
     regs_per_thread=regs_pt,
     target=profile,
     tiled_meta=tiled_info,
-    mma_atom=select_mma_atom("wmma", mma_dtype),
+    mma_atom=wg_atom,
     smem_align=1024,
     cluster_shape=eff_cluster_dim,
     cta_group=1,
@@ -5495,6 +5515,7 @@ def emit_tcgen05_cuda_kernel(
     (op.tmap_param, op.stage_bytes, 1 if (eff_cluster_dim != (1, 1, 1) and op.side in ("row", "col")) else 0)
     for op in ws_ops_tuple
   )
+  tc_atom = select_mma_atom("tcgen05_2cta" if cta_group == 2 else "tcgen05_1cta", mma_dtype, shape=cfg.tcgen05_shape)
   kfn = _verify_tiled_kernel_fn(
     plan,
     scalars,
@@ -5511,7 +5532,7 @@ def emit_tcgen05_cuda_kernel(
     regs_per_thread=96,
     target=profile,
     tiled_meta=tiled_info,
-    mma_atom=select_mma_atom("wmma", mma_dtype),
+    mma_atom=tc_atom,
     smem_align=1024,
     cluster_shape=eff_cluster_dim,
     cta_group=cta_group,

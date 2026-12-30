@@ -133,21 +133,31 @@ def _verify_monoidal_kernel_fn(
   barrier_kind = str(tm.get("barrier_kind", "bar_sync"))
 
   mu_str = tm.get("matrix_unit")
+  mma_dtype = str(tm.get("mma_dtype") or plan.elt.name)
+  cta_group = max(1, int(tm.get("cta_group", 1)))
   if mu_str == "tcgen05":
     atom_kind = "tcgen05"
-    mma_atom = select_mma_atom("wmma", "float32")
+    tc_sh = tm.get("tcgen05_shape")
+    tc_shape = (
+      (int(tc_sh[0]), int(tc_sh[1]), int(tc_sh[2])) if isinstance(tc_sh, (tuple, list)) and len(tc_sh) == 3 else None
+    )
+    mma_atom = select_mma_atom("tcgen05_2cta" if cta_group == 2 else "tcgen05_1cta", mma_dtype, shape=tc_shape)
     smem_align = 1024
   elif mu_str == "wgmma":
     atom_kind = "wgmma"
-    mma_atom = select_mma_atom("wmma", "float32")
+    wg_sh = tm.get("wgmma_shape")
+    wg_shape = (
+      (int(wg_sh[0]), int(wg_sh[1]), int(wg_sh[2])) if isinstance(wg_sh, (tuple, list)) and len(wg_sh) == 3 else None
+    )
+    mma_atom = select_mma_atom("wgmma", mma_dtype, shape=wg_shape)
     smem_align = 1024
   elif mu_str in ("wmma", "mma_sync"):
     atom_kind = "mma_sync"
-    mma_atom = select_mma_atom("wmma", "float32")
+    mma_atom = select_mma_atom("mma_sync", mma_dtype)
     smem_align = 16
-  elif mu_str == "simdgroup_matrix":
-    atom_kind = "simdgroup_matrix"
-    mma_atom = select_mma_atom("simdgroup_matrix", "float32")
+  elif mu_str in ("simdgroup_matrix", "simdgroup_mma"):
+    atom_kind = "simdgroup_mma"
+    mma_atom = select_mma_atom("simdgroup_matrix", mma_dtype)
     smem_align = 16
   else:
     atom_kind = "simt"
@@ -214,7 +224,9 @@ def _verify_monoidal_kernel_fn(
 
   tmem_alloc_cols = (tmem_total_cols // acc_stages) if (tmem_total_cols > 0 and acc_stages > 0) else tmem_total_cols
   if tmem_total_cols > 0:
-    body.append(TmemAlloc(alloc_name="parakeet_flash_tmem", cols=tmem_alloc_cols, acc_stages=acc_stages, cta_group=1))
+    body.append(
+      TmemAlloc(alloc_name="parakeet_flash_tmem", cols=tmem_alloc_cols, acc_stages=acc_stages, cta_group=cta_group)
+    )
     mbar_channels.append(
       MbarrierChannel(
         name="parakeet_flash_acc_mbar",
@@ -350,15 +362,15 @@ def _verify_monoidal_kernel_fn(
     )
   )
   if tmem_total_cols > 0:
-    body.append(TmemDealloc(alloc_name="parakeet_flash_tmem", cta_group=1))
+    body.append(TmemDealloc(alloc_name="parakeet_flash_tmem", cta_group=cta_group))
 
   lc_regs = 0 if (use_ws_tma and ws_roles is not None and ws_roles.is_specialized) else min(255, regs_per_thread)
-  eff_fallback = fallback_fn if cluster_shape != (1, 1, 1) else None
+  eff_fallback = fallback_fn if (cluster_shape != (1, 1, 1) or cta_group > 1) else None
   contract = LaunchContract.from_params(
     params_t,
     threads_per_block=threads,
     cluster_shape=cluster_shape,
-    cta_group=1,
+    cta_group=cta_group,
     static_smem_bytes=static_smem,
     dynamic_smem_bytes=dynamic_smem,
     optin_smem_required=dynamic_smem > 48 * 1024,

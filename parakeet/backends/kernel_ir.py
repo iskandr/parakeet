@@ -1081,9 +1081,11 @@ def child_stmt_blocks(stmt: KernelStmt) -> tuple[tuple[KernelStmt, ...], ...]:
   """Return all nested child statement sequences owned by ``stmt``."""
   if isinstance(
     stmt,
-    (ScopeGuard, BlockScope, WhileLoop, ForLoop, GridStrideLoop, MegakernelStage, FloatBitNeIf),
+    (ScopeGuard, BlockScope, WhileLoop, ForLoop, GridStrideLoop, FloatBitNeIf),
   ):
     return (stmt.body,)
+  if isinstance(stmt, MegakernelStage):
+    return (stmt.body, (stmt.barrier_after,)) if stmt.barrier_after is not None else (stmt.body,)
   if isinstance(stmt, CheckGuardBlock):
     return (stmt.body, stmt.post_stmts) if stmt.post_stmts else (stmt.body,)
   if isinstance(stmt, IfBranch):

@@ -970,8 +970,13 @@ _TCGEN05_DTYPE_SPEC: dict[str, tuple[str, int, str]] = {
 }
 
 
-def select_mma_atom(kind: str, dtype: str = "float32") -> MmaAtom:
-  """Select the declarative :class:`MmaAtom` contract for ``(kind, dtype)``."""
+def select_mma_atom(
+  kind: str,
+  dtype: str = "float32",
+  *,
+  shape: tuple[int, int, int] | None = None,
+) -> MmaAtom:
+  """Select the declarative :class:`MmaAtom` contract for ``(kind, dtype)`` and optional ``(m, n, k)`` shape."""
   norm_dt = _normalize_dtype(dtype)
   k = kind.strip()
 
@@ -997,18 +1002,19 @@ def select_mma_atom(kind: str, dtype: str = "float32") -> MmaAtom:
     atom_kind, k_dim, ptx_dt = spec
     if k != "wgmma" and k != atom_kind:
       raise ValueError(f"dtype {dtype!r} requires {atom_kind} (k={k_dim}), not {k}")
+    m_dim, n_dim, eff_k = (int(shape[0]), int(shape[1]), int(shape[2])) if shape is not None else (64, 64, k_dim)
     return MmaAtom(
       kind=atom_kind,
-      m=64,
-      n=64,
-      k=k_dim,
+      m=m_dim,
+      n=n_dim,
+      k=eff_k,
       a_dtype=norm_dt,
       b_dtype=norm_dt,
       acc_dtype="float32",
       threads=128,
       uses_tmem=False,
       min_sm=(9, 0),
-      ptx_op=f"wgmma.mma_async.sync.aligned.m64n64k{k_dim}.f32.{ptx_dt}.{ptx_dt}",
+      ptx_op=f"wgmma.mma_async.sync.aligned.m{m_dim}n{n_dim}k{eff_k}.f32.{ptx_dt}.{ptx_dt}",
     )
 
   if k in ("tcgen05", "tcgen05_1cta"):
@@ -1016,11 +1022,12 @@ def select_mma_atom(kind: str, dtype: str = "float32") -> MmaAtom:
     if spec is None:
       raise ValueError(f"unsupported dtype {dtype!r} for tcgen05_1cta")
     kind_tok, k_dim, acc_dt = spec
+    m_dim, n_dim, eff_k = (int(shape[0]), int(shape[1]), int(shape[2])) if shape is not None else (128, 128, k_dim)
     return MmaAtom(
       kind="tcgen05_1cta",
-      m=128,
-      n=128,
-      k=k_dim,
+      m=m_dim,
+      n=n_dim,
+      k=eff_k,
       a_dtype=norm_dt,
       b_dtype=norm_dt,
       acc_dtype=acc_dt,
@@ -1036,11 +1043,12 @@ def select_mma_atom(kind: str, dtype: str = "float32") -> MmaAtom:
     if spec is None:
       raise ValueError(f"unsupported dtype {dtype!r} for tcgen05_2cta")
     kind_tok, k_dim, acc_dt = spec
+    m_dim, n_dim, eff_k = (int(shape[0]), int(shape[1]), int(shape[2])) if shape is not None else (256, 128, k_dim)
     return MmaAtom(
       kind="tcgen05_2cta",
-      m=256,
-      n=128,
-      k=k_dim,
+      m=m_dim,
+      n=n_dim,
+      k=eff_k,
       a_dtype=norm_dt,
       b_dtype=norm_dt,
       acc_dtype=acc_dt,

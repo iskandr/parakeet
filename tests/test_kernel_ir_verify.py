@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from parakeet.backends.gpu_layout import select_mma_atom
+from parakeet.backends.gpu_layout import MmaAtom, select_mma_atom
 from parakeet.backends.kernel_ir import (
   BufferArg,
   ClcQueryCancel,
@@ -15,6 +15,7 @@ from parakeet.backends.kernel_ir import (
   EpochBarrier,
   EpochBarrierArg,
   ErrorFlagArg,
+  ForLoop,
   IfBranch,
   IssueScope,
   KernelFn,
@@ -43,6 +44,7 @@ from parakeet.backends.kernel_ir import (
   WarpRole,
   WarpSpecialize,
   WorkQueueArg,
+  walk_kernel_stmts,
 )
 from parakeet.backends.kernel_verify import KernelVerificationError, check_kernel_ir, verify_kernel_ir
 from parakeet.ndtypes import Float16, Float32, Int64, UInt8
@@ -487,3 +489,218 @@ def test_megakernel_acyclicity_scope_uniformity_and_residency_bounds():
   # verify_kernel_ir raises KernelVerificationError on bad input
   with pytest.raises(KernelVerificationError):
     verify_kernel_ir(bad_ep)
+
+
+def test_megakernel_stage_barrier_after_direct_vs_wrapped_equivalence():
+  """#790: MegakernelStage.barrier_after must be visited in execution order with enclosing divergence context."""
+  p80 = TargetProfile.for_cuda_arch((8, 0), sm_count=108)
+  args = (EpochBarrierArg("ep"),)
+  lc = LaunchContract.from_params(
+    args,
+    threads_per_block=128,
+    persistent_grid_ctas=4,
+    has_runtime_separate_fallback=True,
+  )
+  bad = EpochBarrier("missing", "n_ctas", dual_bank=False, scope="cta")
+  wrapped = MegakernelStage(0, "stage", (), barrier_after=bad)
+
+  # Direct vs wrapped under lane ScopeGuard must produce identical diagnostics.
+  direct_codes = [
+    e.code for e in check_kernel_ir(KernelFn("k_direct", args, (ScopeGuard(IssueScope.LANE, (bad,)),), lc, target=p80))
+  ]
+  wrapped_codes = [
+    e.code
+    for e in check_kernel_ir(KernelFn("k_wrapped", args, (ScopeGuard(IssueScope.LANE, (wrapped,)),), lc, target=p80))
+  ]
+  assert direct_codes == wrapped_codes
+  assert set(direct_codes) == {
+    "undeclared_epoch_barrier_param",
+    "non_uniform_epoch_barrier",
+    "epoch_barrier_invalid_scope",
+    "epoch_barrier_not_dual_bank",
+  }
+
+  # Also check non-uniform IfBranch and execution order in walk_kernel_stmts.
+  good_in_body = ReturnGuard("0")
+  stage_with_body = MegakernelStage(1, "s1", (good_in_body,), barrier_after=bad)
+  walked = list(walk_kernel_stmts((stage_with_body,)))
+  assert walked == [stage_with_body, good_in_body, bad]
+
+  if_direct = [
+    e.code for e in check_kernel_ir(KernelFn("k_if_d", args, (IfBranch("tid < 64", (bad,)),), lc, target=p80))
+  ]
+  if_wrapped = [
+    e.code
+    for e in check_kernel_ir(KernelFn("k_if_w", args, (IfBranch("tid < 64", (stage_with_body,)),), lc, target=p80))
+  ]
+  assert if_direct == if_wrapped
+  assert "non_uniform_epoch_barrier" in if_wrapped
+
+
+def test_task_tape_sequential_order_and_prior_signal_thresholds():
+  """#791: MegakernelTaskTape must require feasible sequential execution order and sufficient prior signals."""
+  p80 = TargetProfile.for_cuda_arch((8, 0), sm_count=108)
+  args = (PageCounterArg("pages", num_pages=2, scope="gpu"),)
+  lc = LaunchContract.from_params(
+    args,
+    threads_per_block=128,
+    persistent_grid_ctas=4,
+    has_runtime_separate_fallback=True,
+  )
+  wait = PageCounterBarrier("wait", "pages", 0, scope="gpu", order="acquire")
+  signal = PageCounterBarrier("signal", "pages", 0, scope="gpu", order="release")
+
+  # Consumer before producer: acyclic dependency graph, but deadlocks in sequential execution order.
+  tape_bad = MegakernelTaskTape(
+    tasks=(
+      MegakernelTask("consumer", wait_deps=(wait,)),
+      MegakernelTask("producer", signal_deps=(signal,)),
+    ),
+    resident_ctas=4,
+  )
+  assert "task_tape_wait_before_signal" in _codes(KernelFn("c_before_p", args, (tape_bad,), lc, target=p80))
+
+  # Producer before consumer passes cleanly.
+  tape_ok = MegakernelTaskTape(
+    tasks=(
+      MegakernelTask("producer", signal_deps=(signal,)),
+      MegakernelTask("consumer", wait_deps=(wait,)),
+    ),
+    resident_ctas=4,
+  )
+  assert verify_kernel_ir(KernelFn("p_before_c", args, (tape_ok,), lc, target=p80)) == []
+
+  # Insufficient prior signal threshold (signals 1, waits for 2) must fail.
+  wait_two = PageCounterBarrier("wait", "pages", 0, expected_val=2, scope="gpu", order="acquire")
+  tape_short = MegakernelTaskTape(
+    tasks=(
+      MegakernelTask("producer_a", signal_deps=(signal,)),
+      MegakernelTask("consumer", wait_deps=(wait_two,)),
+    ),
+    resident_ctas=4,
+  )
+  assert "task_tape_insufficient_prior_signals" in _codes(KernelFn("short_sig", args, (tape_short,), lc, target=p80))
+
+  # Two prior signals (1 + 1 >= 2) satisfy wait threshold 2.
+  tape_two_ok = MegakernelTaskTape(
+    tasks=(
+      MegakernelTask("producer_a", signal_deps=(signal,)),
+      MegakernelTask("producer_b", signal_deps=(signal,)),
+      MegakernelTask("consumer", wait_deps=(wait_two,)),
+    ),
+    resident_ctas=4,
+  )
+  assert verify_kernel_ir(KernelFn("two_sigs_ok", args, (tape_two_ok,), lc, target=p80)) == []
+
+  # Symbolic wait threshold ("parakeet_n_ctas") passes after a prior signal, fails before it.
+  sig_1u = PageCounterBarrier("signal", "pages", 1, expected_val="1u", scope="gpu", order="release")
+  wait_sym = PageCounterBarrier("wait", "pages", 1, expected_val="parakeet_n_ctas", scope="gpu", order="acquire")
+  tape_sym_bad = MegakernelTaskTape(
+    tasks=(MegakernelTask("c", wait_deps=(wait_sym,)), MegakernelTask("p", signal_deps=(sig_1u,))),
+    resident_ctas=4,
+  )
+  assert "task_tape_wait_before_signal" in _codes(KernelFn("sym_bad", args, (tape_sym_bad,), lc, target=p80))
+  tape_sym_ok = MegakernelTaskTape(
+    tasks=(MegakernelTask("p", signal_deps=(sig_1u,)), MegakernelTask("c", wait_deps=(wait_sym,))),
+    resident_ctas=4,
+  )
+  assert verify_kernel_ir(KernelFn("sym_ok", args, (tape_sym_ok,), lc, target=p80)) == []
+
+
+def test_cp_async_dominance_zero_trip_loops_predicates_and_backedges():
+  """#792: CpAsyncCommit dominance tracks minimum guaranteed copies across zero-trip loops, predicates, and backedges."""
+  p80 = TargetProfile.for_cuda_arch((8, 0), sm_count=108)
+  args = (BufferArg("x", Float32),)
+  lc = LaunchContract.from_params(args, threads_per_block=128, static_smem_bytes=4096)
+  ss = (SharedStage("sh", align_bytes=4096, byte_budget=4096),)
+
+  def _run(name: str, body: tuple) -> set[str]:
+    return _codes(KernelFn(name, args, body, lc, target=p80, shared_stages=ss))
+
+  # Negative cases: all can reach CpAsyncCommit with 0 guaranteed executed copies.
+  assert "empty_cp_async_commit" in _run("bare", (CpAsyncCommit(),))
+  assert "empty_cp_async_commit" in _run(
+    "zero_trip", (ForLoop("i", "0", "0", body=(CpAsyncCopy("sh", "x"),)), CpAsyncCommit())
+  )
+  assert "empty_cp_async_commit" in _run(
+    "dyn_loop", (ForLoop("i", "0", "N", body=(CpAsyncCopy("sh", "x"),)), CpAsyncCommit())
+  )
+  assert "empty_cp_async_commit" in _run("pred_false", (CpAsyncCopy("sh", "x", pred_expr="0"), CpAsyncCommit()))
+  assert "empty_cp_async_commit" in _run("pred_dyn", (CpAsyncCopy("sh", "x", pred_expr="tid < 64"), CpAsyncCommit()))
+  assert "empty_cp_async_commit" in _run(
+    "scope_only",
+    (ScopeGuard(IssueScope.LANE, (CpAsyncCopy("sh", "x"),)), CpAsyncCommit()),
+  )
+  # Backedge violation: iteration 1 consumes the outer copy, leaving iteration 2 with 0 copies!
+  assert "empty_cp_async_commit" in _run(
+    "backedge_bad",
+    (CpAsyncCopy("sh", "x"), ForLoop("i", "0", "4", body=(CpAsyncCommit(),))),
+  )
+
+  # Positive cases: valid guarded copy/commit pair, proven positive-trip loop, const-true pred, and pipelined backedge.
+  assert _run("guarded_pair", (IfBranch("k < K", (CpAsyncCopy("sh", "x"), CpAsyncCommit()), ()),)) == set()
+  assert _run("pos_trip_loop", (ForLoop("i", "0", "4", body=(CpAsyncCopy("sh", "x"),)), CpAsyncCommit())) == set()
+  assert _run("pred_const_true", (CpAsyncCopy("sh", "x", pred_expr="1"), CpAsyncCommit())) == set()
+  assert (
+    _run(
+      "pipelined_backedge_ok",
+      (
+        CpAsyncCopy("sh", "x"),
+        ForLoop("i", "0", "4", body=(CpAsyncCommit(), CpAsyncCopy("sh", "x"))),
+        CpAsyncCommit(),
+      ),
+    )
+    == set()
+  )
+
+
+def test_tile_contract_mma_atom_consistency_validation():
+  """#811: Verifier must reject mismatches between TileContract.atom_kind and TileContract.mma_atom."""
+  p80 = TargetProfile.for_cuda_arch((8, 0), tensor_cores=True)
+  p90 = TargetProfile.for_cuda_arch((9, 0), tensor_cores=True)
+  p100 = TargetProfile.for_cuda_arch((10, 0), tensor_cores=True)
+  params = _base_params()
+  lc = LaunchContract.from_params(params, threads_per_block=128)
+  wmma_atom = select_mma_atom("wmma", "float32")
+
+  # Hopper wgmma contract paired with Ampere mma_sync atom (threads=32, kind=mma_sync_*)
+  bad_wg = KernelFn("bad_wg", params, (TileContract(atom_kind="wgmma", mma_atom=wmma_atom),), lc, target=p90)
+  assert {"tile_contract_mma_atom_mismatch", "tile_contract_mma_atom_threads"} <= _codes(bad_wg)
+
+  # Blackwell tcgen05 contract paired with Ampere mma_sync atom (uses_tmem=False, threads=32)
+  bad_tc = KernelFn("bad_tc", params, (TileContract(atom_kind="tcgen05", mma_atom=wmma_atom),), lc, target=p100)
+  assert {"tile_contract_mma_atom_mismatch", "tile_contract_mma_atom_threads", "tile_contract_mma_atom_tmem"} <= _codes(
+    bad_tc
+  )
+
+  # Blackwell tcgen05_2cta atom under cta_group=1 launch contract
+  tc_2cta_atom = select_mma_atom("tcgen05_2cta", "float16")
+  bad_cg = KernelFn("bad_cg", params, (TileContract(atom_kind="tcgen05", mma_atom=tc_2cta_atom),), lc, target=p100)
+  assert "tile_contract_mma_atom_cta_group" in _codes(bad_cg)
+
+  # SIMT contract with an attached MMA atom, and non-SIMT contract missing an MMA atom
+  bad_simt = KernelFn("bad_simt", params, (TileContract(atom_kind="simt", mma_atom=wmma_atom),), lc, target=p80)
+  assert "tile_contract_mma_atom_mismatch" in _codes(bad_simt)
+  bad_missing = KernelFn("bad_missing", params, (TileContract(atom_kind="wgmma", mma_atom=None),), lc, target=p90)
+  assert "tile_contract_missing_mma_atom" in _codes(bad_missing)
+
+  # Mismatched uses_tmem on wgmma or tcgen05
+  fake_wg = MmaAtom("wgmma_m64nNk8", 64, 64, 8, "float32", "float32", threads=128, uses_tmem=True)
+  assert "tile_contract_mma_atom_tmem" in _codes(
+    KernelFn("wg_tmem", params, (TileContract(atom_kind="wgmma", mma_atom=fake_wg),), lc, target=p90)
+  )
+
+  # Matching contracts pass cleanly
+  assert verify_kernel_ir(KernelFn("ok_80", params, (TileContract("mma_sync", wmma_atom),), lc, target=p80)) == []
+  assert (
+    verify_kernel_ir(
+      KernelFn("ok_90", params, (TileContract("wgmma", select_mma_atom("wgmma", "float32")),), lc, target=p90)
+    )
+    == []
+  )
+  assert (
+    verify_kernel_ir(
+      KernelFn("ok_100", params, (TileContract("tcgen05", select_mma_atom("tcgen05", "float32")),), lc, target=p100)
+    )
+    == []
+  )

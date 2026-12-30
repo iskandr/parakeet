@@ -624,15 +624,21 @@ def test_cuda_sim_tcgen05_2stage_tmem_pingpong_parity(monkeypatch):
 def test_tiled_kernel_ir_verification_attached_across_all_paths():
   """Verify every tiled lowering path (SIMT, Metal, WMMA, WGMMA, tcgen05 1-CTA/2-CTA)
   attaches a statically verified KernelFn (plus recursively verified fallback_variant)."""
-  from parakeet.backends.kernel_ir import KernelFn
+  from dataclasses import replace
+
+  from parakeet.backends.kernel_ir import KernelFn, TileContract, walk_kernel_stmts
   from parakeet.backends.kernel_verify import verify_kernel_ir
   from parakeet.backends.metal import PRELUDE as METAL_PRELUDE
   from parakeet.backends.metal import MetalEmitter
+  from parakeet.target import MatrixUnit
 
   sm80 = TargetProfile.for_cuda_arch((8, 0), sm_count=80, tensor_cores=True)
   sm90 = TargetProfile.for_cuda_arch((9, 0), sm_count=132, tensor_cores=True)
   sm100 = TargetProfile.for_cuda_arch((10, 0), sm_count=148, tensor_cores=True)
-  metal = TargetProfile.for_device("metal", 256 * 1024)
+  metal = replace(
+    TargetProfile.for_device("metal", 256 * 1024),
+    matrix_unit=MatrixUnit("simdgroup_matrix", 8, 8, 8, ("float32",), ("float32",), scope="simdgroup"),
+  )
 
   loop_f16, free_f16 = _build_gemm_loop(Float16, m_const=256, n_const=128, k_const=128)
   loop_f32, free_f32 = _build_gemm_loop(Float32, m_const=128, n_const=128, k_const=64)
@@ -673,12 +679,52 @@ def test_tiled_kernel_ir_verification_attached_across_all_paths():
     kfn = kp.extra.get("kernel_fn")
     assert isinstance(kfn, KernelFn)
     verify_kernel_ir(kfn)
+
+  def _tc(fn: KernelFn) -> TileContract:
+    tcs = [s for s in walk_kernel_stmts(fn.body) if isinstance(s, TileContract)]
+    assert len(tcs) == 1
+    return tcs[0]
+
+  assert _tc(cases[0].extra["kernel_fn"]).atom_kind == "simt"
+  assert _tc(cases[0].extra["kernel_fn"]).mma_atom is None
+  tc_metal = _tc(cases[1].extra["kernel_fn"])
+  assert (
+    tc_metal.atom_kind == "simdgroup_mma"
+    and tc_metal.mma_atom.kind == "simdgroup_8x8x8"
+    and tc_metal.mma_atom.threads == 32
+  )
+  tc_sm80 = _tc(cases[2].extra["kernel_fn"])
+  assert (
+    tc_sm80.atom_kind == "mma_sync"
+    and tc_sm80.mma_atom.kind == "mma_sync_m16n8k16_f16"
+    and tc_sm80.mma_atom.threads == 32
+  )
+  kfn_sm90 = cases[3].extra["kernel_fn"]
+  tc_sm90 = _tc(kfn_sm90)
+  assert tc_sm90.atom_kind == "wgmma" and tc_sm90.mma_atom.kind == "wgmma_m64nNk16"
+  assert tc_sm90.mma_atom.threads == 128 and tc_sm90.mma_atom.uses_tmem is False
+  if kfn_sm90.fallback_variant is not None:
+    tc_sm90_fb = _tc(kfn_sm90.fallback_variant)
+    assert (
+      tc_sm90_fb.atom_kind == "wgmma"
+      and tc_sm90_fb.mma_atom.kind == "wgmma_m64nNk16"
+      and tc_sm90_fb.mma_atom.threads == 128
+    )
+
   # 2-SM Blackwell kernel must carry a recursively verified non-cluster cta_group=1 fallback_variant
   kfn_2sm = cases[-1].extra["kernel_fn"]
   assert kfn_2sm.launch_contract.cta_group == 2
+  tc_2sm = _tc(kfn_2sm)
+  assert tc_2sm.atom_kind == "tcgen05" and tc_2sm.mma_atom.kind == "tcgen05_2cta"
+  assert tc_2sm.mma_atom.threads == 256 and tc_2sm.mma_atom.cta_group == 2 and tc_2sm.mma_atom.uses_tmem is True
   assert kfn_2sm.fallback_variant is not None
   assert kfn_2sm.fallback_variant.launch_contract.cta_group == 1
   assert kfn_2sm.fallback_variant.launch_contract.cluster_shape == (1, 1, 1)
+  tc_1sm_fb = _tc(kfn_2sm.fallback_variant)
+  assert tc_1sm_fb.atom_kind == "tcgen05" and tc_1sm_fb.mma_atom.kind == "tcgen05_1cta"
+  assert (
+    tc_1sm_fb.mma_atom.threads == 128 and tc_1sm_fb.mma_atom.cta_group == 1 and tc_1sm_fb.mma_atom.uses_tmem is True
+  )
 
 
 @_SKIP_NON_POSIX
@@ -692,7 +738,7 @@ def test_cuda_sim_flash_attn4_direct_swiz128_zero_scratch_parity(
   - Verified KernelIR (with TmemAlloc acc_stages=2 on tcgen05)
   - Exact numeric parity in C++17 SimulatorDriver across hoisted K<=64, chunked K>64, odd tails,
     D<=64 direct PV, D>64 fallback, and causal masking."""
-  from parakeet.backends.kernel_ir import KernelFn, TmemAlloc
+  from parakeet.backends.kernel_ir import KernelFn, TileContract, TmemAlloc, walk_kernel_stmts
   from parakeet.backends.kernel_verify import verify_kernel_ir
 
   monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
@@ -734,9 +780,25 @@ def test_cuda_sim_flash_attn4_direct_swiz128_zero_scratch_parity(
       kfn = kp.extra.get("kernel_fn")
       assert isinstance(kfn, KernelFn)
       verify_kernel_ir(kfn)
-      if want_mu == "tcgen05":
+      tcs = [s for s in walk_kernel_stmts(kfn.body) if isinstance(s, TileContract)]
+      assert len(tcs) == 1
+      tc = tcs[0]
+      assert tc.atom_kind == want_mu and tc.mma_atom is not None
+      assert (tc.mma_atom.m, tc.mma_atom.n, tc.mma_atom.k) == (64, 64, 8)
+      assert tc.mma_atom.a_dtype == "float32"
+      if want_mu == "wgmma":
+        assert tc.mma_atom.kind == "wgmma_m64nNk8"
+        assert tc.mma_atom.threads == 128
+        assert tc.mma_atom.uses_tmem is False
+      elif want_mu == "tcgen05":
+        assert tc.mma_atom.kind == "tcgen05_1cta"
+        assert tc.mma_atom.threads == 128
+        assert tc.mma_atom.cta_group == 1
+        assert tc.mma_atom.uses_tmem is True
         tmem_allocs = [s for s in kfn.body if isinstance(s, TmemAlloc)]
         assert len(tmem_allocs) == 1 and tmem_allocs[0].cols == 64 and tmem_allocs[0].acc_stages == 2
+      if kfn.fallback_variant is not None:
+        verify_kernel_ir(kfn.fallback_variant)
       got = np.asarray(causal_flash(q, k, v))
 
     scores_ref = (q @ k.T) * scale
@@ -746,6 +808,75 @@ def test_cuda_sim_flash_attn4_direct_swiz128_zero_scratch_parity(
     ex_ref = np.exp(masked_ref - mx_ref)
     ref = (ex_ref / np.sum(ex_ref, axis=-1, keepdims=True)) @ v
     np.testing.assert_allclose(got, ref, rtol=5e-3, atol=5e-3)
+  finally:
+    dev.profile = orig_profile
+    _reset_cuda_backend()
+
+
+@_SKIP_NON_POSIX
+@pytest.mark.parametrize(
+  "cc,modern_env,want_atom_kind,want_mma_kind,want_threads,want_tmem",
+  [
+    ((8, 0), "1", "mma_sync", "mma_sync_m16n8k8_tf32", 32, False),
+    ((9, 0), "1", "wgmma", "wgmma_m64nNk8", 128, False),
+    ((9, 0), "0", "mma_sync", "mma_sync_m16n8k8_tf32", 32, False),
+    ((10, 0), "1", "tcgen05", "tcgen05_1cta", 128, True),
+    ((10, 0), "0", "mma_sync", "mma_sync_m16n8k8_tf32", 32, False),
+  ],
+)
+def test_flash_attention_kernel_ir_primary_and_fallback_mma_atoms(
+  monkeypatch,
+  cc: tuple[int, int],
+  modern_env: str,
+  want_atom_kind: str,
+  want_mma_kind: str,
+  want_threads: int,
+  want_tmem: bool,
+):
+  """#811: Verify FlashAttention KernelIR TileContract.mma_atom across primary modern-MMA and fallback Ampere paths."""
+  from parakeet.backends.kernel_ir import KernelFn, TileContract, walk_kernel_stmts
+  from parakeet.backends.kernel_verify import verify_kernel_ir
+
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  monkeypatch.setenv("PARAKEET_CUDA_MODERN_MMA", modern_env)
+  _reset_cuda_backend()
+  dev = CudaDevice.get()
+  orig_profile = dev.profile
+  dev.profile = TargetProfile.for_cuda_arch(cc, sm_count=4, tensor_cores=True)
+  try:
+    scale = np.float32(1.0 / np.sqrt(64))
+
+    @par.jit
+    def flash_fn(q, k, v):
+      scores = (q @ k.T) * scale
+      mx = np.max(scores, axis=-1, keepdims=True)
+      ex = np.exp(scores - mx)
+      return (ex / np.sum(ex, axis=-1, keepdims=True)) @ v
+
+    rng = np.random.default_rng(811 + cc[0])
+    q = (rng.standard_normal((64, 64)) * 0.25).astype(np.float32)
+    k = (rng.standard_normal((64, 64)) * 0.25).astype(np.float32)
+    v = (rng.standard_normal((64, 64)) * 0.25).astype(np.float32)
+
+    with par.options(backend="cuda", device_threshold=1, device_fallback="error", blas=False, tensor_cores=True):
+      spec = flash_fn.specialize(q, k, v)
+      mon_kps = [kn.device for kn in spec.module.kernels if kn.device is not None and kn.device.loop.monoidal_tile]
+      assert mon_kps
+      kfn = mon_kps[0].extra["kernel_fn"]
+      assert isinstance(kfn, KernelFn)
+      verify_kernel_ir(kfn)
+      tcs = [s for s in walk_kernel_stmts(kfn.body) if isinstance(s, TileContract)]
+      assert len(tcs) == 1
+      tc = tcs[0]
+      assert tc.atom_kind == want_atom_kind
+      assert tc.mma_atom is not None
+      assert tc.mma_atom.kind == want_mma_kind
+      assert tc.mma_atom.threads == want_threads
+      assert tc.mma_atom.uses_tmem is want_tmem
+      if kfn.fallback_variant is not None:
+        verify_kernel_ir(kfn.fallback_variant)
+        fb_tcs = [s for s in walk_kernel_stmts(kfn.fallback_variant.body) if isinstance(s, TileContract)]
+        assert len(fb_tcs) == 1 and fb_tcs[0].mma_atom is not None
   finally:
     dev.profile = orig_profile
     _reset_cuda_backend()

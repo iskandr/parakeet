@@ -1262,7 +1262,7 @@ def emit_cfamily_stmt(
         f"{pad}  unsigned int parakeet_wx = parakeet_wo;",
       )
     )
-    for off in (1, 2, 4):
+    for off in (1, 2, 4, 8, 16):
       if off < st.num_warps:
         lines.append(f"{pad}  unsigned int parakeet_wy_{off} = parakeet_shfl_up(parakeet_wx, {off});")
         lines.append(f"{pad}  if (parakeet_lane >= {off}u) parakeet_wx += parakeet_wy_{off};")
