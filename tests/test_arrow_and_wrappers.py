@@ -1912,7 +1912,7 @@ def test_scipy_lfilter_parity_and_cuda_dev_out():
     assert e_py.shape == e_jit.shape == (0,) and e_py.dtype == e_jit.dtype == dt
 
   # Verify CUDA codegen emits parakeet_alloc_dev_out without host-side DEV_SYNC_WRITE
-  if os.name == "posix" and (os.environ.get("PARAKEET_CUDA_SIMULATE") == "1" or "cuda" in par.available_backends()):
+  if os.name == "posix" and par.available_backends().get("cuda") == "ok":
     x_cu = np.ones(1024, dtype=np.float32)
     with par.options(backend="cuda"):
       spec_cu = ema_scipy_fn.specialize(x_cu, np.float32(0.05))
