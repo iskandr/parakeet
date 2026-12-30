@@ -1144,6 +1144,39 @@ class HostEmitter(CFamilyEmitter):
   # ---- statements ----------------------------------------------------------
 
   def check(self, s: ir.Check, out: list[str], pad: str) -> None:
+    if s.err.children or len(s.args) > 4:
+      # Relocate child error descriptors contiguously into this module's error table
+      # so compiled call boundaries preserve exact exception types, dynamic arguments,
+      # source locations, and allocation failures.
+      err_base = len(self.errors)
+      self.errors.extend(s.err.children)
+      err_count = len(s.err.children)
+      fallback_eid = self.error_id(s.err)
+      raw_args = [self.expr(a) for a in s.args[:5]]
+      raw_args += ["0"] * (5 - len(raw_args))
+      self.label_used = True
+      out.append(f"{pad}if (PARAKEET_UNLIKELY(!({self.expr(s.cond)}))) {{")
+      out.append(f"{pad}  int64_t parakeet_ceid = (int64_t)({raw_args[0]});")
+      out.append(f"{pad}  int64_t parakeet_ca0 = (int64_t)({raw_args[1]});")
+      out.append(f"{pad}  int64_t parakeet_ca1 = (int64_t)({raw_args[2]});")
+      out.append(f"{pad}  int64_t parakeet_ca2 = (int64_t)({raw_args[3]});")
+      out.append(f"{pad}  int64_t parakeet_ca3 = (int64_t)({raw_args[4]});")
+      out.append(f"{pad}  if (parakeet_ceid == PARAKEET_ERR_MEMORY) {{")
+      out.append(f"{pad}    parakeet_fail(rt, PARAKEET_ERR_MEMORY, parakeet_ca0, parakeet_ca1, 0, 0);")
+      if err_count > 0:
+        out.append(f"{pad}  }} else if (parakeet_ceid >= 0 && parakeet_ceid < {err_count}) {{")
+        out.append(
+          f"{pad}    parakeet_fail(rt, (int32_t)({err_base} + parakeet_ceid), "
+          f"parakeet_ca0, parakeet_ca1, parakeet_ca2, parakeet_ca3);"
+        )
+      out.append(f"{pad}  }} else {{")
+      out.append(
+        f"{pad}    parakeet_fail(rt, {fallback_eid}, parakeet_ceid, parakeet_ca0, parakeet_ca1, parakeet_ca2);"
+      )
+      out.append(f"{pad}  }}")
+      out.append(f"{pad}  goto {self.fail_label};")
+      out.append(f"{pad}}}")
+      return
     eid = self.error_id(s.err)
     args = [self.expr(a) for a in s.args[:4]]
     args += ["0"] * (4 - len(args))
@@ -1423,6 +1456,8 @@ class HostEmitter(CFamilyEmitter):
     materialized a ``PARAKEET_DEV_ONLY`` buffer.
     """
     if not isinstance(s, (ir.Assign, ir.Check)):
+      return False
+    if isinstance(s, ir.Check) and (s.err.children or len(s.args) > 4):
       return False
     if isinstance(s, ir.Assign) and isinstance(s.var.type, BufType):
       return False
@@ -1710,7 +1745,18 @@ class HostEmitter(CFamilyEmitter):
             items.append(("release_scope", tuple(var_key(v) for v in t.scope.owned)))
         elif isinstance(t, ir.Check):
           items.append(
-            ("check", (t.err.exc, t.err.fmt, t.err.loc), expr_key(t.cond), tuple(expr_key(a) for a in t.args[:4]))
+            (
+              "check",
+              (
+                t.err.exc,
+                t.err.fmt,
+                t.err.loc,
+                t.err.context_locs,
+                tuple((c.exc, c.fmt, c.loc, c.context_locs) for c in t.err.children),
+              ),
+              expr_key(t.cond),
+              tuple(expr_key(a) for a in t.args[:5]),
+            )
           )
         elif isinstance(t, ir.ParLoop):
           items.append(

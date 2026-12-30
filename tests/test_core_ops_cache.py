@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -930,3 +931,222 @@ def test_prewarm_core_honors_user_prewarm_specs_and_shared_recipes(tmp_path, mon
     @core_op(prewarm_specs=((("float32", 1), ("float32", 1)),))
     def _bad_arity_prewarm(x):
       return x
+
+
+@pytest.mark.parametrize("n", [1, 3])
+def test_outlined_core_op_failure_preserves_error_across_jit_and_cache(n, tmp_path, monkeypatch):
+  """Regression for #830: outlined @core_op called from @par.jit preserves exact exception class, args, and notes."""
+  monkeypatch.setattr(par.config, "cache_dir", str(tmp_path))
+  clear_core_op_memory_cache()
+  reset_core_op_stats()
+
+  @core_op(op_id="test_boundary_read_830")
+  def read(x, i):
+    return x[i]
+
+  @par.jit(backend="c")
+  def call(x, i):
+    return read(x, i)
+
+  try:
+    x = np.arange(n, dtype=float)
+    for i in (n, n + 4):
+      with pytest.raises(IndexError) as expected:
+        read(x, i)
+      clear_core_op_memory_cache()
+      with pytest.raises(IndexError) as got:
+        call(x, i)
+      assert type(got.value) is type(expected.value)
+      assert got.value.args == expected.value.args
+      exp_notes = getattr(expected.value, "__notes__", [])
+      got_notes = getattr(got.value, "__notes__", [])
+      assert exp_notes and any(exp_notes[0] == note for note in got_notes)
+      assert any("called from compiled code" in note and "in call" in note for note in got_notes)
+      # Subsequent valid call succeeds cleanly with zero stale error state
+      assert call(x, n - 1) == x[-1]
+  finally:
+    get_core_op_registry().unregister("test_boundary_read_830")
+
+
+def test_outlined_core_op_multi_error_relocation_disk_hit_and_recovery(tmp_path, monkeypatch):
+  """Regression for #830: multiple @core_op error types, two ops in one caller, MemoryError, ABI check, & subprocess."""
+  monkeypatch.setattr(par.config, "cache_dir", str(tmp_path))
+  clear_core_op_memory_cache()
+  reset_core_op_stats()
+
+  @core_op(op_id="test_idx_op_830")
+  def idx_op(x, i):
+    return x[i]
+
+  @core_op(op_id="test_div_op_830")
+  def div_op(x, d):
+    if d < 0:
+      raise ValueError("negative divisor")
+    if d == 0:
+      raise ZeroDivisionError("division by zero")
+    q = 10 // d
+    return x[0] + float(q)
+
+  @core_op(op_id="test_alloc_op_830")
+  def alloc_op(n):
+    return np.empty(n, dtype=np.float64)
+
+  @par.jit(backend="c")
+  def multi_caller(x, i, j, d):
+    a = idx_op(x, i)
+    b = div_op(x, d)
+    c = idx_op(x, j)
+    return a + b + c
+
+  @par.jit(backend="c")
+  def alloc_caller(n):
+    return alloc_op(n)
+
+  try:
+    x2 = np.array([10.0, 20.0], dtype=np.float64)
+    x5 = np.arange(5, dtype=np.float64)
+
+    # 1. Direct vs cold/warm JIT caller parity across IndexError, ValueError, ZeroDivisionError
+    for arr, i_bad in ((x2, 4), (x5, 9)):
+      with pytest.raises(IndexError) as exp_idx:
+        idx_op(arr, i_bad)
+      with pytest.raises(IndexError) as got_idx1:
+        multi_caller(arr, i_bad, 0, 2)
+      assert got_idx1.value.args == exp_idx.value.args
+      with pytest.raises(IndexError) as got_idx2:
+        multi_caller(arr, 0, i_bad, 2)
+      assert got_idx2.value.args == exp_idx.value.args
+      # Distinct call sites produce distinct caller context notes while sharing the child error source note
+      assert getattr(got_idx1.value, "__notes__", []) != getattr(got_idx2.value, "__notes__", [])
+
+    with pytest.raises(ValueError) as exp_val:
+      div_op(x2, -3)
+    with pytest.raises(ValueError) as got_val:
+      multi_caller(x2, 0, 1, -3)
+    assert got_val.value.args == exp_val.value.args
+
+    with pytest.raises(ZeroDivisionError) as exp_zdiv:
+      div_op(x2, 0)
+    with pytest.raises(ZeroDivisionError) as got_zdiv:
+      multi_caller(x2, 0, 1, 0)
+    assert got_zdiv.value.args == exp_zdiv.value.args
+
+    # Clean recovery after all failures
+    assert multi_caller(x2, 0, 1, 2) == pytest.approx(10.0 + (10.0 + 5.0) + 20.0)
+
+    # 2. Fresh JIT caller after memory eviction hits disk cache and preserves exact errors
+    clear_core_op_memory_cache()
+    reset_core_op_stats()
+
+    @par.jit(backend="c")
+    def fresh_disk_caller(x, i, d):
+      return idx_op(x, i) + div_op(x, d)
+
+    with pytest.raises(IndexError, match="index 8 is out of bounds for axis 0 with size 2"):
+      fresh_disk_caller(x2, 8, 2)
+    with pytest.raises(ValueError, match="negative divisor"):
+      fresh_disk_caller(x2, 0, -1)
+    with pytest.raises(ZeroDivisionError):
+      fresh_disk_caller(x2, 0, 0)
+    assert fresh_disk_caller(x2, 1, 5) == pytest.approx(20.0 + (10.0 + 2.0))
+    disk_stats = get_core_op_stats()
+    assert disk_stats["core_op_compile_count"] == 0
+    assert disk_stats["core_op_cache_hits"] >= 2
+
+    # 3. Allocation failure (MemoryError) propagates across outlined boundary and recovers
+    with pytest.raises(MemoryError):
+      alloc_caller(10**16)
+    assert alloc_caller(3).shape == (3,)
+
+    # 4. Outlined calling convention ABI version is enforced on disk artifacts
+    core_ops_dir = tmp_path / "core" / "core_ops"
+    metas = list(core_ops_dir.glob("core_op_test_idx_op_830_*.meta.json"))
+    assert metas
+    meta_data = json.loads(metas[0].read_text(encoding="utf-8"))
+    assert meta_data["abi_ver"] == par.core_ops.CORE_OP_ABI_VER
+    meta_data["abi_ver"] = "core_op_abi_v2"
+    metas[0].write_text(json.dumps(meta_data), encoding="utf-8")
+    clear_core_op_memory_cache()
+    reset_core_op_stats()
+    with pytest.raises(IndexError, match="index 6 is out of bounds for axis 0 with size 2"):
+      idx_op(x2, 6)
+    assert get_core_op_stats()["core_op_compile_count"] == 1
+  finally:
+    for op_id in ("test_idx_op_830", "test_div_op_830", "test_alloc_op_830"):
+      get_core_op_registry().unregister(op_id)
+
+  # 5. Subprocess disk-cache parity for outlined JIT wrapper (cold process + fresh disk-hit process)
+  cache_sub = tmp_path / "sub_cache_830"
+  script = tmp_path / "sub_830.py"
+  script.write_text(
+    "import json, numpy as np, parakeet as par\n"
+    "from parakeet.core_ops import core_op, clear_core_op_memory_cache, get_core_op_stats\n"
+    "@core_op\n"
+    "def read(x, i):\n"
+    "  return x[i]\n"
+    "@par.jit(backend='c')\n"
+    "def wrapped(x, i):\n"
+    "  return read(x, i)\n"
+    "cases = []\n"
+    "for n, idx in ((1, 4), (3, 7)):\n"
+    "  x = np.arange(n, dtype=float)\n"
+    "  clear_core_op_memory_cache()\n"
+    "  try:\n"
+    "    read(x, idx)\n"
+    "  except Exception as e:\n"
+    "    d_err = {'type': type(e).__name__, 'args': list(e.args), 'notes': list(getattr(e, '__notes__', []))}\n"
+    "  clear_core_op_memory_cache()\n"
+    "  try:\n"
+    "    wrapped(x, idx)\n"
+    "  except Exception as e:\n"
+    "    w_err = {'type': type(e).__name__, 'args': list(e.args), 'notes': list(getattr(e, '__notes__', []))}\n"
+    "  ok = float(wrapped(x, n - 1))\n"
+    "  cases.append({'direct': d_err, 'wrapped': w_err, 'ok': ok})\n"
+    "print(json.dumps({'cases': cases, 'stats': get_core_op_stats()}))\n",
+    encoding="utf-8",
+  )
+  env = _subprocess_env(cache_sub)
+  p1 = subprocess.run([sys.executable, str(script)], env=env, check=True, capture_output=True, text=True)
+  d1 = json.loads(p1.stdout.strip().splitlines()[-1])
+  assert d1["stats"]["core_op_compile_count"] == 1
+  for case, expected_ok in zip(d1["cases"], (0.0, 2.0), strict=True):
+    assert case["wrapped"]["type"] == case["direct"]["type"] == "IndexError"
+    assert case["wrapped"]["args"] == case["direct"]["args"]
+    assert case["direct"]["notes"][0] in case["wrapped"]["notes"]
+    assert any("called from compiled code" in note and "in wrapped" in note for note in case["wrapped"]["notes"])
+    assert case["ok"] == expected_ok
+
+  p2 = subprocess.run([sys.executable, str(script)], env=env, check=True, capture_output=True, text=True)
+  d2 = json.loads(p2.stdout.strip().splitlines()[-1])
+  assert d2["stats"]["core_op_compile_count"] == 0
+  assert d2["stats"]["core_op_cache_hits"] >= 2
+  assert d2["cases"] == d1["cases"]
+
+
+def test_outlined_core_op_cuda_sim_error_boundary(tmp_path, monkeypatch):
+  """Regression for #830/#846: GPU @core_op errors propagate without unraisablehook leaks and recover cleanly."""
+  if sys.platform == "win32":
+    pytest.skip("CUDA simulator test targets POSIX")
+  monkeypatch.setattr(par.config, "cache_dir", str(tmp_path))
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  clear_core_op_memory_cache()
+  lost: list[Any] = []
+  monkeypatch.setattr("sys.unraisablehook", lambda event: lost.append(event.exc_type))
+
+  @core_op(op_id="test_gpu_gather_830")
+  def gpu_gather(x, idx):
+    return x[idx]
+
+  @par.jit(backend="cuda")
+  def call_gpu_gather(x, idx):
+    return gpu_gather(x, idx)
+
+  try:
+    x = np.arange(3, dtype=np.float32)
+    with pytest.raises(IndexError, match="index 9 is out of bounds for axis 0 with size 3"):
+      call_gpu_gather(x, np.array([0, 9], dtype=np.int64))
+    assert lost == []
+    got_ok = call_gpu_gather(x, np.array([2, 0], dtype=np.int64))
+    np.testing.assert_array_equal(got_ok, np.array([2.0, 0.0], dtype=np.float32))
+  finally:
+    get_core_op_registry().unregister("test_gpu_gather_830")

@@ -55,7 +55,7 @@ from ..syntax.ops import ONE, ZERO, I, cast, cmp
 from ..syntax.values import ArrayVal, PyFunc, Root
 from ..target import TargetProfile
 
-CORE_OP_ABI_VER = "core_op_abi_v2"
+CORE_OP_ABI_VER = "core_op_abi_v3"
 _VALID_POLICIES = frozenset({"outlined", "inline", "adaptive"})
 _PREWARM_TARGET_ALIASES = {
   "cpu": "cpu",
@@ -858,45 +858,61 @@ def _deserialize_results_plan(data: list[list]) -> list[tuple]:
   return out
 
 
+def _serialize_loc(loc: SourceLocation | None) -> dict[str, Any] | None:
+  if loc is None:
+    return None
+  return {
+    "filename": str(loc.filename),
+    "lineno": int(loc.lineno),
+    "col": int(loc.col),
+    "end_col": None if loc.end_col is None else int(loc.end_col),
+    "function": str(loc.function),
+  }
+
+
+def _deserialize_loc(raw_loc: dict[str, Any] | None) -> SourceLocation | None:
+  if raw_loc is None:
+    return None
+  return SourceLocation(
+    filename=str(raw_loc["filename"]),
+    lineno=int(raw_loc["lineno"]),
+    col=int(raw_loc.get("col", 0)),
+    end_col=None if raw_loc.get("end_col") is None else int(raw_loc["end_col"]),
+    function=str(raw_loc.get("function", "?")),
+  )
+
+
 def _serialize_errors(errors: Sequence[ir.ErrorInfo]) -> list[dict[str, Any]]:
   out: list[dict[str, Any]] = []
   for err in errors:
-    loc = err.loc
-    out.append(
-      {
-        "exc": str(err.exc),
-        "fmt": str(err.fmt),
-        "loc": None
-        if loc is None
-        else {
-          "filename": str(loc.filename),
-          "lineno": int(loc.lineno),
-          "col": int(loc.col),
-          "end_col": None if loc.end_col is None else int(loc.end_col),
-          "function": str(loc.function),
-        },
-      }
-    )
+    entry: dict[str, Any] = {
+      "exc": str(err.exc),
+      "fmt": str(err.fmt),
+      "loc": _serialize_loc(err.loc),
+    }
+    if err.context_locs:
+      entry["context_locs"] = [loc_d for loc in err.context_locs if (loc_d := _serialize_loc(loc)) is not None]
+    out.append(entry)
   return out
 
 
 def _deserialize_errors(data: list[dict[str, Any]]) -> tuple[ir.ErrorInfo, ...]:
   out: list[ir.ErrorInfo] = []
   for item in data:
-    raw_loc = item.get("loc")
-    loc = (
-      None
-      if raw_loc is None
-      else SourceLocation(
-        filename=str(raw_loc["filename"]),
-        lineno=int(raw_loc["lineno"]),
-        col=int(raw_loc.get("col", 0)),
-        end_col=None if raw_loc.get("end_col") is None else int(raw_loc["end_col"]),
-        function=str(raw_loc.get("function", "?")),
-      )
-    )
-    out.append(ir.ErrorInfo(exc=str(item["exc"]), fmt=str(item["fmt"]), loc=loc))
+    loc = _deserialize_loc(item.get("loc"))
+    raw_ctx = item.get("context_locs") or ()
+    ctx_locs = tuple(cl for raw_cl in raw_ctx if (cl := _deserialize_loc(raw_cl)) is not None)
+    out.append(ir.ErrorInfo(exc=str(item["exc"]), fmt=str(item["fmt"]), loc=loc, context_locs=ctx_locs))
   return tuple(out)
+
+
+def _relocate_error_info(err: ir.ErrorInfo, caller_loc: SourceLocation | None) -> ir.ErrorInfo:
+  """Relocate a child ``ErrorInfo`` into an enclosing caller while preserving its
+  original exception class, format string, source span, and enclosing call context."""
+  if err.loc is None:
+    return ir.ErrorInfo(exc=err.exc, fmt=err.fmt, loc=caller_loc, context_locs=err.context_locs)
+  ctx = (*err.context_locs, caller_loc) if caller_loc is not None else err.context_locs
+  return ir.ErrorInfo(exc=err.exc, fmt=err.fmt, loc=err.loc, context_locs=ctx)
 
 
 @dataclass(frozen=True)
@@ -1341,18 +1357,21 @@ class CompiledCoreOp:
     self.implicit_specs: tuple[CoreOpImplicitSpec, ...] = tuple(implicit_specs)
     self.spec = spec
     self.backend = backend
+    self._gpu_invoke_py = None
     self._trampoline = None
 
     if backend_kind in ("cuda", "metal") and spec is not None and backend is not None:
-      self._trampoline = self._make_gpu_trampoline(backend, spec, self.entry)
+      self._gpu_invoke_py, self._trampoline = self._make_gpu_invokers(
+        backend, spec, self.entry, len(self.errors), f"core_op_{self.cache_key.op_id}"
+      )
       self.dispatch_addr = ctypes.cast(self._trampoline, ctypes.c_void_p).value or 0
     else:
       self.dispatch_addr = ctypes.cast(self.entry, ctypes.c_void_p).value or 0
     self._dispatch_addr_i64 = _signed_i64_addr(self.dispatch_addr)
 
   @staticmethod
-  def _make_gpu_trampoline(backend, spec, entry_fn):
-    def _trampoline(ia_ptr, fa_ptr, io_ptr, fo_ptr, eo_ptr) -> int:
+  def _make_gpu_invokers(backend, spec, entry_fn, static_err_count: int, err_name: str):
+    def _run_py(ia_ptr, fa_ptr, io_ptr, fo_ptr, eo_ptr) -> int:
       dev = backend.device()
       if dev is None:
         return int(entry_fn(ia_ptr, fa_ptr, io_ptr, fo_ptr, eo_ptr))
@@ -1360,6 +1379,7 @@ class CompiledCoreOp:
       if getattr(dev, "_native", None) is not None and getattr(dev._state, "native_token", None) is not None:
         dev.flush(mid_call=True)
       token = dev.begin_call(spec, [], pinned=None)
+      rc = 0
       try:
         cb_addr = getattr(dev, "_py_callback_addr", dev.callback_address)
         ia_arr = ctypes.cast(ia_ptr, ctypes.POINTER(ctypes.c_int64))
@@ -1368,13 +1388,32 @@ class CompiledCoreOp:
         rc = int(entry_fn(ia_ptr, fa_ptr, io_ptr, fo_ptr, eo_ptr))
         # Bring all core_op host-backed outputs into sync without retiring outer DEV_ONLY slots.
         dev.flush(mid_call=True)
-        return rc
       finally:
         pending = dev.end_call(token)
         if pending is not None:
           raise pending
+      if rc != 0 and eo_ptr:
+        live_errors = getattr(spec.module, "errors", ())
+        if len(live_errors) > static_err_count:
+          eo_arr = ctypes.cast(eo_ptr, ctypes.POINTER(ctypes.c_int64))
+          ceid = int(eo_arr[0])
+          if static_err_count <= ceid < len(live_errors):
+            raise decode_runtime_error(err_name, live_errors, [int(eo_arr[k]) for k in range(5)])
+      return rc
 
-    return _CORE_OP_ENTRY_CFUNC(_trampoline)
+    def _trampoline(ia_ptr, fa_ptr, io_ptr, fo_ptr, eo_ptr) -> int:
+      try:
+        return int(_run_py(ia_ptr, fa_ptr, io_ptr, fo_ptr, eo_ptr))
+      except BaseException as exc:  # noqa: BLE001 - never let Python exceptions escape ctypes
+        dev = backend.device()
+        stack = getattr(getattr(dev, "_state", None), "stack", None) if dev is not None else None
+        if stack:
+          outer = stack[-1]
+          if outer.pending is None:
+            outer.pending = exc
+        return 1
+
+    return _run_py, _CORE_OP_ENTRY_CFUNC(_trampoline)
 
   def get_dispatch_addr_i64(self) -> np.int64:
     """Stable getter used by ``Elaborator.implicit_value`` to supply the live function pointer."""
@@ -1465,16 +1504,17 @@ class CompiledCoreOp:
     fo = (ctypes.c_double * self.n_fo)()
     eo = (ctypes.c_int64 * 5)()
 
-    if self.backend_kind in ("cuda", "metal") and self.spec is not None:
+    if self.backend_kind in ("cuda", "metal") and self.spec is not None and self._gpu_invoke_py is not None:
       rc = int(
-        self._trampoline(
+        self._gpu_invoke_py(
           ctypes.addressof(ia), ctypes.addressof(fa), ctypes.addressof(io), ctypes.addressof(fo), ctypes.addressof(eo)
         )
       )
     else:
       rc = int(self.entry(ia, fa, io, fo, eo))
     if rc != 0:
-      raise decode_runtime_error(f"core_op_{self.cache_key.op_id}", self.errors, eo)
+      live_errors = getattr(self.spec.module, "errors", self.errors) if self.spec is not None else self.errors
+      raise decode_runtime_error(f"core_op_{self.cache_key.op_id}", live_errors, eo)
 
     res_iter = iter(self.results_plan)
 
@@ -1685,53 +1725,59 @@ class CoreOpCache:
           return disk_hit
 
       # Standalone, shape-polymorphic, strided-descriptor compilation (zero caller/shape leakage).
-      use_parallel = True if backend_kind == "cpu" else backend.parallel
-      options = Options(
-        bounds_check=True,
-        fusion=True,
-        tiling=True,
-        verify=bool(config.verify),
-        parallel=use_parallel,
-        blas=(backend_kind == "cpu" and bool(config.blas) and blas.available()),
-        target=target_profile,
-        tile_bytes=config.tile_bytes,
-        shape_specialization=False,
-        disjoint_inputs=False,
-      )
-      state = ElabState()
-      keys_pair = (compile_arg_keys, ())
-      while True:
-        try:
-          elaborated = Elaborator(op.fn, (param_names, *keys_pair), state, options, leaf_shapes={}).run()
-          break
-        except Restart:
-          state.restarts += 1
-          if state.restarts > MAX_RESTARTS:
-            raise RuntimeError(f"@core_op '{op.op_id}' elaboration did not converge") from None
+      # Preserve the enclosing Elaborator's Var._counter so compiling a cold @core_op mid-elaboration
+      # never collides with or perturbs the caller's variable UIDs.
+      saved_var_counter = ir.Var._counter
+      try:
+        use_parallel = True if backend_kind == "cpu" else backend.parallel
+        options = Options(
+          bounds_check=True,
+          fusion=True,
+          tiling=True,
+          verify=bool(config.verify),
+          parallel=use_parallel,
+          blas=(backend_kind == "cpu" and bool(config.blas) and blas.available()),
+          target=target_profile,
+          tile_bytes=config.tile_bytes,
+          shape_specialization=False,
+          disjoint_inputs=False,
+        )
+        state = ElabState()
+        keys_pair = (compile_arg_keys, ())
+        while True:
+          try:
+            elaborated = Elaborator(op.fn, (param_names, *keys_pair), state, options, leaf_shapes={}).run()
+            break
+          except Restart:
+            state.restarts += 1
+            if state.restarts > MAX_RESTARTS:
+              raise RuntimeError(f"@core_op '{op.op_id}' elaboration did not converge") from None
 
-      explicit_leaf_count = sum(_count_runtime_leaves(k) for k in compile_arg_keys)
-      implicit_specs, can_outline, can_persist_implicits = _extract_implicit_specs(
-        op, elaborated.implicits, dep.globals_map, dep.visited_fn_ids
-      )
-      runtime_implicit_count = sum(1 for s in implicit_specs if s.has_runtime_leaf)
-      if not can_outline or (explicit_leaf_count + runtime_implicit_count != len(elaborated.function.params)):
-        return None
+        explicit_leaf_count = sum(_count_runtime_leaves(k) for k in compile_arg_keys)
+        implicit_specs, can_outline, can_persist_implicits = _extract_implicit_specs(
+          op, elaborated.implicits, dep.globals_map, dep.visited_fn_ids
+        )
+        runtime_implicit_count = sum(1 for s in implicit_specs if s.has_runtime_leaf)
+        if not can_outline or (explicit_leaf_count + runtime_implicit_count != len(elaborated.function.params)):
+          return None
 
-      if count_event:
-        record_core_op_event("miss")
-        record_core_op_event("compile")
+        if count_event:
+          record_core_op_event("miss")
+          record_core_op_event("compile")
 
-      pipeline.run(elaborated.function, options)
+        pipeline.run(elaborated.function, options)
 
-      should_persist = bool(allow_disk and can_persist_implicits)
-      planner = None if dev is None else dev.planner(target_profile)
-      if should_persist:
-        lib_path: Path | None = core_dir / f"{key.filename_stem}{tc.ext}"
-        module = CModule(elaborated.function, planner, namespace="core", output_path=lib_path)
-      else:
-        module = CModule(elaborated.function, planner, namespace="user", output_path=None)
-      if planner is not None:
-        planner.report_fallbacks(elaborated.function.name)
+        should_persist = bool(allow_disk and can_persist_implicits)
+        planner = None if dev is None else dev.planner(target_profile)
+        if should_persist:
+          lib_path: Path | None = core_dir / f"{key.filename_stem}{tc.ext}"
+          module = CModule(elaborated.function, planner, namespace="core", output_path=lib_path)
+        else:
+          module = CModule(elaborated.function, planner, namespace="user", output_path=None)
+        if planner is not None:
+          planner.report_fallbacks(elaborated.function.name)
+      finally:
+        ir.Var._counter = saved_var_counter
 
       spec = Specialization(f"core_op_{op.op_id}", keys_pair, elaborated, module, backend, None)
       compiled = CompiledCoreOp(
@@ -2162,14 +2208,18 @@ class CoreOp:
       disjoint_inputs=False,
     )
     state = ElabState()
-    while True:
-      try:
-        elab = Elaborator(self.fn, (param_names, compile_arg_keys, ()), state, options, leaf_shapes={}).run()
-        break
-      except Restart:
-        state.restarts += 1
-        if state.restarts > MAX_RESTARTS:
-          return self.max_inline_ops + 1
+    saved_var_counter = ir.Var._counter
+    try:
+      while True:
+        try:
+          elab = Elaborator(self.fn, (param_names, compile_arg_keys, ()), state, options, leaf_shapes={}).run()
+          break
+        except Restart:
+          state.restarts += 1
+          if state.restarts > MAX_RESTARTS:
+            return self.max_inline_ops + 1
+    finally:
+      ir.Var._counter = saved_var_counter
     count = sum(1 for st in ir.walk_stmts(elab.function.body) if isinstance(st, _COARSE_OP_TYPES))
     self._coarse_op_cache[dtypes_key] = count
     return count
@@ -2287,6 +2337,10 @@ class CoreOp:
     else:
       fo_buf = Null(BufType(Float64))
 
+    eo_buf = Var(f"core_eo_{call_site_tag}", BufType(Int64))
+    el.emit(Alloc(eo_buf, Const(5, I), True))
+    el.scope.owned.append(eo_buf)
+
     # 3. Pack input descriptors into ia_buf / fa_buf (header slots 0..11 filled in C from rt).
     i_pos = runtime_c.HEADER_SLOTS
     f_pos = 0
@@ -2324,20 +2378,41 @@ class CoreOp:
           el.emit(Store(ia_buf, Const(i_pos, I), cast(sc, Int64)))
           i_pos += 1
 
-    # 4. Invoke the precompiled Tier-1 core op binary directly via parakeet_core_op_invoke.
+    # 4. Invoke the precompiled Tier-1 core op binary directly via parakeet_core_op_invoke,
+    #    forwarding child error descriptors (ID + 4 dynamic args) across the call boundary.
     rc = Var("core_rc", I)
     el.emit(
       Assign(
         rc,
         RtCall(
           "core_op_invoke",
-          (cast(fn_addr_var, Int64), ia_buf, fa_buf, io_buf, fo_buf),
+          (cast(fn_addr_var, Int64), ia_buf, fa_buf, io_buf, fo_buf, eo_buf),
           I,
           pure=False,
         ),
       )
     )
-    el.check(cmp("eq", rc, ZERO), "RuntimeError", f"core_op '{self.op_id}' failed at runtime")
+    caller_loc = el.loc()
+    relocated_errors = tuple(_relocate_error_info(err, caller_loc) for err in compiled.errors)
+    fallback_err = ir.ErrorInfo(
+      "RuntimeError",
+      f"core_op '{self.op_id}' failed at runtime (code={{0}})",
+      caller_loc,
+      children=relocated_errors,
+    )
+    el.emit(
+      ir.Check(
+        cmp("eq", rc, ZERO),
+        fallback_err,
+        (
+          Load(eo_buf, Const(0, I)),
+          Load(eo_buf, Const(1, I)),
+          Load(eo_buf, Const(2, I)),
+          Load(eo_buf, Const(3, I)),
+          Load(eo_buf, Const(4, I)),
+        ),
+      )
+    )
 
     # 5. Unpack output descriptors back into caller ArrayVal / scalar Expr values.
     res_iter = iter(compiled.results_plan)

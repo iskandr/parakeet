@@ -264,6 +264,8 @@ class ErrorInfo:
   exc: str  # name of a built-in exception class
   fmt: str  # message; "{0}", "{1}", ... are filled with int64 runtime values
   loc: SourceLocation | None = None
+  context_locs: tuple[SourceLocation, ...] = ()
+  children: tuple[ErrorInfo, ...] = ()
 
 
 @dataclass(eq=False)

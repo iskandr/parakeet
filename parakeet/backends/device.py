@@ -147,6 +147,11 @@ def make_runtime_error(info: ir.ErrorInfo, args: list[int]) -> BaseException:
     line = info.loc.line()
     if line:
       exc.add_note("    " + line.strip())
+  for cloc in info.context_locs:
+    exc.add_note(f"called from compiled code at {cloc.short()}")
+    cline = cloc.line()
+    if cline:
+      exc.add_note("    " + cline.strip())
   return exc
 
 

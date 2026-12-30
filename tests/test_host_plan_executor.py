@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import gc
 import math
+from typing import Any
 from unittest.mock import patch
 
 import numpy as np
@@ -872,3 +873,344 @@ def test_host_plan_jit_automatic_cpu_dispatch_and_fallback(tmp_path, monkeypatch
 
     assert u64_add(np.uint64(5)) == np.uint64(6)
     assert type(u64_add.specializations[0].module) is CModule
+
+
+def _make_simple_parloop_fn(name: str = "sub") -> tuple[ir.Function, ir.ParLoop]:
+  n, c, i, j = [ir.Var(k, I) for k in ("n", "c", "i", "j")]
+  dst = ir.Var("dst", BufType(Float64))
+  loop = ir.ParLoop(n, ir.Const(1, I), c, i, j, [ir.Store(dst, i, ir.Const(1.0, Float64))], ir.Scope("loop"))
+  return ir.Function(name, [n, dst], [loop], [], ir.Scope(f"{name}_s")), loop
+
+
+@pytest.mark.parametrize("mode", ["worker", "cuda"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_host_plan_kernel_descriptor_binding_direct_vs_callsub(mode: str, nested: bool) -> None:
+  """Regression for #829: identical ParLoop gets identical descriptor & pointers directly or behind CallSub."""
+  fn, _ = _make_simple_parloop_fn("sub")
+  if nested:
+    params = fn.params
+    fn = ir.Function("parent", params, [ir.CallSub(0, tuple(params), ())], [], ir.Scope("p"), subfunctions=[fn])
+  plan = hpe.compile_host_plan(fn, kernel_dispatch=mode)
+  assert plan is not None
+  assert plan.has_kernels
+  seen: list[tuple[int, list[int], int | None]] = []
+
+  def capture(kid, *args):
+    ptrs = list(args[-1])
+    n_val = ctypes.c_int64.from_address(ptrs[0]).value if ptrs else None
+    seen.append((kid, ptrs, n_val))
+    return 0
+
+  out = np.zeros(3, dtype=np.float64)
+  plan.run((3, out), worker_cb=capture, cuda_launch_cb=capture)
+  assert len(seen) == 1
+  kid, pointers, n_val = seen[0]
+  assert len(pointers) == 2
+  assert out.ctypes.data in pointers
+  assert 0 <= kid < len(plan.kernel_specs)
+  assert plan.kernel_specs[kid]["n_args"] == len(pointers)
+  assert n_val == 3
+
+
+@pytest.mark.parametrize("mode", ["worker", "cuda"])
+def test_host_plan_call_tree_unique_kernel_ids_and_reused_subplan(mode: str) -> None:
+  """Regression for #829: root + two distinct children + grandchild + reused subplan share one kernel table."""
+  # Grandchild (2 args: n, dst)
+  gn, gc_v, gi, gj = [ir.Var(k, I) for k in ("gn", "gc", "gi", "gj")]
+  g_dst = ir.Var("g_dst", BufType(Float64))
+  g_loop = ir.ParLoop(gn, ir.Const(1, I), gc_v, gi, gj, [ir.Store(g_dst, gi, ir.Const(5.0, Float64))], ir.Scope("gl"))
+  grandchild = ir.Function("grandchild", [gn, g_dst], [g_loop], [], ir.Scope("gs"))
+
+  # Child A (3 args: n, scale: float64, dst) + calls grandchild
+  an, ac, ai, aj = [ir.Var(k, I) for k in ("an", "ac", "ai", "aj")]
+  a_scale = ir.Var("a_scale", Float64)
+  a_dst = ir.Var("a_dst", BufType(Float64))
+  a_loop = ir.ParLoop(an, ir.Const(1, I), ac, ai, aj, [ir.Store(a_dst, ai, a_scale)], ir.Scope("al"))
+  child_a = ir.Function(
+    "child_a",
+    [an, a_scale, a_dst],
+    [ir.CallSub(0, (an, a_dst), ()), a_loop],
+    [],
+    ir.Scope("as"),
+    subfunctions=[grandchild],
+  )
+
+  # Child B (4 args: n, bias: int64, src, dst) — reused twice by root with different arguments
+  bn, b_bias, bc, bi, bj = [ir.Var(k, I) for k in ("bn", "b_bias", "bc", "bi", "bj")]
+  b_src = ir.Var("b_src", BufType(Float64))
+  b_dst = ir.Var("b_dst", BufType(Float64))
+  b_val = ir.Prim("add", (ir.Load(b_src, bi), ir.Cast(b_bias, Float64)), Float64)
+  b_loop = ir.ParLoop(bn, ir.Const(1, I), bc, bi, bj, [ir.Store(b_dst, bi, b_val)], ir.Scope("bl"))
+  child_b = ir.Function("child_b", [bn, b_bias, b_src, b_dst], [b_loop], [], ir.Scope("bs"))
+
+  # Kernel-free helper child (verifies subplan.has_kernels stays False even with shared root table)
+  hn = ir.Var("hn", I)
+  child_pure = ir.Function("child_pure", [hn], [], [ir.Prim("add", (hn, ir.Const(1, I)), I)], ir.Scope("hs"))
+
+  # Root (3 args: n, src, dst) + calls child_pure, child_a, child_b twice, and runs its own ParLoop
+  rn, rc, ri, rj = [ir.Var(k, I) for k in ("rn", "rc", "ri", "rj")]
+  r_src = ir.Var("r_src", BufType(Float64))
+  r_dst = ir.Var("r_dst", BufType(Float64))
+  r_out2 = ir.Var("r_out2", BufType(Float64))
+  r_plus = ir.Var("r_plus", I)
+  r_loop = ir.ParLoop(rn, ir.Const(1, I), rc, ri, rj, [ir.Store(r_dst, ri, ir.Load(r_src, ri))], ir.Scope("rl"))
+  root = ir.Function(
+    "root",
+    [rn, r_src, r_dst, r_out2],
+    [
+      ir.CallSub(2, (rn,), (r_plus,)),
+      r_loop,
+      ir.CallSub(0, (rn, ir.Const(2.5, Float64), r_dst), ()),
+      ir.CallSub(1, (rn, ir.Const(10, I), r_dst, r_out2), ()),
+      ir.CallSub(1, (rn, ir.Const(100, I), r_out2, r_dst), ()),
+    ],
+    [r_plus],
+    ir.Scope("rs"),
+    subfunctions=[child_a, child_b, child_pure],
+  )
+
+  plan = hpe.compile_host_plan(root, kernel_dispatch=mode)
+  assert plan is not None
+  assert plan.has_kernels
+  assert plan.subplans[0].has_kernels
+  assert plan.subplans[1].has_kernels
+  assert not plan.subplans[2].has_kernels
+
+  # All 4 distinct loops (grandchild, child_a, child_b, root) have unique IDs in root.kernel_specs
+  assert len(plan.kernel_specs) == 4
+  assert [s["id"] for s in plan.kernel_specs] == [0, 1, 2, 3]
+  loop_to_kid = {id(s["loop"]): s["id"] for s in plan.kernel_specs}
+  assert len(loop_to_kid) == 4
+  kid_g = loop_to_kid[id(g_loop)]
+  kid_a = loop_to_kid[id(a_loop)]
+  kid_b = loop_to_kid[id(b_loop)]
+  kid_r = loop_to_kid[id(r_loop)]
+  assert plan.kernel_specs[kid_g]["n_args"] == 2
+  assert plan.kernel_specs[kid_a]["n_args"] == 3
+  assert plan.kernel_specs[kid_b]["n_args"] == 4
+  assert plan.kernel_specs[kid_r]["n_args"] == 3
+
+  events: list[tuple[int, int, tuple[Any, ...]]] = []
+
+  def dispatch(kid: int, *rest: Any) -> int:
+    ptrs: list[int] = rest[-1]
+    n_val = ctypes.c_int64.from_address(ptrs[0]).value
+    if kid == kid_r:
+      src = np.ctypeslib.as_array((ctypes.c_double * n_val).from_address(ptrs[1]))
+      dst = np.ctypeslib.as_array((ctypes.c_double * n_val).from_address(ptrs[2]))
+      dst[:] = src
+      events.append((kid, len(ptrs), (n_val,)))
+    elif kid == kid_g:
+      dst = np.ctypeslib.as_array((ctypes.c_double * n_val).from_address(ptrs[1]))
+      dst[:] += 5.0
+      events.append((kid, len(ptrs), (n_val,)))
+    elif kid == kid_a:
+      scale = ctypes.c_double.from_address(ptrs[1]).value
+      dst = np.ctypeslib.as_array((ctypes.c_double * n_val).from_address(ptrs[2]))
+      dst[:] *= scale
+      events.append((kid, len(ptrs), (n_val, scale)))
+    elif kid == kid_b:
+      bias = ctypes.c_int64.from_address(ptrs[1]).value
+      src = np.ctypeslib.as_array((ctypes.c_double * n_val).from_address(ptrs[2]))
+      dst = np.ctypeslib.as_array((ctypes.c_double * n_val).from_address(ptrs[3]))
+      dst[:] = src + float(bias)
+      events.append((kid, len(ptrs), (n_val, bias)))
+    else:
+      return -99
+    return 0
+
+  src_arr = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+  dst_arr = np.zeros(4, dtype=np.float64)
+  out2_arr = np.zeros(4, dtype=np.float64)
+  (got_plus,) = plan.run((4, src_arr, dst_arr, out2_arr), worker_cb=dispatch, cuda_launch_cb=dispatch)
+  assert got_plus == 5
+  assert events == [
+    (kid_r, 3, (4,)),
+    (kid_g, 2, (4,)),
+    (kid_a, 3, (4, 2.5)),
+    (kid_b, 4, (4, 10)),
+    (kid_b, 4, (4, 100)),
+  ]
+  # Check exact dataflow across every stage: (src + 5) * 2.5 -> +10 in out2 -> +100 in dst
+  expected_out2 = (src_arr + 5.0) * 2.5 + 10.0
+  np.testing.assert_allclose(out2_arr, expected_out2, rtol=0.0, atol=0.0)
+  np.testing.assert_allclose(dst_arr, expected_out2 + 100.0, rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("mode", ["worker", "cuda"])
+def test_host_plan_rejects_unknown_kernel_id_and_mismatched_descriptor(mode: str) -> None:
+  """Regression for #829: unknown kernel IDs and descriptor mismatches raise ValueError before execution."""
+  fn, _ = _make_simple_parloop_fn("bad_id_fn")
+  plan = hpe.compile_host_plan(fn, kernel_dispatch=mode)
+  assert plan is not None
+  called = 0
+
+  def cb(*_args):
+    nonlocal called
+    called += 1
+    return 0
+
+  # Unknown kernel ID before materialization
+  bad_id_plan = hpe.compile_host_plan(fn, kernel_dispatch=mode)
+  assert bad_id_plan is not None
+  for op in bad_id_plan.ops:
+    if op.opcode in (hpe.OP_CALL_WORKER, hpe.OP_LAUNCH_CUDA):
+      op.aux = 7
+  with pytest.raises(ValueError, match="unknown kernel id 7"):
+    bad_id_plan.run((3, np.zeros(3)), worker_cb=cb, cuda_launch_cb=cb)
+  assert called == 0
+
+  # Mismatched descriptor n_args before materialization
+  bad_nargs_plan = hpe.compile_host_plan(fn, kernel_dispatch=mode)
+  assert bad_nargs_plan is not None
+  bad_nargs_plan.kernel_specs[0]["n_args"] = 5
+  with pytest.raises(ValueError, match="arg count mismatch"):
+    bad_nargs_plan.run((3, np.zeros(3)), worker_cb=cb, cuda_launch_cb=cb)
+  assert called == 0
+
+  # Valid run succeeds, then clearing kernel_specs after materialization is still rejected pre-execution
+  assert plan.run((3, np.zeros(3)), worker_cb=cb, cuda_launch_cb=cb) == ()
+  assert called == 1
+  plan.kernel_specs.clear()
+  with pytest.raises(ValueError, match="unknown kernel id 0"):
+    plan.run((3, np.zeros(3)), worker_cb=cb, cuda_launch_cb=cb)
+  assert called == 1
+
+
+def _make_two_stage_parloop_fn(nested: bool = False) -> ir.Function:
+  """Function allocating an owned temp buffer and running two sequential ParLoops (to verify abort)."""
+  n, c1, i1, j1, c2, i2, j2 = [ir.Var(k, I) for k in ("n", "c1", "i1", "j1", "c2", "i2", "j2")]
+  tmp = ir.Var("tmp", BufType(Float64))
+  dst1 = ir.Var("dst1", BufType(Float64))
+  dst2 = ir.Var("dst2", BufType(Float64))
+  loop1 = ir.ParLoop(n, ir.Const(1, I), c1, i1, j1, [ir.Store(dst1, i1, ir.Const(1.0, Float64))], ir.Scope("l1"))
+  loop2 = ir.ParLoop(n, ir.Const(1, I), c2, i2, j2, [ir.Store(dst2, i2, ir.Const(2.0, Float64))], ir.Scope("l2"))
+  if not nested:
+    return ir.Function("two_stage", [n, dst1, dst2], [ir.Alloc(tmp, n, zero=True), loop1, loop2], [], ir.Scope("f"))
+  sub = ir.Function("stage_sub", [n, dst1], [ir.Alloc(tmp, n, zero=True), loop1], [], ir.Scope("sub"))
+  parent_tmp = ir.Var("parent_tmp", BufType(Float64))
+  return ir.Function(
+    "two_stage_nested",
+    [n, dst1, dst2],
+    [ir.Alloc(parent_tmp, n, zero=True), ir.CallSub(0, (n, dst1), ()), loop2],
+    [],
+    ir.Scope("top"),
+    subfunctions=[sub],
+  )
+
+
+def _make_two_stage_blas_plan() -> hpe.HostPlan:
+  """Hand-constructed HostPlan with owned allocation + two OP_CALL_BLAS ops to test the BLAS exception boundary."""
+  ops = [
+    hpe.ParakeetExecOp(opcode=hpe.OP_ALLOC_BUF, subop=1, dst=2, a=0, imm_i64=8),
+    hpe.ParakeetExecOp(opcode=hpe.OP_CALL_BLAS, aux=0, arg_offset=0, n_args=2),
+    hpe.ParakeetExecOp(opcode=hpe.OP_CALL_BLAS, aux=1, arg_offset=2, n_args=2),
+    hpe.ParakeetExecOp(opcode=hpe.OP_RETURN),
+  ]
+  return hpe.HostPlan(
+    name="two_stage_blas",
+    ops=ops,
+    arg_pool=[0, 0, 0, 1],
+    arg_kinds=[hpe.ARG_I64, hpe.ARG_BUF, hpe.ARG_I64, hpe.ARG_BUF],
+    n_i_slots=1,
+    n_f_slots=0,
+    n_b_slots=3,
+    param_slots=[("n", hpe.ARG_I64, 0, I), ("dst1", hpe.ARG_BUF, 0, Float64), ("dst2", hpe.ARG_BUF, 1, Float64)],
+    result_slots=[],
+    errors=[],
+  )
+
+
+@pytest.mark.parametrize("kind", ["worker", "cuda", "worker_nested", "blas"])
+def test_host_plan_callback_exception_boundary_and_recovery(kind: str, monkeypatch: pytest.MonkeyPatch) -> None:
+  """Regression for #846: unified exception boundary for worker, CUDA, and BLAS callbacks."""
+  lost: list[Any] = []
+  monkeypatch.setattr("sys.unraisablehook", lambda event: lost.append(event.exc_type))
+
+  if kind == "blas":
+    plan = _make_two_stage_blas_plan()
+  elif kind == "worker_nested":
+    plan = hpe.compile_host_plan(_make_two_stage_parloop_fn(nested=True), kernel_dispatch="worker")
+  else:
+    plan = hpe.compile_host_plan(_make_two_stage_parloop_fn(nested=False), kernel_dispatch=kind)
+  assert plan is not None
+
+  def _run(cb):
+    dst1 = np.zeros(4, dtype=np.float64)
+    dst2 = np.zeros(4, dtype=np.float64)
+    res = plan.run((4, dst1, dst2), worker_cb=cb, cuda_launch_cb=cb, blas_cb=cb)
+    return res, dst1, dst2
+
+  # 1. Exact exception identity + traceback + no subsequent op + zero unraisablehook
+  err = LookupError("bad callback")
+  invoked: list[int] = []
+
+  def fail_first(cid, *rest):
+    invoked.append(cid)
+    if len(invoked) == 1:
+      raise err
+    return 0
+
+  with pytest.raises(LookupError) as got:
+    _run(fail_first)
+  assert got.value is err
+  assert got.value.__traceback__ is not None
+  assert len(invoked) == 1
+  assert lost == []
+
+  # 2. Failed status conversion (non-integer, float, overflow, and throwing __index__)
+  bad_index_err = KeyError("bad status index")
+
+  class _BadStatus:
+    def __index__(self) -> int:
+      raise bad_index_err
+
+  for bad_val, expected_exc in (
+    ("not-an-int", TypeError),
+    (None, TypeError),
+    (0.5, TypeError),
+    (1 << 40, OverflowError),
+    (_BadStatus(), KeyError),
+  ):
+    calls: list[int] = []
+
+    def bad_status_cb(cid, *rest, _v=bad_val, _calls=calls):
+      _calls.append(cid)
+      return _v
+
+    with pytest.raises(expected_exc) as got_bad:
+      _run(bad_status_cb)
+    if expected_exc is KeyError:
+      assert got_bad.value is bad_index_err
+    assert len(calls) == 1
+    assert lost == []
+
+  # 3. Ordinary nonzero return status aborts immediately and raises RuntimeError with exact rc
+  nz_calls: list[int] = []
+
+  def nonzero_cb(cid, *rest):
+    nz_calls.append(cid)
+    return 7
+
+  with pytest.raises(RuntimeError, match="rc=7"):
+    _run(nonzero_cb)
+  assert len(nz_calls) == 1
+  assert lost == []
+
+  # 4. Subsequent clean invocation succeeds with no stale exception state and runs both stages
+  ok_calls: list[int] = []
+
+  def ok_cb(cid, *rest):
+    ok_calls.append(cid)
+    ptrs = rest[-1]
+    n_val = ctypes.c_int64.from_address(ptrs[0]).value
+    dst = np.ctypeslib.as_array((ctypes.c_double * n_val).from_address(ptrs[1]))
+    dst[:] = float(len(ok_calls))
+    return 0
+
+  res, dst1, dst2 = _run(ok_cb)
+  assert res == ()
+  assert len(ok_calls) == 2
+  np.testing.assert_array_equal(dst1, np.full(4, 1.0))
+  np.testing.assert_array_equal(dst2, np.full(4, 2.0))
+  assert lost == []

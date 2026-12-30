@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import operator
 import sys
 import threading
 from collections.abc import Callable, Sequence
@@ -198,6 +199,9 @@ _OP_NAMES = {
 
 MAX_INLINE_ARGS = 16
 MAX_CALLBACK_ARGS = 64
+_CALLBACK_EXCEPTION_RC = -10
+_INT32_MIN = -(1 << 31)
+_INT32_MAX = (1 << 31) - 1
 
 
 def _is_supported_scalar_type(t: Any) -> bool:
@@ -262,7 +266,7 @@ class ParakeetExecError(ctypes.Structure):
   ]
 
 
-WORKER_CB_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_void_p)
+WORKER_CB_T = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32, ctypes.c_void_p)
 CUDA_LAUNCH_CB_T = ctypes.CFUNCTYPE(
   ctypes.c_int32,
   ctypes.c_int32,
@@ -432,7 +436,7 @@ typedef struct {
   int64_t args[4];
 } parakeet_exec_error_t;
 
-typedef int32_t (*worker_cb_t)(int32_t worker_id, void** arg_ptrs, void* user_ctx);
+typedef int32_t (*worker_cb_t)(int32_t worker_id, void** arg_ptrs, int32_t n_args, void* user_ctx);
 typedef int32_t (*cuda_launch_cb_t)(
     int32_t k_id, int64_t grid, int64_t block, int64_t smem, void** arg_ptrs, int32_t n_args, void* user_ctx);
 typedef int32_t (*blas_cb_t)(int32_t blas_id, void** arg_ptrs, int32_t n_args, void* user_ctx);
@@ -855,7 +859,7 @@ PARAKEET_EXEC_EXPORT int32_t parakeet_exec_run(
         if (op->ptr) {
           rc = ((direct_worker_fn_t)op->ptr)(tmp_ptrs);
         } else if (cbs && cbs->worker_cb) {
-          rc = ((worker_cb_t)cbs->worker_cb)(op->aux, tmp_ptrs, cbs->user_ctx);
+          rc = ((worker_cb_t)cbs->worker_cb)(op->aux, tmp_ptrs, na, cbs->user_ctx);
         } else {
           exec_cleanup_owned(b_slots, plan->n_b_slots);
           return -3;
@@ -1359,6 +1363,37 @@ def _reconstruct_array_result(
 
 
 @dataclass
+class _CallbackBoundary:
+  """Per-invocation exception boundary shared by all native ctypes callbacks in ``HostPlan.run``."""
+
+  plan_name: str
+  first_exc: BaseException | None = None
+
+  def invoke(self, fn: Callable[[], Any]) -> int:
+    if self.first_exc is not None:
+      return _CALLBACK_EXCEPTION_RC
+    try:
+      raw_rc = fn()
+      rc_val = operator.index(raw_rc)
+      if rc_val < _INT32_MIN or rc_val > _INT32_MAX:
+        raise OverflowError(f"HostPlan `{self.plan_name}` callback status {rc_val} out of int32 range")
+      return rc_val
+    except BaseException as exc:  # noqa: BLE001 - capture every Python exception before returning to C
+      if self.first_exc is None:
+        self.first_exc = exc
+      return _CALLBACK_EXCEPTION_RC
+
+
+def _decode_arg_ptrs(arg_ptrs: Any, n: int) -> list[int]:
+  if n == 0:
+    return []
+  if not arg_ptrs:
+    raise ValueError("HostPlan callback received NULL arg_ptrs for nonzero argument count")
+  ptrs = ctypes.cast(arg_ptrs, ctypes.POINTER(ctypes.c_void_p))
+  return [int(ptrs[i] or 0) for i in range(n)]
+
+
+@dataclass
 class HostPlan:
   """Compiled loop-free host command buffer executable via ``parakeet_host_plan_exec`` with 0 gcc calls."""
 
@@ -1378,10 +1413,118 @@ class HostPlan:
   var_slots: dict[int, tuple[int, int]] = field(default_factory=dict, repr=False)
   _c_plan: ParakeetExecPlanC | None = field(default=None, repr=False)
   _keepalive: list[Any] = field(default_factory=list, repr=False)
+  _kernel_dispatches: list[tuple[str, int, int, tuple[int, ...]]] = field(default_factory=list, repr=False)
 
   @property
   def has_kernels(self) -> bool:
-    return bool(self.kernel_specs) or any(sp.has_kernels for sp in self.subplans)
+    return any(op.opcode in (OP_CALL_WORKER, OP_LAUNCH_CUDA, OP_CALL_BLAS) for op in self.ops) or any(
+      sp.has_kernels for sp in self.subplans
+    )
+
+  def _validate_kernel_dispatches(self, dispatches: Sequence[tuple[str, int, int, tuple[int, ...]]]) -> None:
+    specs = self.kernel_specs
+    n_specs = len(specs)
+    for owner, kid, na, kinds in dispatches:
+      if not (0 <= kid < n_specs):
+        raise ValueError(
+          f"HostPlan `{self.name}` (in `{owner}`): unknown kernel id {kid} (registered kernels: {n_specs})"
+        )
+      spec = specs[kid]
+      spec_id = spec.get("id", kid)
+      if int(spec_id) != kid:
+        raise ValueError(f"HostPlan `{self.name}` (in `{owner}`): kernel descriptor id mismatch ({spec_id} != {kid})")
+      expected_na = int(spec["n_args"])
+      if expected_na != na:
+        raise ValueError(
+          f"HostPlan `{self.name}` (in `{owner}`): kernel {kid} arg count mismatch "
+          f"(op has {na}, descriptor has {expected_na})"
+        )
+      spec_kinds = spec.get("arg_kinds")
+      if spec_kinds is not None and tuple(int(k) for k in spec_kinds) != kinds:
+        raise ValueError(
+          f"HostPlan `{self.name}` (in `{owner}`): kernel {kid} arg layout mismatch "
+          f"(op has {kinds}, descriptor has {tuple(int(k) for k in spec_kinds)})"
+        )
+
+  def _collect_and_validate_dispatches(self) -> list[tuple[str, int, int, tuple[int, ...]]]:
+    dispatches: list[tuple[str, int, int, tuple[int, ...]]] = []
+    visited: set[int] = set()
+
+    def _walk(plan: HostPlan) -> None:
+      pid = id(plan)
+      if pid in visited:
+        return
+      visited.add(pid)
+      n_pool = len(plan.arg_pool)
+      n_kinds = len(plan.arg_kinds)
+
+      def _check_arg_slice(pc: int, label: str, off: int, na: int) -> tuple[int, ...]:
+        if na < 0 or na > MAX_CALLBACK_ARGS:
+          raise ValueError(f"HostPlan `{self.name}` (in `{plan.name}` op {pc}): invalid {label} arg count {na}")
+        if off < 0 or off + na > n_pool or off + na > n_kinds:
+          raise ValueError(
+            f"HostPlan `{self.name}` (in `{plan.name}` op {pc}): {label} arg slice [{off}:{off + na}] out of bounds"
+          )
+        kinds_list: list[int] = []
+        for k in range(na):
+          kd = int(plan.arg_kinds[off + k])
+          sl = int(plan.arg_pool[off + k])
+          if kd == ARG_I64:
+            limit = plan.n_i_slots
+          elif kd == ARG_F64:
+            limit = plan.n_f_slots
+          elif kd == ARG_BUF:
+            limit = plan.n_b_slots
+          else:
+            raise ValueError(f"HostPlan `{self.name}` (in `{plan.name}` op {pc}): invalid {label} arg kind {kd}")
+          if sl < 0 or sl >= limit:
+            raise ValueError(
+              f"HostPlan `{self.name}` (in `{plan.name}` op {pc}): {label} arg slot {sl} out of bounds (limit {limit})"
+            )
+          kinds_list.append(kd)
+        return tuple(kinds_list)
+
+      for pc, op in enumerate(plan.ops):
+        opc = int(op.opcode)
+        if opc in (OP_CALL_WORKER, OP_LAUNCH_CUDA):
+          na = int(op.n_args)
+          off = int(op.arg_offset)
+          kinds = _check_arg_slice(pc, "kernel", off, na)
+          if opc == OP_CALL_WORKER and op.ptr:
+            continue
+          kid = int(op.aux)
+          dispatches.append((plan.name, kid, na, kinds))
+        elif opc == OP_CALL_BLAS:
+          _check_arg_slice(pc, "BLAS", int(op.arg_offset), int(op.n_args))
+        elif opc == OP_CALL_SUBPLAN:
+          sidx = int(op.aux)
+          if not (0 <= sidx < len(plan.subplans)):
+            raise ValueError(f"HostPlan `{self.name}` (in `{plan.name}` op {pc}): unknown subplan index {sidx}")
+          _walk(plan.subplans[sidx])
+      for sp in plan.subplans:
+        _walk(sp)
+
+    _walk(self)
+    self._validate_kernel_dispatches(dispatches)
+    return dispatches
+
+  def _validate_kernel_call(self, kid: int, na: int) -> int:
+    if not (0 <= kid < len(self.kernel_specs)):
+      raise ValueError(
+        f"HostPlan `{self.name}`: unknown kernel id {kid} (registered kernels: {len(self.kernel_specs)})"
+      )
+    spec = self.kernel_specs[kid]
+    spec_id = spec.get("id", kid)
+    if int(spec_id) != kid:
+      raise ValueError(f"HostPlan `{self.name}`: kernel descriptor id mismatch ({spec_id} != {kid})")
+    expected_na = int(spec["n_args"])
+    if na != expected_na:
+      raise ValueError(
+        f"HostPlan `{self.name}`: kernel {kid} arg count mismatch (runtime {na} != descriptor {expected_na})"
+      )
+    if na < 0 or na > MAX_CALLBACK_ARGS:
+      raise ValueError(f"HostPlan `{self.name}`: kernel {kid} invalid arg count {na}")
+    return expected_na
 
   def disassemble(self) -> str:
     lines = [
@@ -1396,13 +1539,16 @@ class HostPlan:
       )
     return "\n".join(lines) + "\n"
 
-  def _materialize_c_plan(self) -> ParakeetExecPlanC:
+  def _materialize_c_plan(self, *, validate: bool = True) -> ParakeetExecPlanC:
     if self._c_plan is not None:
+      if validate and self._kernel_dispatches:
+        self._validate_kernel_dispatches(self._kernel_dispatches)
       return self._c_plan
+    dispatches = self._collect_and_validate_dispatches() if validate else []
     ops_arr = (ParakeetExecOp * max(1, len(self.ops)))(*self.ops)
     ap_arr = (ctypes.c_int32 * max(1, len(self.arg_pool)))(*self.arg_pool)
     ak_arr = (ctypes.c_uint8 * max(1, len(self.arg_kinds)))(*self.arg_kinds)
-    sub_c_plans = [sp._materialize_c_plan() for sp in self.subplans]
+    sub_c_plans = [sp._materialize_c_plan(validate=False) for sp in self.subplans]
     sub_ptrs = (ctypes.c_void_p * max(1, len(sub_c_plans)))(*(ctypes.addressof(sc) for sc in sub_c_plans))
     out_slots_list = [slot for _, slot, _ in self.result_slots]
     out_kinds_list = [kind for kind, _, _ in self.result_slots]
@@ -1423,6 +1569,7 @@ class HostPlan:
       out_kinds=ctypes.addressof(out_kinds_arr) if out_kinds_list else 0,
     )
     self._keepalive = [ops_arr, ap_arr, ak_arr, sub_c_plans, sub_ptrs, out_slots_arr, out_kinds_arr]
+    self._kernel_dispatches = dispatches
     self._c_plan = c_plan
     return c_plan
 
@@ -1437,7 +1584,7 @@ class HostPlan:
   ) -> tuple[Any, ...]:
     """Execute this host plan inside ``parakeet_host_plan_exec`` (0 ms gcc, <2 us native dispatch)."""
     lib, _ = load_host_plan_executor()
-    c_plan = self._materialize_c_plan()
+    c_plan = self._materialize_c_plan(validate=True)
     i_slots = (ctypes.c_int64 * max(1, self.n_i_slots))()
     f_slots = (ctypes.c_double * max(1, self.n_f_slots))()
     b_slots = (ParakeetExecBuf * max(1, self.n_b_slots))()
@@ -1460,6 +1607,7 @@ class HostPlan:
           data=arr.ctypes.data, nbytes=arr.nbytes, refcnt=1, owned=0, hdr=0, ext_idx=-1, pad=0
         )
 
+    boundary = _CallbackBoundary(self.name)
     cb_refs: list[Any] = []
     w_ptr = 0
     cu_ptr = 0
@@ -1467,11 +1615,13 @@ class HostPlan:
     if worker_cb is not None:
 
       @WORKER_CB_T
-      def _wcb(wid, arg_ptrs, _ctx):
-        spec = self.kernel_specs[wid] if 0 <= wid < len(self.kernel_specs) else {}
-        na = int(spec.get("n_args", 0))
-        ptrs = ctypes.cast(arg_ptrs, ctypes.POINTER(ctypes.c_void_p))
-        return int(worker_cb(wid, [int(ptrs[i] or 0) for i in range(na)]))
+      def _wcb(wid, arg_ptrs, na, _ctx):
+        def _call():
+          kid = int(wid)
+          n = self._validate_kernel_call(kid, int(na))
+          return worker_cb(kid, _decode_arg_ptrs(arg_ptrs, n))
+
+        return boundary.invoke(_call)
 
       cb_refs.append(_wcb)
       w_ptr = ctypes.cast(_wcb, ctypes.c_void_p).value or 0
@@ -1479,8 +1629,12 @@ class HostPlan:
 
       @CUDA_LAUNCH_CB_T
       def _cucb(kid, grid, blk, smem, arg_ptrs, na, _ctx):
-        ptrs = ctypes.cast(arg_ptrs, ctypes.POINTER(ctypes.c_void_p))
-        return int(cuda_launch_cb(kid, int(grid), int(blk), int(smem), [int(ptrs[i] or 0) for i in range(na)]))
+        def _call():
+          k = int(kid)
+          n = self._validate_kernel_call(k, int(na))
+          return cuda_launch_cb(k, int(grid), int(blk), int(smem), _decode_arg_ptrs(arg_ptrs, n))
+
+        return boundary.invoke(_call)
 
       cb_refs.append(_cucb)
       cu_ptr = ctypes.cast(_cucb, ctypes.c_void_p).value or 0
@@ -1488,29 +1642,38 @@ class HostPlan:
 
       @BLAS_CB_T
       def _blcb(bid, arg_ptrs, na, _ctx):
-        ptrs = ctypes.cast(arg_ptrs, ctypes.POINTER(ctypes.c_void_p))
-        return int(blas_cb(bid, [int(ptrs[i] or 0) for i in range(na)]))
+        def _call():
+          n = int(na)
+          if n < 0 or n > MAX_CALLBACK_ARGS:
+            raise ValueError(f"HostPlan `{self.name}`: invalid BLAS arg count {n}")
+          return blas_cb(int(bid), _decode_arg_ptrs(arg_ptrs, n))
+
+        return boundary.invoke(_call)
 
       cb_refs.append(_blcb)
       bl_ptr = ctypes.cast(_blcb, ctypes.c_void_p).value or 0
 
     cbs = ParakeetExecCallbacks(worker_cb=w_ptr, cuda_launch_cb=cu_ptr, blas_cb=bl_ptr, user_ctx=0)
     err = ParakeetExecError()
-    rc = lib.parakeet_exec_run(ctypes.byref(c_plan), i_slots, f_slots, b_slots, ctypes.byref(cbs), ctypes.byref(err))
-    if rc != 0:
-      eid = int(err.err_id)
-      if eid < 0:
-        raise MemoryError(
-          f"{self.name}: could not allocate an array of {int(err.args[0])} elements of {int(err.args[1])} bytes"
-        )
-      if 1 <= eid <= len(self.errors):
-        einfo = self.errors[eid - 1]
-        raise make_runtime_error(einfo, [int(err.args[k]) for k in range(4)])
-      raise RuntimeError(f"HostPlan `{self.name}` execution failed with rc={rc}")
-
-    descs = self.result_descs if len(self.result_descs) == len(self.result_slots) else [None] * len(self.result_slots)
     outs: list[Any] = []
     try:
+      rc = lib.parakeet_exec_run(ctypes.byref(c_plan), i_slots, f_slots, b_slots, ctypes.byref(cbs), ctypes.byref(err))
+      if boundary.first_exc is not None:
+        exc = boundary.first_exc
+        boundary.first_exc = None
+        raise exc
+      if rc != 0:
+        eid = int(err.err_id)
+        if eid < 0:
+          raise MemoryError(
+            f"{self.name}: could not allocate an array of {int(err.args[0])} elements of {int(err.args[1])} bytes"
+          )
+        if 1 <= eid <= len(self.errors):
+          einfo = self.errors[eid - 1]
+          raise make_runtime_error(einfo, [int(err.args[k]) for k in range(4)])
+        raise RuntimeError(f"HostPlan `{self.name}` execution failed with rc={rc}")
+
+      descs = self.result_descs if len(self.result_descs) == len(self.result_slots) else [None] * len(self.result_slots)
       for (kind, slot, elt), desc in zip(self.result_slots, descs, strict=True):
         if kind == ARG_I64:
           outs.append(int(i_slots[slot]))
@@ -1551,6 +1714,7 @@ class _HostPlanBuilder:
     is_subfunction: bool = False,
     errors: list[ir.ErrorInfo] | None = None,
     error_ids: dict[ir.ErrorInfo, int] | None = None,
+    kernel_specs: list[dict[str, Any]] | None = None,
   ) -> None:
     self.fn = fn
     self.kernel_dispatch = kernel_dispatch
@@ -1564,7 +1728,7 @@ class _HostPlanBuilder:
     self.var_slot: dict[int, tuple[int, int]] = {}  # uid -> (kind, slot)
     self.errors: list[ir.ErrorInfo] = errors if errors is not None else []
     self.error_ids: dict[ir.ErrorInfo, int] = error_ids if error_ids is not None else {}
-    self.kernel_specs: list[dict[str, Any]] = []
+    self.kernel_specs: list[dict[str, Any]] = kernel_specs if kernel_specs is not None else []
     self.subplans: list[HostPlan] = []
     self.param_slots: list[tuple[str, int, int, ScalarType | None]] = []
     self.local_alloc_uids: set[int] = set()
@@ -1846,6 +2010,7 @@ class _HostPlanBuilder:
         is_subfunction=True,
         errors=self.errors,
         error_ids=self.error_ids,
+        kernel_specs=self.kernel_specs,
       ).build()
       if sub_p is None:
         return None
@@ -1931,7 +2096,7 @@ class _HostPlanBuilder:
         else:
           return None
       elif isinstance(st, ir.Check):
-        if len(st.args) > 4:
+        if st.err.children or len(st.args) > 4:
           return None
         if not _is_supported_scalar_type(st.cond.type) or st.cond.type.kind == "f":
           return None
@@ -2006,7 +2171,9 @@ class _HostPlanBuilder:
           return None
         off, na = self._push_args(k_args)
         kid = len(self.kernel_specs)
-        self.kernel_specs.append({"id": kid, "loop": st, "n_args": na, "arg_kinds": [kd for kd, _ in k_args]})
+        self.kernel_specs.append(
+          {"id": kid, "loop": st, "n_args": na, "arg_kinds": [kd for kd, _ in k_args], "owner": self.fn.name}
+        )
         if self.kernel_dispatch == "worker":
           self.ops.append(ParakeetExecOp(opcode=OP_CALL_WORKER, aux=kid, arg_offset=off, n_args=na))
         else:
