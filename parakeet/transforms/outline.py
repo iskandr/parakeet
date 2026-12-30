@@ -75,7 +75,7 @@ def _coarse_tag(s: ir.Stmt) -> tuple:
   if isinstance(s, ir.Store):
     return ("Store", s.buf.type.elt.name, s.atomic)
   if isinstance(s, ir.Check):
-    return ("Check", s.err.exc, s.err.fmt, len(s.args))
+    return ("Check", s.err.exc, s.err.fmt, len(s.args), tuple((c.exc, c.fmt, c.loc) for c in s.err.children))
   if isinstance(s, ir.ForRange):
     return ("ForRange", len(s.body), s.simd)
   if isinstance(s, ir.If):
@@ -464,7 +464,8 @@ def _canonical_slice(
       elif isinstance(s, ir.ReleaseScope):
         out.append(("Rs", tuple(vkey(v) for v in s.scope.owned)))
       elif isinstance(s, ir.Check):
-        out.append(("Ch", ekey(s.cond), s.err.exc, s.err.fmt, tuple(ekey(a) for a in s.args)))
+        child_key = tuple((c.exc, c.fmt, c.loc) for c in s.err.children) if s.err.children else ()
+        out.append(("Ch", ekey(s.cond), s.err.exc, s.err.fmt, child_key, tuple(ekey(a) for a in s.args)))
       elif isinstance(s, ir.If):
         out.append(("If", ekey(s.cond), bkey(s.then), bkey(s.orelse)))
       elif isinstance(s, ir.ForRange):

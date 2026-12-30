@@ -2591,7 +2591,7 @@ PARAKEET_SUPPORT_FN int64_t parakeet_core_op_pack_buf(
     parakeet_call* rt, parakeet_buf* ia_buf, int64_t slot, parakeet_buf* src);
 PARAKEET_SUPPORT_FN int64_t parakeet_core_op_invoke(
     parakeet_call* rt, int64_t fn_addr, parakeet_buf* ia_buf, parakeet_buf* fa_buf,
-    parakeet_buf* io_buf, parakeet_buf* fo_buf);
+    parakeet_buf* io_buf, parakeet_buf* fo_buf, parakeet_buf* eo_buf);
 PARAKEET_SUPPORT_FN parakeet_buf* parakeet_core_op_take_buf(
     parakeet_call* rt, parakeet_buf* io_buf, int64_t o_pos, int64_t rank, int64_t itemsize);
 #else
@@ -2609,9 +2609,17 @@ PARAKEET_SUPPORT_FN int64_t parakeet_core_op_pack_buf(
 
 PARAKEET_SUPPORT_FN int64_t parakeet_core_op_invoke(
     parakeet_call* rt, int64_t fn_addr, parakeet_buf* ia_buf, parakeet_buf* fa_buf,
-    parakeet_buf* io_buf, parakeet_buf* fo_buf) {
+    parakeet_buf* io_buf, parakeet_buf* fo_buf, parakeet_buf* eo_buf) {
   if (PARAKEET_UNLIKELY(rt->err_code)) return 1;
+  if (PARAKEET_UNLIKELY(eo_buf && (eo_buf->flags & PARAKEET_DEV_ONLY))) parakeet_ensure_host(rt, eo_buf);
+  if (eo_buf) eo_buf->flags &= ~(PARAKEET_UNTOUCHED | PARAKEET_LAZY_ZERO);
+  int64_t* eo = (eo_buf && eo_buf->data && eo_buf->nbytes >= (int64_t)(5 * sizeof(int64_t)))
+      ? (int64_t*)eo_buf->data : NULL;
+  int64_t eo_local[5] = { 0, 0, 0, 0, 0 };
+  int64_t* eo_dst = eo ? eo : eo_local;
+  eo_dst[0] = 0; eo_dst[1] = 0; eo_dst[2] = 0; eo_dst[3] = 0; eo_dst[4] = 0;
   if (PARAKEET_UNLIKELY(!fn_addr)) {
+    eo_dst[0] = PARAKEET_ERR_MEMORY;
     parakeet_fail(rt, PARAKEET_ERR_MEMORY, 0, 0, 0, 0);
     return 1;
   }
@@ -2631,12 +2639,11 @@ PARAKEET_SUPPORT_FN int64_t parakeet_core_op_invoke(
   ia[9] = (int64_t)(intptr_t)rt->gemm[1];
   ia[10] = 0;
   ia[11] = (int64_t)(intptr_t)rt->blas_ctrl;
-  int64_t eo[5] = { 0, 0, 0, 0, 0 };
   parakeet_core_op_entry_fn fn = (parakeet_core_op_entry_fn)(intptr_t)fn_addr;
-  int32_t rc = fn(ia, fa, io, fo, eo);
+  int32_t rc = fn(ia, fa, io, fo, eo_dst);
   if (PARAKEET_UNLIKELY(rc != 0)) {
-    if (eo[0] == PARAKEET_ERR_MEMORY) {
-      parakeet_fail(rt, PARAKEET_ERR_MEMORY, eo[1], eo[2], 0, 0);
+    if (eo_dst[0] == PARAKEET_ERR_MEMORY) {
+      parakeet_fail(rt, PARAKEET_ERR_MEMORY, eo_dst[1], eo_dst[2], 0, 0);
     }
     return (int64_t)rc;
   }
