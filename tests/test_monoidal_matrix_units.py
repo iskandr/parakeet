@@ -276,3 +276,38 @@ def test_monoidal_simdgroup_metal():
   mu = pk.target_profile("metal").matrix_unit
   has_simdgroup = mu is not None and mu.kind == "simdgroup_matrix"
   _run_matrix_unit_checks("metal", tensor_cores=False, marker="simdgroup_float8x8" if has_simdgroup else None)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="CUDA simulation requires POSIX")
+def test_monoidal_simdgroup_metal_msl_address_space_qualifiers(monkeypatch):
+  """Headless static MSL check: every pointer inside a Metal monoidal simdgroup_matrix kernel
+  must carry an explicit MSL address-space qualifier (e.g. ``threadgroup`` / ``device``)."""
+  import re
+
+  from parakeet.backends.kernel_lower_monoidal import generate_monoidal_gpu_kernel
+  from parakeet.backends.metal import PRELUDE as METAL_PRELUDE, MetalEmitter
+  from parakeet.target import MatrixUnit, TargetProfile
+
+  monkeypatch.setenv("PARAKEET_CUDA_SIMULATE", "1")
+  q = np.zeros((2, 64, 64), dtype=np.float32)
+  with pk.options(backend="cuda", blas=False, device_fallback="error", device_threshold=1, tensor_cores=False):
+    spec = causal_flash_attention.specialize(q, q, q)
+  mon_k = next(k for k in spec.module.kernels if k.loop.monoidal_tile is not None)
+  metal_prof = TargetProfile(
+    kind="metal",
+    name="Apple Silicon test",
+    num_compute_units=0,
+    l2_bytes=0,
+    shared_mem_bytes=32 * 1024,
+    supports_float64=False,
+    matrix_unit=MatrixUnit("simdgroup_matrix", 8, 8, 8, ("float32",), ("float32",), scope="simdgroup"),
+  )
+  kp = generate_monoidal_gpu_kernel(
+    mon_k.loop, mon_k.free, "metal", MetalEmitter(), METAL_PRELUDE, max_buffers=28, profile=metal_prof
+  )
+  assert kp is not None
+  assert "simdgroup_float8x8" in kp.source
+  body = kp.source.split("kernel void parakeet_kernel", 1)[1]
+  unqual_ptr = re.compile(r"^\s*(?:const\s+)?(?:float|int|uint|half|char|void|long|short|unsigned\s+\w+)\s*\*")
+  bad = [ln for ln in body.splitlines() if unqual_ptr.match(ln)]
+  assert not bad, f"Unqualified MSL pointer declaration(s) in Metal monoidal kernel: {bad}"
