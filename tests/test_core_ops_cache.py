@@ -226,6 +226,29 @@ def test_core_op_disk_cache_hit_after_memory_clear(tmp_path, monkeypatch):
     assert stats["core_op_cache_misses"] == 0
 
 
+def test_core_op_error_after_disk_reload(tmp_path, monkeypatch):
+  monkeypatch.setattr(par.config, "cache_dir", str(tmp_path))
+
+  @core_op
+  def read_at(x, index):
+    return x[index]
+
+  with par.options(backend="multicore", num_threads=2):
+    clear_core_op_memory_cache()
+    with pytest.raises(IndexError, match="index 3 is out of bounds for axis 0 with size 3") as first:
+      read_at(np.ones(3), 3)
+
+    clear_core_op_memory_cache()
+    reset_core_op_stats()
+    with pytest.raises(IndexError, match="index 5 is out of bounds for axis 0 with size 2") as cached:
+      read_at(np.ones(2), 5)
+
+    assert get_core_op_stats()["core_op_compile_count"] == 0
+    assert get_core_op_stats()["core_op_cache_hits"] == 1
+    assert cached.value.__notes__ == first.value.__notes__
+    assert read_at(np.arange(6, dtype=np.float64), 5) == 5.0
+
+
 def test_inline_and_adaptive_policy_gating(tmp_path, monkeypatch):
   monkeypatch.setattr(par.config, "cache_dir", str(tmp_path))
   clear_core_op_memory_cache()

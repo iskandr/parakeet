@@ -27,7 +27,7 @@ import re
 import threading
 import types as pytypes
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +41,7 @@ from ..compilation import (
   reset_core_op_stats,
 )
 from ..config import config, normalize_backend
+from ..errors import SourceLocation
 from ..ndtypes import Bool, BufType, Float64, Int64, ScalarType, from_dtype
 from ..syntax import ir, ops
 from ..syntax.ir import Alloc, Assign, Const, Expr, Load, Null, RtCall, Store, Var
@@ -302,6 +303,7 @@ class CompiledCoreOp:
     params_plan: list[tuple],
     results_plan: list[tuple],
     result_spec: tuple,
+    errors: list[ir.ErrorInfo],
     backend_kind: str,
     spec=None,
     backend=None,
@@ -322,6 +324,7 @@ class CompiledCoreOp:
     self.params_plan = params_plan
     self.results_plan = results_plan
     self.result_spec = result_spec
+    self.errors = errors
     self.backend_kind = backend_kind
     self.spec = spec
     self.backend = backend
@@ -366,7 +369,7 @@ class CompiledCoreOp:
 
   def run_direct(self, runtime_leaves: list[Any], backend) -> Any:
     """Execute this compiled core op directly from Python against ``runtime_leaves``."""
-    from ..api import _decode_array_leaf, _next_rng_key, _scalar
+    from ..api import _decode_array_leaf, _decode_runtime_error, _next_rng_key, _scalar
 
     ia = (ctypes.c_int64 * self.n_ia)()
     fa = (ctypes.c_double * max(self.n_fa, 1))()
@@ -427,9 +430,7 @@ class CompiledCoreOp:
     else:
       rc = int(self.entry(ia, fa, io, fo, eo))
     if rc != 0:
-      if self.spec is not None:
-        raise self.spec._error(eo)
-      raise RuntimeError(f"core_op '{self.cache_key.op_id}' execution failed (code={eo[0]})")
+      raise _decode_runtime_error(f"core_op_{self.cache_key.op_id}", self.errors, eo)
 
     res_iter = iter(self.results_plan)
 
@@ -511,6 +512,11 @@ class CoreOpCache:
       # GPU core ops with device kernels require live KernelPlan objects from CModule.
       if meta.get("has_gpu_kernels", False):
         return None
+      # The binary reports indices into this table. Older entries without it must recompile.
+      errors = [
+        ir.ErrorInfo(info["exc"], info["fmt"], SourceLocation(**info["loc"]) if info["loc"] is not None else None)
+        for info in meta["errors"]
+      ]
       lib = toolchain.load(lib_path)
       return CompiledCoreOp(
         cache_key=key,
@@ -523,6 +529,7 @@ class CoreOpCache:
         params_plan=_deserialize_params_plan(meta["params_plan"]),
         results_plan=_deserialize_results_plan(meta["results_plan"]),
         result_spec=_deserialize_result_spec(meta["result_spec"]),
+        errors=errors,
         backend_kind=str(meta["backend_kind"]),
       )
     except Exception:  # noqa: BLE001 - corrupt or incompatible cache entry triggers clean rebuild
@@ -545,6 +552,7 @@ class CoreOpCache:
       "params_plan": _serialize_params_plan(compiled.params_plan),
       "results_plan": _serialize_results_plan(compiled.results_plan),
       "result_spec": _serialize_result_spec(compiled.result_spec),
+      "errors": [asdict(info) for info in compiled.errors],
       "has_gpu_kernels": bool(has_gpu_kernels),
     }
     tmp = meta_path.with_name(f".{meta_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
@@ -663,6 +671,7 @@ class CoreOpCache:
         params_plan=[(e[0], e[1], e[2], e[3]) if e[0] == "a" else (e[0], e[1]) for e in module.params_plan],
         results_plan=list(module.results_plan),
         result_spec=elaborated.result_spec,
+        errors=module.errors,
         backend_kind=backend_kind,
         spec=spec,
         backend=backend,

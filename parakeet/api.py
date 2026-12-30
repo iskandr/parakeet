@@ -29,7 +29,7 @@ from .frontend.arrays import Restart
 from .frontend.elab import Elaborated, Elaborator, ElabState, Options
 from .frontend.signature import _DeferredCopy
 from .ndtypes import ScalarType, StaticInt
-from .syntax.ir import ArrayParam, fmt_function
+from .syntax.ir import ArrayParam, ErrorInfo, fmt_function
 from .syntax.records import RecordArrayRecord, invalidate_record_cache, record_type
 from .target import TargetProfile
 from .transforms.live_fields import LiveFieldsInfo, analyze_live_fields
@@ -231,6 +231,17 @@ def _disjoint_arrays(values):
     if any(end > start for (_, end), (start, _) in zip(ranges, ranges[1:])):
       return False
   return True
+
+
+def _decode_runtime_error(name: str, errors: list[ErrorInfo], eo) -> BaseException:
+  """Decode the error slot and its runtime arguments from a compiled entry point."""
+  eid = eo[0]
+  if eid < 0:
+    count, itemsize = eo[1], eo[2]
+    return MemoryError(f"{name}: could not allocate an array of {count} elements of {itemsize} bytes")
+  from .backends.device import make_runtime_error
+
+  return make_runtime_error(errors[eid], [eo[i] for i in range(1, 5)])
 
 
 class Specialization:
@@ -647,22 +658,13 @@ class Specialization:
     if pending is not None:
       raise pending
     if status:
-      raise self._error(eo)
+      raise _decode_runtime_error(self.name, mod.errors, eo)
     if decoded is not None:
       return decoded
     if fast_dec is not None:
       return fast_dec(io, fo, arrays, None, None, None)
     results = iter(mod.results_plan)
     return self._decode(self.result_spec, results, io, fo, arrays)
-
-  def _error(self, eo) -> BaseException:
-    eid = eo[0]
-    if eid < 0:
-      count, itemsize = eo[1], eo[2]
-      return MemoryError(f"{self.name}: could not allocate an array of {count} elements of {itemsize} bytes")
-    from .backends.device import make_runtime_error
-
-    return make_runtime_error(self.module.errors[eid], [eo[i] for i in range(1, 5)])
 
   def _compile_fast_decode(self):
     """Compile a flat straight-line output decoder for ``self.result_spec``."""
