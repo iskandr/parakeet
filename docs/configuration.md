@@ -28,6 +28,7 @@ Misspelled attribute names raise `AttributeError` listing every valid setting.
 | `shape_specialization` | `True` | `PARAKEET_SHAPE_SPECIALIZATION` | Specialize tiled/GPU schedules on finite power-of-2 shape buckets and divisibility |
 | `cc` | auto | `PARAKEET_CC`, `CC` | C compiler executable |
 | `cflags` | `()` | – | Extra C compiler flags |
+| `portable` | `False` | `PARAKEET_PORTABLE` | Omit `-march=native` / `-mcpu=native` so compiled binaries stay portable across heterogeneous CPUs sharing a cache |
 | `opt_level` | `3` | – | C compiler optimization level (`-O3`) |
 | `fast_math` | `False` | – | Enable `-ffast-math` (may alter floating-point rounding) |
 | `cache_dir` | per-user cache | `PARAKEET_CACHE_DIR` | Directory for cached compiled binaries and CUBINs |
@@ -49,7 +50,13 @@ Misspelled attribute names raise `AttributeError` listing every valid setting.
 
 Default cache locations: `~/Library/Caches/parakeet` (macOS),
 `$XDG_CACHE_HOME/parakeet` or `~/.cache/parakeet` (Linux),
-`%LOCALAPPDATA%\parakeet\Cache` (Windows). The cache is organized into two
+`%LOCALAPPDATA%\parakeet\Cache` (Windows). If the default cache mount is
+read-only or mounted `noexec`, Parakeet automatically tries alternate writable
+executable directories (`$XDG_RUNTIME_DIR/parakeet`, `$TMPDIR`, and `/dev/shm`
+on Linux) before raising `BackendUnavailable`. Cache digests include the
+compiler, flags, host platform, architecture, `libc`, and resolved native CPU
+ISA so heterogeneous nodes sharing an NFS cache do not collide. The cache is
+organized into two
 namespaces: `core/` (runtime libraries, precompiled headers, `-O3` support
 objects, core GPU binaries, and Tier-1 `@core_op` binaries under
 `core/core_ops/`) and `user/` (compiled user `@par.jit` modules, canonical CPU

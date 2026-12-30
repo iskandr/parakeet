@@ -150,6 +150,9 @@ class Config:
   cc: str | None = field(default_factory=lambda: os.environ.get("PARAKEET_CC") or os.environ.get("CC"))
   #: Extra flags appended to the C compiler command line.
   cflags: tuple[str, ...] = ()
+  #: Omit host-specific CPU ISA flags (-march=native / -mcpu=native) so compiled
+  #: artifacts remain portable across heterogeneous CPUs sharing a cache.
+  portable: bool = field(default_factory=lambda: _env_bool("PARAKEET_PORTABLE", False))
   #: Optimisation level passed to the C compiler.
   opt_level: int = 3
   #: Allow value-changing floating point optimisations (-ffast-math).
