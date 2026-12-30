@@ -6443,17 +6443,23 @@ def format_ptx_entry(entry: PtxEntry) -> str:
   return "\n".join(lines)
 
 
-def bundle_ptx_module(entry_bodies: list[str], arch: str = "sm_80", version: str | None = None) -> str:
+def bundle_ptx_module(
+  entry_bodies: list[str],
+  arch: str = "sm_80",
+  version: str | None = None,
+  *,
+  dyn_smem_align: int = 16,
+) -> str:
   """Wrap one or more serialized ``.visible .entry`` bodies into a PTX module.
 
   PTX requires ``.extern .shared`` declarations at module scope (not inside
   ``.entry``).  Whenever any entry body references ``parakeet_dyn_smem``, emit
-  one module-scope ``.extern .shared .align 16 .b8 parakeet_dyn_smem[];``.
+  one module-scope ``.extern .shared .align <dyn_smem_align> .b8 parakeet_dyn_smem[];``.
   """
   ver = version if version else default_ptx_version_for_arch(arch)
   header = f".version {ver}\n.target {arch}\n.address_size 64\n"
   if any("parakeet_dyn_smem" in body for body in entry_bodies):
-    header += ".extern .shared .align 16 .b8 parakeet_dyn_smem[];\n"
+    header += f".extern .shared .align {max(16, int(dyn_smem_align))} .b8 parakeet_dyn_smem[];\n"
   return header + "\n" + "\n\n".join(entry_bodies) + "\n"
 
 
@@ -7401,9 +7407,13 @@ def emit_ptx_entry_body(plan: KernelPlan, entry_name: str = "parakeet_kernel", a
     ):
       entry = _emit_plain_parloop_entry(plan, entry_name, arch=arch)
     else:
-      return None
+      from .kernel_emit_ptx import try_emit_ptx_entry_from_plan
+
+      return try_emit_ptx_entry_from_plan(plan, entry_name=entry_name, arch=arch)
   except PtxUnsupported:
-    return None
+    from .kernel_emit_ptx import try_emit_ptx_entry_from_plan
+
+    return try_emit_ptx_entry_from_plan(plan, entry_name=entry_name, arch=arch)
   return format_ptx_entry(ptx_tidy(entry))
 
 

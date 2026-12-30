@@ -415,6 +415,7 @@ def _collect_sample_kernels(
       )
       if _mk_iter is not None:
         cuda_sources.append(("megakernel_iterative_epoch", _mk_iter.source))
+        ptx_plans.append(("megakernel_iterative_epoch_kernel_ir", _mk_iter.kernel_fn))
       _st2 = _mk_copy_parloop(_b1, _b2, "s2")
       _mk_tape = lower_task_tape_megakernel_ir(
         [_st0, _st2],
@@ -427,6 +428,218 @@ def _collect_sample_kernels(
       )
       if _mk_tape is not None:
         cuda_sources.append(("megakernel_task_tape", _mk_tape.source))
+        ptx_plans.append(("megakernel_task_tape_kernel_ir", _mk_tape.kernel_fn))
+
+      # Exercise Direct PTX emission directly from verified KernelIR (#763 Stages 3A, 3B, 3C)
+      from parakeet.backends.gpu_layout import MmaAtom
+      from parakeet.backends.kernel_ir import (
+        BufferArg,
+        ClcQueryCancel,
+        ClcTryCancel,
+        CpAsyncCommit,
+        CpAsyncCopy,
+        CpAsyncWait,
+        GridStrideLoop,
+        IRStmtBlock,
+        IssueScope,
+        KernelFn,
+        LaunchContract,
+        MbarrierArrive,
+        MbarrierChannel,
+        MbarrierWait,
+        PackedNullUnpack,
+        RingPipeline,
+        ScalarArg,
+        ScalarDecl,
+        ScopeGuard,
+        SharedStage,
+        SyncThreads,
+        TensorMapArg,
+        TileContract,
+        TmaLoad,
+        TmaPrefetch,
+        TmaReduce,
+        TmaStore,
+        TmemAlloc,
+        TmemDealloc,
+        TmemLoad,
+        TmemSlice,
+        TmemStore,
+        WarpBallotStep,
+        WarpReduce,
+        WarpRole,
+        WarpSpecialize,
+      )
+      from parakeet.ndtypes import Float16, UInt8
+
+      _bmp = _ir.Var("bitmap", BufType(UInt8))
+      _iv = _ir.Var("idx", _I)
+      _acc_v = _ir.Var("acc", Float32)
+      _peer_v = _ir.Var("peer", Float32)
+      _p_3a = (
+        ScalarArg("n", _I, var=_n),
+        BufferArg("bitmap", UInt8, var=_bmp, written=False),
+        BufferArg("src", Float32, var=_b0, written=False),
+        BufferArg("dst", Float32, var=_b1, written=True),
+      )
+      _k_3a = KernelFn(
+        name="parakeet_ptx_stage3a",
+        params=_p_3a,
+        body=(
+          ScalarDecl(_acc_v, init_expr=_ir.Const(0.0, Float32)),
+          GridStrideLoop(
+            kind="flat",
+            iv=_iv,
+            total_expr=_n,
+            body=(
+              PackedNullUnpack("bitmap", _iv, "is_valid", 0),
+              WarpBallotStep("1", "lane_off", "sh_wcnt", "step_tot", 4),
+              IRStmtBlock((_ir.Store(_b1, _iv, _ir.Load(_b0, _iv)),)),
+            ),
+          ),
+          WarpReduce(
+            acc_vars=(_acc_v,),
+            peer_vars=(_peer_v,),
+            combiner_exprs=(_ir.Prim("add", (_acc_v, _peer_v), Float32),),
+          ),
+        ),
+        launch_contract=LaunchContract.from_params(_p_3a, threads_per_block=128),
+        target=dev.profile,
+      )
+      ptx_plans.append(("kernel_ir_ptx_stage3a", _k_3a))
+
+      _p_3b = (
+        BufferArg("a_buf", Float32, var=_b0, written=False),
+        BufferArg("b_buf", Float32, var=_b1, written=False),
+      )
+      _k_3b = KernelFn(
+        name="parakeet_ptx_stage3b_mma",
+        params=_p_3b,
+        shared_stages=(SharedStage("sh_a", byte_budget=4096, align_bytes=128, dynamic=False),),
+        body=(
+          RingPipeline(
+            stages=2,
+            sync="cp_async",
+            bk=16,
+            k_start="0",
+            k_end="64",
+            threads=128,
+            load_body=(
+              CpAsyncCopy("sh_a", "a_buf", 16),
+              CpAsyncCommit(),
+              CpAsyncWait(0),
+            ),
+            compute_body=(
+              TileContract(
+                atom_kind="mma_sync",
+                mma_atom=MmaAtom("mma_sync", 16, 8, 16, "float16", "float16"),
+              ),
+              TileContract(
+                atom_kind="mma_sync",
+                mma_atom=MmaAtom("mma_sync", 16, 8, 16, "bfloat16", "bfloat16"),
+              ),
+              TileContract(
+                atom_kind="mma_sync",
+                mma_atom=MmaAtom("mma_sync", 16, 8, 8, "tf32", "tf32"),
+                tf32_rounding="rtne",
+              ),
+            ),
+          ),
+        ),
+        launch_contract=LaunchContract.from_params(_p_3b, threads_per_block=128, static_smem_bytes=4096),
+        target=dev.profile,
+      )
+      ptx_plans.append(("kernel_ir_ptx_stage3b_mma", _k_3b))
+
+      if arch == "sm_90a":
+        _p_3c_h = (TensorMapArg("tmap_a", "a_buf", Float16), TensorMapArg("tmap_c", "c_buf", Float32))
+        _k_3c_hopper = KernelFn(
+          name="parakeet_ptx_stage3c_hopper",
+          params=_p_3c_h,
+          shared_stages=(SharedStage("sh_tma", byte_budget=4096, align_bytes=128, dynamic=False),),
+          mbarrier_channels=(MbarrierChannel("mb_full", stages=1, expected_tx_bytes=4096, arrive_count=1),),
+          body=(
+            ScopeGuard(
+              IssueScope.ELECTED_LEADER,
+              body=(
+                TmaPrefetch("tmap_a", ("0", "0")),
+                MbarrierArrive("mb_full", tx_bytes=4096),
+                TmaLoad("tmap_a", "sh_tma", "0", ("0", "0"), "mb_full", 4096),
+              ),
+            ),
+            SyncThreads(),
+            MbarrierWait("mb_full", phase_expr="0u"),
+            WarpSpecialize(
+              roles=(
+                WarpRole(
+                  "producer",
+                  (0, 4),
+                  40,
+                  body=(
+                    TmaStore("tmap_c", "sh_tma", ("0", "0")),
+                    TmaReduce("tmap_c", "sh_tma", ("0", "0"), reduce_op="add"),
+                    MbarrierArrive("mb_full"),
+                  ),
+                ),
+                WarpRole(
+                  "consumer",
+                  (4, 8),
+                  168,
+                  body=(
+                    TileContract(
+                      atom_kind="wgmma",
+                      mma_atom=MmaAtom("wgmma", 64, 64, 16, "float16", "float16", threads=128),
+                    ),
+                    TileContract(
+                      atom_kind="wgmma",
+                      mma_atom=MmaAtom("wgmma", 64, 64, 8, "tf32", "tf32", threads=128),
+                    ),
+                  ),
+                ),
+              )
+            ),
+          ),
+          launch_contract=LaunchContract.from_params(_p_3c_h, threads_per_block=256, static_smem_bytes=4096),
+          target=dev.profile,
+        )
+        ptx_plans.append(("kernel_ir_ptx_stage3c_hopper", _k_3c_hopper))
+
+      if arch == "sm_100a":
+        _p_3c_b = (TensorMapArg("tmap_a", "a_buf", Float16),)
+        _tslice = TmemSlice("acc", 0, 128)
+        _k_3c_bw = KernelFn(
+          name="parakeet_ptx_stage3c_blackwell",
+          params=_p_3c_b,
+          shared_stages=(SharedStage("sh_a", byte_budget=4096, align_bytes=128, dynamic=False),),
+          mbarrier_channels=(
+            MbarrierChannel("mb_tma", stages=1, expected_tx_bytes=4096, arrive_count=1),
+            MbarrierChannel("mb_clc", stages=1, expected_tx_bytes=16, arrive_count=1),
+          ),
+          body=(
+            ScopeGuard(
+              IssueScope.ELECTED_LEADER,
+              body=(
+                MbarrierArrive("mb_tma", tx_bytes=4096),
+                TmaLoad("tmap_a", "sh_a", "0", ("0", "0"), "mb_tma", 4096),
+                ClcTryCancel("0", "mb_clc", multicast_all=False, clc_stages=2),
+              ),
+            ),
+            ClcQueryCancel("0", "clc_ok", "clc_m", "clc_n"),
+            TmemAlloc("acc", cols=128, acc_stages=1, cta_group=1),
+            TileContract(
+              atom_kind="tcgen05",
+              mma_atom=MmaAtom("tcgen05", 128, 128, 16, "float16", "float16", threads=128, uses_tmem=True),
+            ),
+            TmemLoad("acc_regs", _tslice),
+            TmemStore(_tslice, "acc_regs"),
+            TmemDealloc("acc", cta_group=1),
+          ),
+          launch_contract=LaunchContract.from_params(
+            _p_3c_b, threads_per_block=128, static_smem_bytes=4096, tmem_columns=128
+          ),
+          target=dev.profile,
+        )
+        ptx_plans.append(("kernel_ir_ptx_stage3c_blackwell", _k_3c_bw))
     cuda_by_arch[arch] = cuda_sources
     ptx_by_arch[arch] = ptx_plans
 
@@ -465,6 +678,8 @@ def main(argv: list[str] | None = None) -> int:
     arches = [a for a in arches if not a.startswith("sm_100") and not a.startswith("sm_120")]
   print(f"INFO NVRTC {nvrtc_ver[0]}.{nvrtc_ver[1]}, ptxas={ptxas_path}, arches={arches}")
 
+  from parakeet.backends.kernel_emit_ptx import emit_ptx_from_kernel_fn
+  from parakeet.backends.kernel_ir import KernelFn
   from parakeet.backends.ptx import emit_ptx_kernel, verify_ptx
 
   cuda_by_arch, ptx_by_arch = _collect_sample_kernels(arches)
@@ -486,14 +701,21 @@ def main(argv: list[str] | None = None) -> int:
       n_cuda_ok += 1
 
     for label, plan in ptx_by_arch[arch]:
-      ptx_txt = emit_ptx_kernel(plan, arch=arch)
-      if ptx_txt is None:
-        continue
-      try:
-        verify_ptx(ptx_txt)
-      except Exception as exc:  # noqa: BLE001
-        errors.append(f"[verify_ptx:{arch}:{label}] {exc}")
-        continue
+      if isinstance(plan, KernelFn):
+        try:
+          ptx_txt = emit_ptx_from_kernel_fn(plan, arch=arch)
+        except Exception as exc:  # noqa: BLE001
+          errors.append(f"[kernel_emit_ptx:{arch}:{label}] {exc}")
+          continue
+      else:
+        ptx_txt = emit_ptx_kernel(plan, arch=arch)
+        if ptx_txt is None:
+          continue
+        try:
+          verify_ptx(ptx_txt)
+        except Exception as exc:  # noqa: BLE001
+          errors.append(f"[verify_ptx:{arch}:{label}] {exc}")
+          continue
       ok, err = _ptxas_assemble(ptxas_path, ptx_txt, arch)
       if not ok:
         errors.append(f"[ptxas-direct:{arch}:{label}] {err}")
