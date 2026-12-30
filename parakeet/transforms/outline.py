@@ -1180,6 +1180,166 @@ def _reparent_sub_scopes(sub_body: list[ir.Stmt], cloner: clone.Cloner, old_root
     _fix_depth(sc)
 
 
+def prune_dead_subfunction_results(fn: ir.Function) -> bool:
+  """Drop ``CallSub`` result slots that are dead across every call site in ``fn``.
+
+  Modular AD differentiates a repeated layer subfunction once in isolation, which
+  can emit cotangent outputs for non-differentiated inputs (such as scalar attributes
+  like ``LayerNorm.eps``) whose caller outputs are discarded. Pruning universally dead
+  result slots before subfunction optimization lets each callee's own DCE eliminate
+  dead reductions, temporary allocations, and GPU-to-CPU partial syncs.
+  """
+  if not fn.subfunctions:
+    return False
+
+  # Collect top-level CallSub sites and detect any nested/inter-subfunction calls.
+  top_sites: dict[int, list[int]] = defaultdict(list)
+  blocked_subs: set[int] = set()
+  for idx, st in enumerate(fn.body):
+    if isinstance(st, ir.CallSub):
+      top_sites[st.sub_idx].append(idx)
+    else:
+      for sub_s in ir.walk_stmts([st]):
+        if isinstance(sub_s, ir.CallSub):
+          blocked_subs.add(sub_s.sub_idx)
+  for sf in fn.subfunctions:
+    for sub_s in ir.walk_stmts(sf.body):
+      if isinstance(sub_s, ir.CallSub):
+        blocked_subs.add(sub_s.sub_idx)
+
+  # Collect every variable UID genuinely used in fn (excluding pure Release of dead bufs).
+  live_uids: set[int] = set()
+  for r in fn.results:
+    if isinstance(r, ir.ArrayResult):
+      live_uids.add(r.buf.uid)
+      for e in (r.offset, *r.shape, *r.strides):
+        for n in ir.walk_expr(e):
+          if isinstance(n, ir.Var):
+            live_uids.add(n.uid)
+    elif isinstance(r, ir.Expr):
+      for n in ir.walk_expr(r):
+        if isinstance(n, ir.Var):
+          live_uids.add(n.uid)
+
+  for st in ir.walk_stmts(fn.body):
+    if isinstance(st, ir.Release):
+      continue
+    if isinstance(st, ir.Incref):
+      for n in ir.walk_expr(st.buf):
+        if isinstance(n, ir.Var):
+          live_uids.add(n.uid)
+      continue
+    if isinstance(st, ir.CallSub):
+      for a in st.args:
+        for n in ir.walk_expr(a):
+          if isinstance(n, ir.Var):
+            live_uids.add(n.uid)
+      continue
+    if isinstance(st, ir.Store):
+      live_uids.add(st.buf.uid)
+    elif isinstance(st, ir.IndexScatter):
+      for u in st.updates:
+        live_uids.add(u.buf.uid)
+    for e in ir.stmt_exprs(st):
+      for n in ir.walk_expr(e):
+        if isinstance(n, ir.Var):
+          live_uids.add(n.uid)
+
+  changed = False
+  dead_caller_buf_uids: set[int] = set()
+  for sub_idx, sites in top_sites.items():
+    if sub_idx in blocked_subs or not (0 <= sub_idx < len(fn.subfunctions)):
+      continue
+    sub_fn = fn.subfunctions[sub_idx]
+    if getattr(sub_fn, "_lowered", False) or not sub_fn.results:
+      continue
+    calls = [fn.body[i] for i in sites]
+    n_res = len(sub_fn.results)
+    if any(not isinstance(c, ir.CallSub) or len(c.outs) != n_res for c in calls):
+      continue
+
+    # Determine which callee BufType results can safely have ownership returned to sub_fn.
+    sub_param_uids = {p.uid for p in sub_fn.params if isinstance(p, ir.Var)}
+    sub_local_allocs: set[int] = set()
+    sub_increfs: set[int] = set()
+    for st in ir.walk_stmts(sub_fn.body):
+      if isinstance(st, ir.Alloc):
+        sub_local_allocs.add(st.var.uid)
+      elif isinstance(st, ir.IndexFilter):
+        sub_local_allocs.add(st.out.uid)
+      elif isinstance(st, ir.IndexExpand):
+        sub_local_allocs.add(st.offsets.uid)
+        for b, _ in st.values:
+          sub_local_allocs.add(b.uid)
+      elif isinstance(st, ir.CallSub):
+        for ov in st.outs:
+          if isinstance(ov.type, BufType):
+            sub_local_allocs.add(ov.uid)
+      elif isinstance(st, ir.Incref):
+        for n in ir.walk_expr(st.buf):
+          if isinstance(n, ir.Var):
+            sub_increfs.add(n.uid)
+
+    keep_indices: list[int] = []
+    drop_indices: list[int] = []
+    for r_idx in range(n_res):
+      if any(c.outs[r_idx].uid in live_uids for c in calls):  # type: ignore[union-attr]
+        keep_indices.append(r_idx)
+        continue
+      res_v = sub_fn.results[r_idx]
+      if isinstance(res_v, ir.Var) and isinstance(res_v.type, BufType):
+        if res_v.uid in sub_param_uids or res_v.uid in sub_increfs or res_v.uid not in sub_local_allocs:
+          keep_indices.append(r_idx)
+          continue
+      drop_indices.append(r_idx)
+
+    if not drop_indices:
+      continue
+
+    kept_buf_uids = {
+      sub_fn.results[r_idx].uid
+      for r_idx in keep_indices
+      if isinstance(sub_fn.results[r_idx], ir.Var) and isinstance(sub_fn.results[r_idx].type, BufType)
+    }
+    sub_owned_uids = {v.uid for v in sub_fn.scope.owned}
+    final_keep = list(keep_indices)
+    final_drop: list[int] = []
+    for r_idx in drop_indices:
+      res_v = sub_fn.results[r_idx]
+      if isinstance(res_v, ir.Var) and isinstance(res_v.type, BufType) and res_v.uid in kept_buf_uids:
+        # Buffer still returned at another kept slot; leave untouched to keep refcounts balanced.
+        final_keep.append(r_idx)
+      else:
+        final_drop.append(r_idx)
+    if not final_drop:
+      continue
+    final_keep.sort()
+
+    for r_idx in final_drop:
+      res_v = sub_fn.results[r_idx]
+      if isinstance(res_v, ir.Var) and isinstance(res_v.type, BufType) and res_v.uid not in sub_owned_uids:
+        sub_fn.scope.owned.append(res_v)
+        sub_owned_uids.add(res_v.uid)
+      for c in calls:
+        ov = c.outs[r_idx]  # type: ignore[union-attr]
+        if isinstance(ov.type, BufType):
+          dead_caller_buf_uids.add(ov.uid)
+
+    sub_fn.results = [sub_fn.results[r_idx] for r_idx in final_keep]
+    for site_idx in sites:
+      c = fn.body[site_idx]
+      assert isinstance(c, ir.CallSub)
+      fn.body[site_idx] = ir.CallSub(sub_idx, c.args, tuple(c.outs[r_idx] for r_idx in final_keep), c.slot_base)
+    sub_fn._outline_summary = _build_outline_summary(sub_fn)  # type: ignore[attr-defined]
+    changed = True
+
+  if dead_caller_buf_uids:
+    fn.scope.owned = [v for v in fn.scope.owned if v.uid not in dead_caller_buf_uids]
+    fn.body = [st for st in fn.body if not (isinstance(st, ir.Release) and st.var.uid in dead_caller_buf_uids)]
+
+  return changed
+
+
 def _optimize_subfunction_params(fn: ir.Function) -> None:
   """Unify proven-equal scalar params and constant 0-offsets in each outlined subfunction.
 
@@ -1268,6 +1428,8 @@ def _optimize_subfunction_params(fn: ir.Function) -> None:
 
   for sub_idx in order:
     sub_fn = fn.subfunctions[sub_idx]
+    if getattr(sub_fn, "_lowered", False):
+      continue
     sites = call_sites[sub_idx]
     earliest = sites[0]
     calls = [fn.body[i] for i in sites]

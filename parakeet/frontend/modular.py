@@ -20,7 +20,7 @@ from ..ndtypes import BufType, ScalarType
 from ..syntax import clone, ir, ops
 from ..syntax.ops import ZERO, I
 from ..syntax.records import ComplexArray, StructuredView, record_type
-from ..syntax.values import ArrayVal, Closure, ListVal, PyFunc, TypeVal
+from ..syntax.values import ArrayVal, Closure, ListVal, PyFunc, Root, TypeVal
 from ..transforms.algebraic_properties import has_impure_rtcall
 from ..transforms.outline import _build_outline_summary
 
@@ -493,7 +493,15 @@ def _build_sub_params_and_env(
       p_strides = tuple(p_str_list)
 
     buf_params_abi[p_idx] = (p_off, p_shape, p_strides, False)
-    arr = ArrayVal(v.elt, p_shape, buf=p_buf, offset=p_off, strides=p_strides, contig=is_contig_arr)
+    arr = ArrayVal(
+      v.elt,
+      p_shape,
+      buf=p_buf,
+      offset=p_off,
+      strides=p_strides,
+      contig=is_contig_arr,
+      roots=frozenset({Root(None, hint)}),
+    )
     el.ssa_emitter.record_array(arr)
     return arr
 
@@ -701,7 +709,15 @@ def _reconstruct_result(
         el.nonneg.add(d.uid)
         if is_n1:
           el.not_one.add(d.uid)
-    arr = ArrayVal(tpl.elt, oshp, buf=obuf, offset=ZERO, strides=_row_major_strides(oshp), contig=True)
+    arr = ArrayVal(
+      tpl.elt,
+      oshp,
+      buf=obuf,
+      offset=ZERO,
+      strides=_row_major_strides(oshp),
+      contig=True,
+      roots=frozenset({Root(el.scope, obuf.name)}),
+    )
     el.ssa_emitter.record_array(arr)
     el.record_store(arr)
     return arr
@@ -711,7 +727,15 @@ def _reconstruct_result(
     off = clone.subst_expr(tpl.offset, param_subst)
     oshp = tuple(clone.subst_expr(d, param_subst) for d in tpl.shape)
     ostr = tuple(clone.subst_expr(st, param_subst) for st in tpl.strides)
-    arr = ArrayVal(tpl.elt, oshp, buf=pbuf, offset=off, strides=ostr, contig=tpl.contig)
+    arr = ArrayVal(
+      tpl.elt,
+      oshp,
+      buf=pbuf,
+      offset=off,
+      strides=ostr,
+      contig=tpl.contig,
+      roots=frozenset({Root(None, pbuf.name)}),
+    )
     el.ssa_emitter.record_array(arr)
     return arr
   if isinstance(tpl, _TupleTpl):

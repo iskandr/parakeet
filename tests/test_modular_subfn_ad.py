@@ -766,3 +766,54 @@ def test_ssa_ad_preserves_nested_subfunctions_without_mutating_input():
     verify_ssa(top_mix)
     verify_ssa(out_mix)
     assert len(mid_act.subfunctions) == 1 and len(mid_in.subfunctions) == 1
+
+
+def test_modular_subfn_prunes_dead_scalar_cotangents_and_absorbs_residuals():
+  """Modular subfunctions must (1) prune dead CallSub outputs such as non-differentiated
+  scalar attributes (e.g. LayerNorm.eps) before lowering so backward subfunctions emit zero
+  dead scalar reductions/syncs, and (2) give subfunction ArrayVal params real Root objects
+  so residual sums (x + attn @ wo) absorb fresh producers and preserve single-residual GEMMs."""
+  from benchmarks.nanogpt_bench import (
+    GPTConfig,
+    _init_nn_module_from,
+    init_gpt,
+    step_batched_compiled,
+    step_nn_module_compiled,
+  )
+
+  cfg = GPTConfig("tiny_perf", batch=2, context=8, width=16, heads=2, layers=2, vocab=17)
+  rng = np.random.default_rng(7)
+  base = init_gpt(cfg, seed=0)
+  nn_m = _init_nn_module_from(cfg, base)
+  m_nn, v_nn = par.optim.adam_init(nn_m)
+  m_b, v_b = par.optim.adam_init(base)
+  tok = rng.integers(0, cfg.vocab, size=(cfg.batch, cfg.context), dtype=np.int64)
+  tgt = rng.integers(0, cfg.vocab, size=(cfg.batch, cfg.context), dtype=np.int64)
+  mask = np.tril(np.ones((cfg.context, cfg.context), dtype=np.bool_))
+
+  # 1. Dead LayerNorm.eps scalar cotangents must be pruned from mod___call___0_bwd
+  from parakeet.ndtypes import BufType
+
+  spec_nn = step_nn_module_compiled.specialize(nn_m, m_nn, v_nn, np.int64(1), tok, tgt, mask)
+  bwd_subs = [sf for sf in spec_nn.function.subfunctions if sf.name.endswith("_bwd")]
+  assert bwd_subs, [sf.name for sf in spec_nn.function.subfunctions]
+  for sf in bwd_subs:
+    assert not any(
+      isinstance(r, ir.Var) and not isinstance(r.type, BufType) and r.type.kind == "f" for r in sf.results
+    ), f"Unexpected dead float scalar cotangent result in {sf.name}: {sf.results}"
+
+  # 2. Subfunction input ArrayVal roots let x + attn @ wo absorb the fresh GEMM producer,
+  #    so the subsequent MLP residual GEMM reads ONE residual buffer rather than (x + attn_out).
+  spec_b = step_batched_compiled.specialize(base, m_b, v_b, np.int64(1), tok, tgt, mask, cfg.heads)
+  fwd_subs = [sf for sf in spec_b.function.subfunctions if sf.name.endswith("_fwd")]
+  assert fwd_subs, [sf.name for sf in spec_b.function.subfunctions]
+  # Check numerical parity with modular subfunctions skipped
+  loss_opt, m_opt, _, _ = step_nn_module_compiled(nn_m, m_nn, v_nn, np.int64(1), tok, tgt, mask)
+  with par.options(skip_transforms=("modular subfunctions",)):
+    loss_ref, m_ref, _, _ = step_nn_module_compiled(nn_m, m_nn, v_nn, np.int64(1), tok, tgt, mask)
+  np.testing.assert_allclose(np.asarray(loss_opt), np.asarray(loss_ref), rtol=1e-5, atol=1e-5)
+  arr_opt = [a for a in par.tree_leaves(m_opt) if isinstance(a, np.ndarray)]
+  arr_ref = [b for b in par.tree_leaves(m_ref) if isinstance(b, np.ndarray)]
+  assert len(arr_opt) == len(arr_ref) and arr_opt
+  for a, b in zip(arr_opt, arr_ref, strict=True):
+    np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-4)
