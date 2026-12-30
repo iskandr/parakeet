@@ -7707,9 +7707,43 @@ def _analyze_associative_fold(fold: ir.Fold) -> tuple[ir.Fold, CoupledGroupLaw] 
   return fold, laws[0]
 
 
-def _ext_from_const(val: Any) -> tuple[str, Any]:
+_FLOAT_MAX_EXP: dict[str, int] = {
+  "float16": 15,
+  "bfloat16": 127,
+  "float32": 127,
+  "float64": 1023,
+}
+
+
+def _cast_float_in_dtype(val: float, ty: ScalarType | None) -> float | None:
+  """Round/evaluate ``val`` in the IR floating-point dtype ``ty`` (None if unavailable)."""
+  if ty is None or ty.kind != "f" or ty.name == "float64":
+    return float(val)
+  if ty.name == "float32":
+    with np.errstate(over="ignore", invalid="ignore"):
+      return float(np.float32(val))
+  if ty.name == "float16":
+    with np.errstate(over="ignore", invalid="ignore"):
+      return float(np.float16(val))
+  if ty.name == "bfloat16":
+    try:
+      with np.errstate(over="ignore", invalid="ignore"):
+        return float(ty.dtype.type(val))
+    except Exception:  # noqa: BLE001
+      return None
+  return None
+
+
+def _ext_from_const(val: Any, ty: ScalarType | None = None) -> tuple[str, Any]:
   if isinstance(val, bool):
     return ("const", bool(val))
+  if ty is not None and ty.kind == "f" and isinstance(val, (int, float, np.integer, np.floating)):
+    fv = _cast_float_in_dtype(float(val), ty)
+    if fv is None or math.isnan(fv):
+      return ("top", None)
+    if math.isinf(fv):
+      return ("pos_inf", None) if fv > 0 else ("neg_inf", None)
+    return ("const", fv)
   if isinstance(val, (int, np.integer)):
     return ("const", int(val))
   if isinstance(val, (float, np.floating)):
@@ -7722,20 +7756,56 @@ def _ext_from_const(val: Any) -> tuple[str, Any]:
   return ("top", None)
 
 
-def _ext_neg(v: tuple[str, Any]) -> tuple[str, Any]:
+def _ext_const_binop(op: str, va: Any, vb: Any, ty: ScalarType | None) -> tuple[str, Any]:
+  """Evaluate a constant binary op in ``ty`` so float overflow yields ``±inf`` accurately."""
+  if ty is not None and ty.kind == "f":
+    try:
+      with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
+        if ty.name == "float64":
+          a_v, b_v = float(va), float(vb)
+        elif ty.name == "float32":
+          a_v, b_v = np.float32(va), np.float32(vb)
+        elif ty.name == "float16":
+          a_v, b_v = np.float16(va), np.float16(vb)
+        elif ty.name == "bfloat16":
+          dt = ty.dtype.type
+          a_v, b_v = dt(va), dt(vb)
+        else:
+          return ("top", None)
+        if op == "add":
+          res = a_v + b_v
+        elif op == "mul":
+          res = a_v * b_v
+        elif op == "div":
+          res = a_v / b_v
+        else:
+          return ("top", None)
+      return _ext_from_const(float(res), ty)
+    except Exception:  # noqa: BLE001
+      return ("top", None)
+  if op == "add":
+    return _ext_from_const(va + vb, ty)
+  if op == "mul":
+    return _ext_from_const(va * vb, ty)
+  if op == "div":
+    return _ext_from_const(va / vb, ty) if vb != 0 else ("top", None)
+  return ("top", None)
+
+
+def _ext_neg(v: tuple[str, Any], ty: ScalarType | None = None) -> tuple[str, Any]:
   tag, val = v
   if tag == "pos_inf":
     return ("neg_inf", None)
   if tag == "neg_inf":
     return ("pos_inf", None)
   if tag == "const":
-    return _ext_from_const(-val)
+    return _ext_from_const(-val, ty)
   if tag == "finite":
     return ("finite", None)
   return ("top", None)
 
 
-def _ext_add(a: tuple[str, Any], b: tuple[str, Any]) -> tuple[str, Any]:
+def _ext_add(a: tuple[str, Any], b: tuple[str, Any], ty: ScalarType | None = None) -> tuple[str, Any]:
   ta, va = a
   tb, vb = b
   if ta == "top" or tb == "top":
@@ -7747,17 +7817,22 @@ def _ext_add(a: tuple[str, Any], b: tuple[str, Any]) -> tuple[str, Any]:
   if tb in ("pos_inf", "neg_inf"):
     return (tb, None)
   if ta == "const" and tb == "const":
-    return _ext_from_const(va + vb)
-  return ("finite", None)
+    return _ext_const_binop("add", va, vb, ty)
+  if (ta == "const" and va == 0 and tb == "finite") or (tb == "const" and vb == 0 and ta == "finite"):
+    return ("finite", None)
+  if ty is not None and ty.kind in ("i", "u"):
+    return ("finite", None)
+  # Floating-point finite + finite (or finite + nonzero constant) can overflow to ±inf (#888).
+  return ("top", None)
 
 
-def _ext_mul(a: tuple[str, Any], b: tuple[str, Any]) -> tuple[str, Any]:
+def _ext_mul(a: tuple[str, Any], b: tuple[str, Any], ty: ScalarType | None = None) -> tuple[str, Any]:
   ta, va = a
   tb, vb = b
   if ta == "top" or tb == "top":
     return ("top", None)
   if ta == "const" and tb == "const":
-    return _ext_from_const(va * vb)
+    return _ext_const_binop("mul", va, vb, ty)
   if ta in ("pos_inf", "neg_inf") and tb in ("pos_inf", "neg_inf"):
     return ("pos_inf", None) if ta == tb else ("neg_inf", None)
   # Finite runtime parameter times ±inf has unknown sign or zero (0 * inf = NaN) -> top.
@@ -7771,12 +7846,31 @@ def _ext_mul(a: tuple[str, Any], b: tuple[str, Any]) -> tuple[str, Any]:
       return ("top", None)
     pos = (tb == "pos_inf") == (va > 0)
     return ("pos_inf", None) if pos else ("neg_inf", None)
-  if ta in ("finite", "const") and tb in ("finite", "const"):
+  if ta == "finite" and tb == "const":
+    if vb == 0:
+      return ("const", 0.0 if (ty is not None and ty.kind == "f") else 0)
+    if ty is not None and ty.kind in ("i", "u"):
+      return ("finite", None)
+    if isinstance(vb, (int, float)) and not isinstance(vb, bool) and abs(vb) <= 1.0:
+      return ("finite", None)
+    return ("top", None)
+  if tb == "finite" and ta == "const":
+    if va == 0:
+      return ("const", 0.0 if (ty is not None and ty.kind == "f") else 0)
+    if ty is not None and ty.kind in ("i", "u"):
+      return ("finite", None)
+    if isinstance(va, (int, float)) and not isinstance(va, bool) and abs(va) <= 1.0:
+      return ("finite", None)
+    return ("top", None)
+  if ta == "finite" and tb == "finite" and ty is not None and ty.kind in ("i", "u"):
     return ("finite", None)
+  # Floating-point finite * finite can overflow to ±inf (#888).
   return ("top", None)
 
 
-def _ext_minmax(a: tuple[str, Any], b: tuple[str, Any], *, is_max: bool) -> tuple[str, Any]:
+def _ext_minmax(
+  a: tuple[str, Any], b: tuple[str, Any], *, is_max: bool, ty: ScalarType | None = None
+) -> tuple[str, Any]:
   ta, va = a
   tb, vb = b
   if ta == "top" or tb == "top":
@@ -7790,30 +7884,52 @@ def _ext_minmax(a: tuple[str, Any], b: tuple[str, Any], *, is_max: bool) -> tupl
   if tb == sub:
     return a
   if ta == "const" and tb == "const":
-    return _ext_from_const(max(va, vb) if is_max else min(va, vb))
+    return _ext_from_const(max(va, vb) if is_max else min(va, vb), ty)
   return ("finite", None)
 
 
 def _eval_expr_ext_real(expr: ir.Expr, env: dict[int, tuple[str, Any]]) -> tuple[str, Any]:
   """Sound symbolic extended-real abstract interpreter (zero sampling).
 
-  Free runtime parameters are modeled as arbitrary finite reals (``("finite", None)``);
-  unknown operations or non-provable branches yield ``("top", None)`` so sampling can
-  never falsely prove ``preserves_identity = True``.
+  Free runtime parameters are modeled as arbitrary finite values of their IR dtype
+  (``("finite", None)``); intermediate operations that can overflow to ``±inf`` in the
+  IR dtype (or otherwise produce non-provable values) yield ``("top", None)`` so
+  ``preserves_identity = True`` is never falsely proven (#849, #888).
   """
   if isinstance(expr, ir.Const):
-    return _ext_from_const(expr.value)
+    return _ext_from_const(expr.value, expr.type)
   if isinstance(expr, ir.Var):
     return env.get(expr.uid, ("top", None))
   if isinstance(expr, ir.Cast):
     v = _eval_expr_ext_real(expr.arg, env)
-    if v[0] == "const" and expr.type.kind == "f":
-      return _ext_from_const(float(v[1]))
-    if v[0] in ("pos_inf", "neg_inf", "finite") and expr.type.kind == "f":
-      return v
+    if v[0] == "top":
+      return ("top", None)
+    if expr.type.kind == "f":
+      if v[0] in ("pos_inf", "neg_inf"):
+        return v
+      if v[0] == "const":
+        return _ext_from_const(v[1], expr.type)
+      if v[0] == "finite":
+        src_ty = expr.arg.type
+        dst_ty = expr.type
+        if src_ty.kind == "b":
+          return ("finite", None)
+        if src_ty.kind in ("i", "u"):
+          if dst_ty.name in ("float32", "bfloat16", "float64") and src_ty.bits <= 64:
+            return ("finite", None)
+          if dst_ty.name == "float16" and (src_ty.bits <= 8 or (src_ty.kind == "i" and src_ty.bits <= 16)):
+            return ("finite", None)
+          return ("top", None)
+        if src_ty.kind == "f":
+          if _FLOAT_MAX_EXP.get(src_ty.name, 9999) <= _FLOAT_MAX_EXP.get(dst_ty.name, -1):
+            return ("finite", None)
+          return ("top", None)
+    elif expr.type.kind in ("i", "u") and expr.arg.type.kind in ("b", "i", "u") and v[0] in ("finite", "const"):
+      return ("finite", None)
     return ("top", None)
   if isinstance(expr, ir.Prim):
     op = expr.op
+    ty = expr.type
     if op == "select" and len(expr.args) == 3:
       tv = _eval_expr_ext_real(expr.args[1], env)
       fv = _eval_expr_ext_real(expr.args[2], env)
@@ -7822,24 +7938,24 @@ def _eval_expr_ext_real(expr: ir.Expr, env: dict[int, tuple[str, Any]]) -> tuple
     if any(a[0] == "top" for a in args):
       return ("top", None)
     if op == "neg" and len(args) == 1:
-      return _ext_neg(args[0])
+      return _ext_neg(args[0], ty)
     if op == "abs" and len(args) == 1:
       t, v = args[0]
       if t in ("pos_inf", "neg_inf"):
         return ("pos_inf", None)
       if t == "const":
-        return _ext_from_const(abs(v))
+        return _ext_from_const(abs(v), ty)
       return ("finite", None)
     if op == "add" and len(args) == 2:
-      return _ext_add(args[0], args[1])
+      return _ext_add(args[0], args[1], ty)
     if op == "sub" and len(args) == 2:
-      return _ext_add(args[0], _ext_neg(args[1]))
+      return _ext_add(args[0], _ext_neg(args[1], ty), ty)
     if op == "mul" and len(args) == 2:
-      return _ext_mul(args[0], args[1])
+      return _ext_mul(args[0], args[1], ty)
     if op == "max" and len(args) == 2:
-      return _ext_minmax(args[0], args[1], is_max=True)
+      return _ext_minmax(args[0], args[1], is_max=True, ty=ty)
     if op == "min" and len(args) == 2:
-      return _ext_minmax(args[0], args[1], is_max=False)
+      return _ext_minmax(args[0], args[1], is_max=False, ty=ty)
     if op in ("exp", "exp2") and len(args) == 1:
       t, v = args[0]
       if t == "neg_inf":
@@ -7848,7 +7964,7 @@ def _eval_expr_ext_real(expr: ir.Expr, env: dict[int, tuple[str, Any]]) -> tuple
         return ("pos_inf", None)
       if t == "const":
         try:
-          return _ext_from_const(math.exp(v) if op == "exp" else math.pow(2.0, v))
+          return _ext_from_const(math.exp(v) if op == "exp" else math.pow(2.0, v), ty)
         except OverflowError:
           return ("pos_inf", None)
       return ("top", None)
@@ -7860,7 +7976,7 @@ def _eval_expr_ext_real(expr: ir.Expr, env: dict[int, tuple[str, Any]]) -> tuple
         if v == 0.0:
           return ("neg_inf", None)
         if v > 0.0:
-          return _ext_from_const(math.log(v) if op == "log" else math.log2(v))
+          return _ext_from_const(math.log(v) if op == "log" else math.log2(v), ty)
       return ("top", None)
     if op == "log1p" and len(args) == 1:
       t, v = args[0]
@@ -7870,13 +7986,13 @@ def _eval_expr_ext_real(expr: ir.Expr, env: dict[int, tuple[str, Any]]) -> tuple
         if v == -1.0:
           return ("neg_inf", None)
         if v > -1.0:
-          return _ext_from_const(math.log1p(v))
+          return _ext_from_const(math.log1p(v), ty)
       return ("top", None)
     if op == "div" and len(args) == 2:
       ta, va = args[0]
       tb, vb = args[1]
       if ta == "const" and tb == "const" and vb != 0:
-        return _ext_from_const(va / vb)
+        return _ext_const_binop("div", va, vb, ty)
       if ta in ("pos_inf", "neg_inf") and tb == "const" and vb != 0:
         pos = (ta == "pos_inf") == (vb > 0)
         return ("pos_inf", None) if pos else ("neg_inf", None)
@@ -7899,12 +8015,13 @@ def _prove_nonfinite_identity_preservation(
 
   Never uses finite sampling to prove identity preservation: free parameters are
   modeled abstractly as arbitrary finite values, and closed expressions (no free
-  parameters) fall back to single-point exact evaluation only when unambiguous.
+  parameters) fall back to single-point exact evaluation in the IR dtype only when
+  unambiguous.
   """
-  target = _ext_from_const(e_out)
+  target = _ext_from_const(e_out, abs_f.type)
   if target[0] == "top":
     return False
-  env: dict[int, tuple[str, Any]] = {x_var.uid: _ext_from_const(e_in)}
+  env: dict[int, tuple[str, Any]] = {x_var.uid: _ext_from_const(e_in, x_var.type)}
   for pv in params:
     env[pv.uid] = ("finite", None)
   for st in abs_stmts:
@@ -7922,7 +8039,7 @@ def _prove_nonfinite_identity_preservation(
   # Closed unary expression (zero free parameters): single exact constant evaluation has no sampling risk.
   if not params:
     try:
-      res = _eval_ir_block_concrete(list(abs_stmts), {x_var.uid: e_in}, [abs_f])[0]
+      res = _eval_ir_block_concrete(list(abs_stmts), {x_var.uid: e_in}, [abs_f], exact_dtype=True)[0]
       return bool(_concrete_close(res, e_out))
     except Exception:  # noqa: BLE001
       return False

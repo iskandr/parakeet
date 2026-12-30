@@ -379,6 +379,59 @@ def _fold_combiner_alpha_equal(expected: ir.Fold, actual: ir.Fold) -> bool:
   return _expr_alpha_equal(expected.combined, actual.combined, var_map)
 
 
+def _stmt_exported_def_uids(st: ir.Stmt) -> set[int]:
+  """Variable uids defined by ``st`` that are visible to subsequent statements in its block."""
+  if isinstance(st, (ir.Assign, ir.Alloc, ir.ForRange)):
+    return {st.var.uid}
+  if isinstance(st, ir.IndexReduce):
+    out: set[int] = set()
+    for f in st.folds:
+      out.add(f.result.uid)
+      for c in f.carries:
+        out.add(c.result.uid)
+    return out
+  return {v.uid for v in ir.stmt_defs(st)}
+
+
+def _stmt_free_var_uids(st: ir.Stmt) -> set[int]:
+  """Variable uids referenced inside ``st`` that are not defined within ``st`` itself."""
+  used: set[int] = set()
+  internal_defs: set[int] = set()
+  for sub in ir.walk_stmts([st]):
+    for v in ir.stmt_defs(sub):
+      internal_defs.add(v.uid)
+    for e in ir.stmt_exprs(sub):
+      for n in ir.walk_expr(e):
+        if isinstance(n, ir.Var):
+          used.add(n.uid)
+  return used - internal_defs
+
+
+def _stmt_is_pure_and_nonfailing(st: ir.Stmt) -> bool:
+  """True iff discarding ``st`` is provably free of observable effects or runtime errors (#887, #889)."""
+  for sub in ir.walk_stmts([st]):
+    if isinstance(sub, ir.Comment):
+      continue
+    if isinstance(sub, ir.Assign):
+      if not is_pure_expr(sub.value):
+        return False
+      continue
+    if isinstance(sub, ir.IndexReduce):
+      if sub.scope.owned or sub.pre:
+        return False
+      if any(f.empty is not None for f in sub.folds):
+        return False
+      if not all(is_pure_expr(e) for e in ir.stmt_exprs(sub)):
+        return False
+      continue
+    if isinstance(sub, ir.If):
+      if not is_pure_expr(sub.cond):
+        return False
+      continue
+    return False
+  return True
+
+
 def check_homomorphism_rewrite(
   cand: HomomorphismRewriteCandidate,
   *,
@@ -389,7 +442,8 @@ def check_homomorphism_rewrite(
   Consumes already-inferred ``src_law``, ``dst_law``, and ``hom`` with zero
   additional law-cache lookups. Catches stale epochs, disallowed exactness modes,
   swapped combiner operands, mutated initializers, mismatched result/input
-  bindings, or dropped empty-reduction guards before any IR mutation occurs.
+  bindings, dropped dependencies or observable errors, introduced checks/effects,
+  or invalid empty-reduction guards before any IR mutation occurs (#849, #887, #889).
   """
   ctx = current_analysis_context()
   if cand.analysis_epoch is not None and ctx is not None and ctx.mutation_epoch != cand.analysis_epoch:
@@ -419,7 +473,7 @@ def check_homomorphism_rewrite(
   if exactness == Exactness.FP_REASSOC and not cand.is_producer_guided:
     return HomomorphismRewriteCheck("refuted", "FP_REASSOC homomorphism requires producer-guided match")
 
-  # Proposed reduction shape, index, guard, and fold structural bindings
+  # Proposed reduction shape, index, guard, pre/scope, and fold structural bindings
   if len(prop_red.shape) != len(red.shape) or any(
     not _expr_alpha_equal(a, b, {}) for a, b in zip(red.shape, prop_red.shape)
   ):
@@ -428,10 +482,46 @@ def check_homomorphism_rewrite(
     return HomomorphismRewriteCheck("refuted", "proposed reduction index differs from original")
   if prop_red.where is not red.where or len(prop_red.folds) != 1:
     return HomomorphismRewriteCheck("refuted", "proposed reduction fold/guard mismatch")
+  if prop_red.pre:
+    return HomomorphismRewriteCheck("refuted", "proposed reduction introduces pre statements")
+  if prop_red.scope.owned:
+    return HomomorphismRewriteCheck("refuted", "proposed reduction introduces owned allocations")
+
+  # Verify proposed body preserves original effects/dependencies and introduces no new failures (#887, #889)
+  orig_by_id = {id(st): idx for idx, st in enumerate(red.body)}
+  orig_body_def_uids = {uid for st in red.body for uid in _stmt_exported_def_uids(st)}
+  retained_orig_indices: list[int] = []
+  defined_so_far: set[int] = set()
+  for st in prop_red.body:
+    orig_idx = orig_by_id.get(id(st))
+    if orig_idx is not None:
+      if retained_orig_indices and orig_idx <= retained_orig_indices[-1]:
+        return HomomorphismRewriteCheck("refuted", "proposed reduction body reorders or duplicates original statements")
+      retained_orig_indices.append(orig_idx)
+    elif isinstance(st, ir.Assign):
+      if not is_pure_expr(st.value):
+        return HomomorphismRewriteCheck("refuted", "proposed reduction body introduces impure assignment")
+      if st.var.uid in orig_body_def_uids or st.var.uid in defined_so_far:
+        return HomomorphismRewriteCheck("refuted", "proposed reduction body redefines existing local variable")
+    elif isinstance(st, ir.Comment):
+      continue
+    else:
+      return HomomorphismRewriteCheck("refuted", "proposed reduction body introduces non-pure or failing statement")
+    if (_stmt_free_var_uids(st) & orig_body_def_uids) - defined_so_far:
+      return HomomorphismRewriteCheck("refuted", "proposed reduction drops or reorders required local definition")
+    defined_so_far |= _stmt_exported_def_uids(st)
+
+  retained_set = set(retained_orig_indices)
+  for idx, st in enumerate(red.body):
+    if idx not in retained_set and not _stmt_is_pure_and_nonfailing(st):
+      return HomomorphismRewriteCheck("refuted", "proposed reduction discards statement that may fail or have effects")
 
   prop_fold = prop_red.folds[0]
   if prop_fold.carries:
     return HomomorphismRewriteCheck("refuted", "proposed fold unexpectedly introduces carries")
+  prop_val_uids = {v.uid for v in ir.walk_expr(prop_fold.value) if isinstance(v, ir.Var)}
+  if (prop_val_uids & orig_body_def_uids) - defined_so_far:
+    return HomomorphismRewriteCheck("refuted", "proposed fold input references dropped local definition")
   elt_in = cand.inner_expr.type
   elt_out = fold_out.result.type
   if prop_fold.result.type is not elt_in or prop_fold.value.type is not elt_in:
@@ -469,10 +559,12 @@ def check_homomorphism_rewrite(
   statically_nonempty = all(isinstance(d, ir.Const) and d.value > 0 for d in red.shape)
   requires_guard = cand.needs_nonempty_guard and fold_out.init is not None and not statically_nonempty
   if requires_guard:
+    expected_non_empty = ops.cmp("gt", ops.iprod(red.shape), ops.ZERO)
     if (
       not isinstance(prop_post.value, ir.Prim)
       or prop_post.value.op != "select"
       or len(prop_post.value.args) != 3
+      or not _expr_alpha_equal(expected_non_empty, prop_post.value.args[0], {})
       or not _expr_alpha_equal(expected_post_val, prop_post.value.args[1], {})
       or not _expr_alpha_equal(fold_out.init, prop_post.value.args[2], {})
     ):
@@ -502,13 +594,18 @@ def _build_homomorphism_candidate(
   elt_in = inner_expr.type
   res_in = ir.Var("hom_red", elt_in)
   inner_var = ir.Var("hom_x", elt_in)
-  new_body: list[ir.Stmt] = []
+  # Preserve full ordered backward transitive dependency chain for retained statements (#887).
   needed_uids = {v.uid for v in ir.walk_expr(inner_expr) if isinstance(v, ir.Var)}
-  for st in red.body:
-    if isinstance(st, ir.IndexReduce) and st.folds[0].result.uid in needed_uids:
-      new_body.append(st)
-    elif isinstance(st, ir.Comment):
-      new_body.append(st)
+  keep_indices: set[int] = set()
+  for idx in range(len(red.body) - 1, -1, -1):
+    st = red.body[idx]
+    if isinstance(st, ir.Comment):
+      keep_indices.add(idx)
+      continue
+    if _stmt_exported_def_uids(st) & needed_uids:
+      keep_indices.add(idx)
+      needed_uids |= _stmt_free_var_uids(st)
+  new_body: list[ir.Stmt] = [st for idx, st in enumerate(red.body) if idx in keep_indices]
   new_body.append(ir.Assign(inner_var, inner_expr))
   new_fold = _clone_fold_with_value(fold_in, res_in, inner_var, new_init, new_empty)
   new_red = ir.IndexReduce(
@@ -574,7 +671,7 @@ def _rewrite_reduce_homomorphism(
       local_defs[st.var.uid] = st.value
     elif isinstance(st, ir.IndexReduce) and len(st.folds) == 1 and not st.folds[0].carries:
       nested_folds[st.folds[0].result.uid] = st.folds[0]
-    elif not isinstance(st, (ir.Comment, ir.ReleaseScope)):
+    elif not isinstance(st, ir.Comment):
       return None
 
   val = _inline_local(fold_out.value, local_defs)
