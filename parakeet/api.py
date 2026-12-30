@@ -652,19 +652,26 @@ class Specialization:
     self.name = name
     self.keys = keys
     self.type_key = type_key
-    self.elaborated = elaborated
+    self._elaborated: Elaborated | None = elaborated
     self.module = module
     self.backend = backend
     self.result_spec = elaborated.result_spec
     self.implicits = elaborated.implicits
-    self.function = elaborated.function
+    self._function = elaborated.function
+    self._lazy_compile_ctx: tuple | None = None
+    self._writes_unknown: bool = bool(elaborated.writes_unknown)
+    self._order_guards: tuple = tuple(elaborated.function.order_guards)
+    self._has_disjoint_params: bool = bool(elaborated.function.disjoint_params)
+    self._disjoint_param_indices: tuple[int, ...] = tuple(
+      i for i, p in enumerate(elaborated.function.params) if isinstance(p, ArrayParam) and p.disjoint
+    )
     self.dim_guards = tuple(sorted(elaborated.function.dim_guards, key=lambda g: (g[0], g[1])))
     if elaborated.writes_unknown:
-      for p in self.function.params:
+      for p in self._function.params:
         if isinstance(p, ArrayParam):
           p.writes = True
     self.plan = module.params_plan
-    self.live_fields: LiveFieldsInfo = analyze_live_fields(self.function)
+    self.live_fields: LiveFieldsInfo = analyze_live_fields(self._function)
     self._has_writes = any(entry[-1].writes for entry in self.plan if entry[0] != "s")
     self._io_type = ctypes.c_int64 * module.n_io
     self._fo_type = ctypes.c_double * module.n_fo
@@ -679,6 +686,142 @@ class Specialization:
     self._algebraic_signature = None
     self._fast_math = bool(config.fast_math)
     self._footprint_cache = None
+
+  @classmethod
+  def _from_disk(
+    cls,
+    *,
+    name: str,
+    keys,
+    type_key,
+    module,
+    backend: Backend,
+    result_spec,
+    implicits: list,
+    dim_guards: tuple,
+    order_guards: tuple,
+    live_fields: LiveFieldsInfo,
+    alias_sensitive: bool,
+    has_disjoint_params: bool,
+    disjoint_param_indices: tuple[int, ...],
+    writes_unknown: bool,
+    torch_cuda: bool,
+    fast_math: bool,
+    lazy_compile_ctx: tuple,
+    algebra_source: tuple,
+  ) -> Specialization:
+    """Construct a ready-to-execute ``Specialization`` from disk without running frontend IR passes."""
+    spec = object.__new__(cls)
+    spec.name = name
+    spec.keys = keys
+    spec.type_key = type_key
+    spec._elaborated = None
+    spec._function = None
+    spec._lazy_compile_ctx = lazy_compile_ctx
+    spec.module = module
+    spec.backend = backend
+    spec.result_spec = result_spec
+    spec.implicits = implicits
+    spec.dim_guards = dim_guards
+    spec._order_guards = order_guards
+    spec._has_disjoint_params = has_disjoint_params
+    spec._disjoint_param_indices = disjoint_param_indices
+    spec._writes_unknown = writes_unknown
+    spec.plan = module.params_plan
+    spec.live_fields = live_fields
+    spec._has_writes = any(entry[-1].writes for entry in spec.plan if entry[0] != "s")
+    spec._io_type = ctypes.c_int64 * module.n_io
+    spec._fo_type = ctypes.c_double * module.n_fo
+    spec._eo_type = ctypes.c_int64 * 5
+    spec._fast_args_fn = None
+    spec._fast_decode_fn = None
+    spec._fast_decode_compiled = False
+    spec.alias_sensitive = alias_sensitive
+    spec.torch_cuda = torch_cuda
+    spec._algebra_source = algebra_source
+    spec._algebra_cache = None
+    spec._algebraic_signature = None
+    spec._fast_math = fast_math
+    spec._footprint_cache = None
+    return spec
+
+  def _materialize_ir(self) -> None:
+    """Lazily re-elaborate and run the middle-end pipeline when introspection is requested."""
+    if self._function is not None and self._elaborated is not None:
+      return
+    with _compile_lock:
+      if self._function is not None and self._elaborated is not None:
+        return
+      ctx = self._lazy_compile_ctx
+      if ctx is None:
+        raise InternalError(f"specialization {self.name!r} has no IR or lazy compilation context")
+      fn, names, options, leaf_shapes, static = ctx
+      from dataclasses import replace as _dc_replace
+
+      from .transforms import pipeline
+
+      opts = _dc_replace(options, disjoint_inputs=self._has_disjoint_params)
+      state = ElabState(static_leaves=set(static))
+      while True:
+        try:
+          elab = Elaborator(fn, (names, *self.keys), state, opts, leaf_shapes=leaf_shapes).run()
+          break
+        except Restart:
+          state.restarts += 1
+          if state.restarts > MAX_RESTARTS:
+            raise InternalError(
+              f"type inference for {fn.__name__} did not converge after {MAX_RESTARTS} attempts"
+            ) from None
+
+      def _fmt_operators(f=fn, arg_k=(names, *self.keys), st=state, op=opts, ls=leaf_shapes):
+        st_copy = ElabState(
+          eager=set(st.eager),
+          strict=set(st.strict),
+          synthetic_origins=set(st.synthetic_origins),
+          keep=list(st.keep),
+          hints=dict(st.hints),
+          static_leaves=set(st.static_leaves),
+          static_implicit=set(st.static_implicit),
+          tokens=dict(st.tokens),
+        )
+        while True:
+          try:
+            return fmt_function(Elaborator(f, arg_k, st_copy, op, leaf_shapes=ls).run().function)
+          except Restart:
+            st_copy.restarts += 1
+            if st_copy.restarts > MAX_RESTARTS:
+              raise InternalError(
+                f"type inference for {f.__name__} did not converge after {MAX_RESTARTS} attempts"
+              ) from None
+
+      elab._operators_thunk = _fmt_operators
+      pipeline.run(elab.function, opts, None)
+      if elab.writes_unknown:
+        for p in elab.function.params:
+          if isinstance(p, ArrayParam):
+            p.writes = True
+      self._elaborated = elab
+      self._function = elab.function
+
+  @property
+  def elaborated(self) -> Elaborated:
+    if self._elaborated is None:
+      self._materialize_ir()
+    return self._elaborated  # type: ignore[return-value]
+
+  @elaborated.setter
+  def elaborated(self, value: Elaborated) -> None:
+    self._elaborated = value
+
+  @property
+  def function(self):
+    if self._function is None:
+      self._materialize_ir()
+    return self._function
+
+  @function.setter
+  def function(self, value) -> None:
+    self._function = value
 
   # ---- introspection ---------------------------------------------------------
 
@@ -790,9 +933,7 @@ class Specialization:
   # ---- calling ---------------------------------------------------------------
 
   def run(self, leaves: list):
-    if self.function.disjoint_params and not _disjoint_arrays(
-      [value for p, value in zip(self.function.params, leaves) if isinstance(p, ArrayParam) and p.disjoint]
-    ):
+    if self._has_disjoint_params and not _disjoint_arrays([leaves[i] for i in self._disjoint_param_indices]):
       raise ValueError("specialization requires disjoint input buffers")
     return self._run(leaves)
 
@@ -1464,7 +1605,64 @@ class Backend:
             rchunks, *blas.header(), 0, blas.thread_ctrl(),
         ]  # fmt: skip
 
-  def build(self, function, profile: TargetProfile | None = None):
+  def artifact_cache_tag(self) -> str:
+    """Stable target/toolchain tag for disk-cached specializations and device binaries."""
+    from .backends import toolchain
+
+    tc_fp = toolchain.toolchain_fingerprint()
+    if self.device_kind is None:
+      return f"cpu_{tc_fp}"
+    dev = self.device()
+    if self.device_kind == "cuda":
+      if getattr(dev, "simulated", False):
+        cxx = getattr(getattr(dev, "driver", None), "cxx", "cxx")
+        return f"cudasim_{os.path.basename(str(cxx))}_{tc_fp}"
+      prof = getattr(dev, "profile", None)
+      arch = prof.nvrtc_arch(accelerated=False) if (prof is not None and hasattr(prof, "nvrtc_arch")) else "sm_70"
+      return f"cuda_{arch}_{config.cuda_compiler}_{tc_fp}"
+    if self.device_kind == "metal":
+      dname = getattr(dev, "device_name", "metal")
+      return f"metal_{dname}_{tc_fp}"
+    return f"{self.device_kind}_{tc_fp}"
+
+  def device_binary_store(self):
+    """Return the :class:`~parakeet.backends.spec_cache.DeviceBinaryStore` for GPU backends."""
+    if self.device_kind is None:
+      return None
+    from .backends.spec_cache import DeviceBinaryStore
+
+    if self.device_kind == "cuda":
+      dev = self.device()
+      tag = "cudasim" if getattr(dev, "simulated", False) else "cuda"
+      return DeviceBinaryStore(tag)
+    return DeviceBinaryStore(self.device_kind)
+
+  def encode_module(self, module_or_emitter, store=None) -> tuple | None:
+    """BackendArtifactCodec encoder for CPU (CModule/HostPlanModule), CUDA, and Metal."""
+    from .backends.host_plan_exec import HostPlanModule
+    from .backends.spec_cache import encode_c_module_payload, encode_host_plan_module_payload
+
+    if isinstance(module_or_emitter, HostPlanModule):
+      return encode_host_plan_module_payload(module_or_emitter)
+    return encode_c_module_payload(module_or_emitter, self.device_kind, store)
+
+  def decode_module(self, payload: tuple, store, fn_meta: dict[str, Any]):
+    """BackendArtifactCodec decoder reconstructing a ready-to-run module from disk."""
+    from .backends.spec_cache import decode_c_module_payload, decode_host_plan_module_payload
+
+    kind = payload[0]
+    if kind == "host_plan":
+      return decode_host_plan_module_payload(payload)
+    return decode_c_module_payload(
+      payload,
+      fn_meta["bin_path"],
+      fn_meta["lib"],
+      store,
+      lazy_source_fn=fn_meta.get("lazy_source_fn"),
+      lazy_fallback_loader=fn_meta.get("lazy_fallback_loader"),
+    )
+
+  def build(self, function, profile: TargetProfile | None = None, *, output_path=None, meta_builder=None):
     dev = self.device()
     if dev is None:
       from .backends import host_plan_exec
@@ -1478,7 +1676,7 @@ class Backend:
     from .backends.c import CModule
 
     planner = None if dev is None else dev.planner(profile)
-    module = CModule(function, planner)
+    module = CModule(function, planner, output_path=output_path, meta_builder=meta_builder)
     if planner is not None:
       planner.report_fallbacks(function.name)
     return module
@@ -2305,7 +2503,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     tail_passed = tuple(passed[n_arg_passed:])
     all_leaves_tail = tuple(leaves[n_arg_leaves:])
     check_alias = spec.alias_sensitive
-    order_guards = tuple(spec.function.order_guards)
+    order_guards = spec._order_guards
     if check_alias or order_guards:
       ns["_all_tail"] = all_leaves_tail
       all_expr = f"[{', '.join(all_leaf_vars)}]"
@@ -2314,7 +2512,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       else:
         body.append(f"  _all_lv = {all_expr}")
       if check_alias:
-        disjoint_req = bool(spec.function.disjoint_params)
+        disjoint_req = spec._has_disjoint_params
         body.append(f"  if {disjoint_req!r} != _disjoint_arrays(_all_lv): return None")
       if order_guards:
         ns["_order_guards"] = order_guards
@@ -2576,7 +2774,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       options = None
     else:
       options = self._build_options(backend)
-      toolchain_key = (config.cc, config.opt_level, config.fast_math, tuple(config.cflags))
+      toolchain_key = (config.cc, config.opt_level, config.fast_math, tuple(config.cflags), bool(config.portable))
       fallback_key = config.device_fallback if backend.device_kind is not None else None
       variant_base = (backend.cache_key(), options.key(), names, toolchain_key, fallback_key)
       variant_full = (*variant_base, torch_cuda)
@@ -2664,8 +2862,8 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       return passed, []
     backing_map: dict[int, tuple[np.ndarray, int]] = dict(leaf_backing) if leaf_backing else {}
     live = spec.live_fields
-    live_bufs = live.all_buf_params if spec.elaborated.writes_unknown else live.live_buf_params
-    written_bufs = live.all_buf_params if spec.elaborated.writes_unknown else live.written_buf_params
+    live_bufs = live.all_buf_params if spec._writes_unknown else live.live_buf_params
+    written_bufs = live.all_buf_params if spec._writes_unknown else live.written_buf_params
 
     live_dcs: list[tuple[int, _DeferredCopy]] = [
       (k, lv) for k, lv in enumerate(passed) if isinstance(lv, _DeferredCopy) and k in live_bufs
@@ -2788,9 +2986,9 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
   def _match(spec: Specialization, leaves: list, fixups: list) -> list | None:
     """Runtime parameter list for ``spec``, or None if a shape guard or a guard
     on a global/closure variable no longer holds."""
-    if spec.alias_sensitive and bool(spec.function.disjoint_params) != _disjoint_arrays(leaves):
+    if spec.alias_sensitive and spec._has_disjoint_params != _disjoint_arrays(leaves):
       return None
-    if any(not guard.matches(leaves) for guard in spec.function.order_guards):
+    if any(not guard.matches(leaves) for guard in spec._order_guards):
       return None
     if spec.dim_guards:
       for leaf_idx, axis, req in spec.dim_guards:
@@ -2882,8 +3080,218 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         e.add_note(f"while compiling {self.fn.__qualname__}({', '.join(sig.describe(k) for k in arg_keys)})")
         raise
 
+  def _try_load_spec_from_disk(
+    self,
+    table: _Table,
+    type_key,
+    names,
+    arg_keys,
+    cell_keys,
+    leaves,
+    backend: Backend,
+    options: Options,
+    dep_fp,
+    type_key_hash: str,
+    t_start: float,
+  ) -> Specialization | None:
+    """Attempt a two-phase frontend disk cache load for ``(type_key_hash, leaves)``."""
+    from .backends import spec_cache, toolchain
+
+    candidates = spec_cache.read_idx_candidates(type_key_hash)
+    if not candidates:
+      return None
+
+    tc = toolchain.get_toolchain()
+    store = backend.device_binary_store()
+    leaf_shapes = {
+      i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
+      for i, lv in enumerate(leaves)
+      if isinstance(lv, (np.ndarray, DeviceArray, _DeferredCopy))
+    }
+
+    for cand in candidates:
+      try:
+        (
+          static_mask,
+          full_key_hash,
+          dim_guards_ser,
+          order_guards_ser,
+          alias_sens,
+          has_disj,
+          entry_id,
+          art_kind,
+        ) = cand
+        cand_static = spec_cache.deserialize_static_mask(static_mask)
+        rewritten_args, rewritten_cells = _rewrite_keys(arg_keys, cell_keys, leaves, cand_static)
+        cur_full_hash = spec_cache.compute_full_key_hash(type_key_hash, rewritten_args, rewritten_cells)
+        if cur_full_hash != full_key_hash:
+          continue
+
+        if bool(alias_sens) and bool(has_disj) != _disjoint_arrays(leaves):
+          continue
+        dim_guards = spec_cache.deserialize_dim_guards(dim_guards_ser)
+        if dim_guards:
+          dim_ok = True
+          for leaf_idx, axis, req in dim_guards:
+            lv = leaves[leaf_idx]
+            sh = lv._host.shape if isinstance(lv, DeviceArray) else lv.shape
+            if not req.matches(int(sh[axis])):
+              dim_ok = False
+              break
+          if not dim_ok:
+            continue
+        order_guards = spec_cache.deserialize_order_guards(order_guards_ser)
+        if order_guards and any(not g.matches(leaves) for g in order_guards):
+          continue
+
+        bin_path = spec_cache.bin_path_for(str(entry_id), artifact_kind=str(art_kind), ext=tc.ext)
+        if not bin_path.is_file():
+          continue
+        lib = None
+        if art_kind == "host_plan":
+          blob = bin_path.read_bytes()
+        else:
+          lib = toolchain.load(bin_path)
+          blob = spec_cache.read_embedded_meta(lib)
+          if blob is None:
+            continue
+        _, _, payload = spec_cache.decode_envelope(blob)
+        if not (isinstance(payload, tuple) and len(payload) >= 19 and payload[0] == "spec_v1"):
+          continue
+        (
+          _tag,
+          fn_name,
+          _tk_h,
+          _fk_h,
+          _eid,
+          _ak,
+          _sm,
+          res_spec_ser,
+          imps_ser,
+          dg_ser,
+          og_ser,
+          lf_ser,
+          alias_s,
+          has_d,
+          disj_idxs,
+          writes_unk,
+          t_cuda,
+          f_math,
+          mod_payload,
+        ) = payload
+
+        result_spec = spec_cache.deserialize_result_spec(res_spec_ser, dep_fp.live_classes)
+        implicits = spec_cache.deserialize_implicits(imps_ser, self.fn, dep_fp.live_classes)
+        live_fields = spec_cache.deserialize_live_fields(lf_ser)
+        dim_guards_m = spec_cache.deserialize_dim_guards(dg_ser)
+        order_guards_m = spec_cache.deserialize_order_guards(og_ser)
+
+        spec_holder: list[Specialization] = []
+
+        def _lazy_source() -> str:
+          from .backends.c import HostEmitter
+
+          sp = spec_holder[0]
+          dev = backend.device()
+          planner = None if dev is None else dev.planner(options.target)
+          return HostEmitter(sp.function, planner).module()
+
+        def _lazy_fallback():
+          from .backends.c import HostEmitter
+
+          sp = spec_holder[0]
+          dev = backend.device()
+          planner = None if dev is None else dev.planner(options.target)
+          em = HostEmitter(sp.function, planner)
+          em.module()
+          return em.lazy_fallbacks, em.stack_bufs
+
+        module = backend.decode_module(
+          mod_payload,
+          store,
+          {
+            "bin_path": bin_path,
+            "lib": lib,
+            "lazy_source_fn": _lazy_source,
+            "lazy_fallback_loader": _lazy_fallback,
+          },
+        )
+        keys = (rewritten_args, rewritten_cells)
+        spec = Specialization._from_disk(
+          name=str(fn_name),
+          keys=keys,
+          type_key=type_key,
+          module=module,
+          backend=backend,
+          result_spec=result_spec,
+          implicits=implicits,
+          dim_guards=dim_guards_m,
+          order_guards=order_guards_m,
+          live_fields=live_fields,
+          alias_sensitive=bool(alias_s),
+          has_disjoint_params=bool(has_d),
+          disjoint_param_indices=tuple(int(i) for i in disj_idxs),
+          writes_unknown=bool(writes_unk),
+          torch_cuda=bool(t_cuda),
+          fast_math=bool(f_math),
+          lazy_compile_ctx=(self.fn, names, options, leaf_shapes, cand_static),
+          algebra_source=(self.fn, names, options, leaf_shapes),
+        )
+        spec_holder.append(spec)
+        if self._match(spec, leaves, []) is None:
+          continue
+
+        spec_cache._touch_if_stale(bin_path)
+        t_end = time.perf_counter()
+        spec.compile_phases_ms = {
+          "elaborate_ms": 0.0,
+          "middle_end_ms": 0.0,
+          "lower_ms": 0.0,
+          "build_ms": 0.0,
+          "disk_load_ms": round((t_end - t_start) * 1e3, 3),
+          "ir_stmts_before": 0,
+          "ir_stmts_after": 0,
+        }
+        record_specialization(spec, t_start, t_end, disk_hit=True)
+        with table.lock:
+          table.static[type_key] = cand_static
+          full_key = (type_key[0], *keys)
+          table.specs.setdefault(full_key, []).insert(0, spec)
+        return spec
+      except Exception:  # noqa: BLE001 - treat corrupt/raced/incompatible disk entries as misses
+        continue
+    return None
+
   def _compile(self, table, type_key, names, arg_keys, cell_keys, leaves, backend, options, static) -> Specialization:
     t_start = time.perf_counter()
+    use_disk = bool(config.disk_cache) and not (
+      config.print_operators
+      or config.print_ir
+      or config.print_code
+      or config.verify_analysis
+      or config.verify_contracts
+    )
+    dep_fp = None
+    type_key_hash: str | None = None
+    disk_miss = False
+
+    if use_disk:
+      from .backends import spec_cache
+
+      dep_fp = spec_cache.fingerprint_jit_callable(self.fn, arg_keys, cell_keys)
+      if dep_fp.trackable:
+        tk_info = spec_cache.compute_type_key_hash(
+          dep_fp, backend.artifact_cache_tag(), type_key[0], arg_keys, cell_keys
+        )
+        if tk_info is not None:
+          type_key_hash = tk_info[0]
+          loaded = self._try_load_spec_from_disk(
+            table, type_key, names, arg_keys, cell_keys, leaves, backend, options, dep_fp, type_key_hash, t_start
+          )
+          if loaded is not None:
+            return loaded
+          disk_miss = True
+
     state = ElabState(static_leaves=set(static))
     elaborated, keys, static, alias_sensitive = self._elaborate(names, arg_keys, cell_keys, leaves, options, state)
     t_elab = time.perf_counter()
@@ -2902,8 +3310,142 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     pipeline.run(elaborated.function, options, trace)
     timings = getattr(elaborated.function, "_compile_timings", None) or {}
     t_pipe = time.perf_counter()
-    module = backend.build(elaborated.function, options.target)
+
+    # Prepare synchronous immutable frontend disk cache metadata before backend.build()
+    # so compiled shared libraries embed parakeet_spec_meta directly in one build/link.
+    publish_ctx: dict[str, Any] | None = None
+    build_output_path = None
+    build_meta_builder = None
+    if use_disk and dep_fp is not None and dep_fp.trackable and type_key_hash is not None:
+      from .backends import spec_cache, toolchain
+
+      fn_ir = elaborated.function
+      if elaborated.writes_unknown:
+        for p in fn_ir.params:
+          if isinstance(p, ArrayParam):
+            p.writes = True
+      res_spec_ser = spec_cache.serialize_result_spec(elaborated.result_spec, dep_fp.live_classes)
+      imps_ser = spec_cache.serialize_implicits(elaborated.implicits, dep_fp, self.fn)
+      og_ser = spec_cache.serialize_order_guards(fn_ir.order_guards)
+      full_key_hash = spec_cache.compute_full_key_hash(type_key_hash, keys[0], keys[1])
+      if res_spec_ser is not None and imps_ser is not None and og_ser is not None and full_key_hash is not None:
+        static_mask = spec_cache.serialize_static_mask(static)
+        dim_guards = tuple(sorted(fn_ir.dim_guards, key=lambda g: (g[0], g[1])))
+        dim_guards_ser = spec_cache.serialize_dim_guards(dim_guards)
+        live_fields_ser = spec_cache.serialize_live_fields(analyze_live_fields(fn_ir))
+        has_disjoint = bool(fn_ir.disjoint_params)
+        disj_indices = tuple(i for i, p in enumerate(fn_ir.params) if isinstance(p, ArrayParam) and p.disjoint)
+        entry_id = spec_cache.compute_entry_id(
+          full_key_hash, dim_guards_ser, og_ser, alias_sensitive, has_disjoint, imps_ser
+        )
+        c_art_kind = "c_module" if backend.device_kind is None else f"{backend.device_kind}_module"
+        tc = toolchain.get_toolchain()
+        store = backend.device_binary_store()
+        build_output_path = spec_cache.bin_path_for(entry_id, artifact_kind=c_art_kind, ext=tc.ext)
+        publish_ctx = {
+          "type_key_hash": type_key_hash,
+          "full_key_hash": full_key_hash,
+          "entry_id": entry_id,
+          "c_art_kind": c_art_kind,
+          "static_mask": static_mask,
+          "res_spec_ser": res_spec_ser,
+          "imps_ser": imps_ser,
+          "dim_guards_ser": dim_guards_ser,
+          "og_ser": og_ser,
+          "live_fields_ser": live_fields_ser,
+          "has_disjoint": has_disjoint,
+          "disj_indices": disj_indices,
+          "writes_unknown": bool(elaborated.writes_unknown),
+          "torch_cuda": bool(type_key[0][-1]),
+          "fast_math": bool(config.fast_math),
+          "store": store,
+        }
+
+        def _make_embedded_meta(emitter, _ctx=publish_ctx):
+          mod_payload = backend.encode_module(emitter, _ctx["store"])
+          if mod_payload is None:
+            return None
+          return spec_cache.build_spec_meta_envelope(
+            fn_name=self.fn.__name__,
+            type_key_hash=_ctx["type_key_hash"],
+            full_key_hash=_ctx["full_key_hash"],
+            entry_id=_ctx["entry_id"],
+            artifact_kind=_ctx["c_art_kind"],
+            static_mask=_ctx["static_mask"],
+            result_spec_ser=_ctx["res_spec_ser"],
+            implicits_ser=_ctx["imps_ser"],
+            dim_guards_ser=_ctx["dim_guards_ser"],
+            order_guards_ser=_ctx["og_ser"],
+            live_fields_ser=_ctx["live_fields_ser"],
+            alias_sensitive=alias_sensitive,
+            has_disjoint_params=_ctx["has_disjoint"],
+            disjoint_param_indices=_ctx["disj_indices"],
+            writes_unknown=_ctx["writes_unknown"],
+            torch_cuda=_ctx["torch_cuda"],
+            fast_math=_ctx["fast_math"],
+            module_payload=mod_payload,
+          )
+
+        build_meta_builder = _make_embedded_meta
+
+    module = backend.build(
+      elaborated.function,
+      options.target,
+      output_path=build_output_path,
+      meta_builder=build_meta_builder,
+    )
     t_build = time.perf_counter()
+
+    if publish_ctx is not None:
+      try:
+        from .backends import spec_cache
+        from .backends.host_plan_exec import HostPlanModule
+
+        published_kind: str | None = None
+        if isinstance(module, HostPlanModule):
+          mod_payload = backend.encode_module(module, None)
+          if mod_payload is not None:
+            env = spec_cache.build_spec_meta_envelope(
+              fn_name=self.fn.__name__,
+              type_key_hash=publish_ctx["type_key_hash"],
+              full_key_hash=publish_ctx["full_key_hash"],
+              entry_id=publish_ctx["entry_id"],
+              artifact_kind="host_plan",
+              static_mask=publish_ctx["static_mask"],
+              result_spec_ser=publish_ctx["res_spec_ser"],
+              implicits_ser=publish_ctx["imps_ser"],
+              dim_guards_ser=publish_ctx["dim_guards_ser"],
+              order_guards_ser=publish_ctx["og_ser"],
+              live_fields_ser=publish_ctx["live_fields_ser"],
+              alias_sensitive=alias_sensitive,
+              has_disjoint_params=publish_ctx["has_disjoint"],
+              disjoint_param_indices=publish_ctx["disj_indices"],
+              writes_unknown=publish_ctx["writes_unknown"],
+              torch_cuda=publish_ctx["torch_cuda"],
+              fast_math=publish_ctx["fast_math"],
+              module_payload=mod_payload,
+            )
+            spec_cache.publish_host_plan_spec(publish_ctx["entry_id"], env)
+            published_kind = "host_plan"
+        elif getattr(module, "embedded_meta_written", False):
+          published_kind = publish_ctx["c_art_kind"]
+
+        if published_kind is not None:
+          cand = (
+            publish_ctx["static_mask"],
+            publish_ctx["full_key_hash"],
+            publish_ctx["dim_guards_ser"],
+            publish_ctx["og_ser"],
+            bool(alias_sensitive),
+            publish_ctx["has_disjoint"],
+            publish_ctx["entry_id"],
+            published_kind,
+          )
+          spec_cache.publish_idx_candidate(publish_ctx["type_key_hash"], cand)
+          spec_cache.maybe_evict_user_cache()
+      except Exception:  # noqa: BLE001 - cache publish must never break user execution
+        pass
+
     spec = Specialization(self.fn.__name__, keys, elaborated, module, backend, type_key)
     spec.alias_sensitive = alias_sensitive
     spec.torch_cuda = type_key[0][-1]
@@ -2916,7 +3458,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       "ir_stmts_before": int(timings.get("ir_stmts_before", 0)),
       "ir_stmts_after": int(timings.get("ir_stmts_after", 0)),
     }
-    record_specialization(spec, t_start, t_build)
+    record_specialization(spec, t_start, t_build, disk_miss=disk_miss)
     with table.lock:
       table.static[type_key] = static
       full_key = (type_key[0], *keys)

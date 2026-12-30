@@ -310,6 +310,8 @@ Lazy module-level boolean attribute (`bool`) that probes the local C toolchain o
 
 ::: parakeet.clear_cache
 
+::: parakeet.inspect_cache_entry
+
 ::: parakeet.prewarm_core
 
 ---

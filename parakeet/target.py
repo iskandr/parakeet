@@ -10,6 +10,7 @@ hardware matrix-unit lowering (Apple Metal ``simdgroup_matrix`` and NVIDIA CUDA
 
 from __future__ import annotations
 
+import ctypes
 import functools
 import os
 import platform
@@ -465,8 +466,51 @@ class TargetProfile:
     return query_cpu_profile(tile_bytes)
 
 
+_DARWIN_LIBSYSTEM = None
+_DARWIN_LIBSYSTEM_PROBED = False
+
+
+def _darwin_sysctlbyname():
+  global _DARWIN_LIBSYSTEM, _DARWIN_LIBSYSTEM_PROBED
+  if not _DARWIN_LIBSYSTEM_PROBED:
+    _DARWIN_LIBSYSTEM_PROBED = True
+    if sys.platform == "darwin":
+      try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        fn = lib.sysctlbyname
+        fn.argtypes = [
+          ctypes.c_char_p,
+          ctypes.c_void_p,
+          ctypes.POINTER(ctypes.c_size_t),
+          ctypes.c_void_p,
+          ctypes.c_size_t,
+        ]
+        fn.restype = ctypes.c_int
+        _DARWIN_LIBSYSTEM = fn
+      except (OSError, AttributeError):
+        _DARWIN_LIBSYSTEM = None
+  return _DARWIN_LIBSYSTEM
+
+
 def _sysctl_int(keys: tuple[str, ...]) -> int:
+  fn = _darwin_sysctlbyname()
   for key in keys:
+    if fn is not None:
+      try:
+        kbytes = key.encode("ascii")
+        val64 = ctypes.c_int64(0)
+        sz = ctypes.c_size_t(ctypes.sizeof(val64))
+        if fn(kbytes, ctypes.byref(val64), ctypes.byref(sz), None, 0) == 0:
+          if sz.value == 8 and val64.value > 0:
+            return int(val64.value)
+          if sz.value == 4:
+            val32 = ctypes.c_int32(0)
+            sz32 = ctypes.c_size_t(4)
+            if fn(kbytes, ctypes.byref(val32), ctypes.byref(sz32), None, 0) == 0 and val32.value > 0:
+              return int(val32.value)
+        continue
+      except Exception:  # noqa: BLE001
+        pass
     try:
       out = subprocess.run(["sysctl", "-n", key], capture_output=True, text=True, timeout=3).stdout.strip()
       if out.isdigit() and int(out) > 0:
@@ -474,6 +518,24 @@ def _sysctl_int(keys: tuple[str, ...]) -> int:
     except (OSError, ValueError, subprocess.SubprocessError):
       continue
   return 0
+
+
+def _sysctl_str(key: str) -> str:
+  fn = _darwin_sysctlbyname()
+  if fn is not None:
+    try:
+      kbytes = key.encode("ascii")
+      sz = ctypes.c_size_t(0)
+      if fn(kbytes, None, ctypes.byref(sz), None, 0) == 0 and 0 < sz.value < 4096:
+        buf = ctypes.create_string_buffer(sz.value)
+        if fn(kbytes, buf, ctypes.byref(sz), None, 0) == 0:
+          return buf.value.decode("utf-8", errors="replace").strip()
+    except Exception:  # noqa: BLE001
+      pass
+  try:
+    return subprocess.run(["sysctl", "-n", key], capture_output=True, text=True, timeout=3).stdout.strip()
+  except (OSError, subprocess.SubprocessError):
+    return ""
 
 
 def _linux_cache_bytes(index: int) -> int:
@@ -526,14 +588,9 @@ def query_cpu_profile(tile_bytes: int = 256 * 1024) -> TargetProfile:
   if sys.platform == "darwin":
     l1 = _sysctl_int(("hw.perflevel0.l1dcachesize", "hw.l1dcachesize"))
     l2 = _sysctl_int(("hw.perflevel0.l2cachesize", "hw.l2cachesize"))
-    try:
-      brand = subprocess.run(
-        ["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, timeout=3
-      ).stdout.strip()
-      if brand:
-        name = brand
-    except (OSError, subprocess.SubprocessError):
-      pass
+    brand = _sysctl_str("machdep.cpu.brand_string")
+    if brand:
+      name = brand
   elif sys.platform.startswith("linux"):
     l1 = _linux_cache_bytes(0)
     l2 = _linux_cache_bytes(2)

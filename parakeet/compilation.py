@@ -83,11 +83,13 @@ class _Timings:
     self.active = True
     self.host: list[tuple[float, float]] = []
     self.cuda: list[tuple[float, float]] = []
+    self.spec_disk_load: list[tuple[float, float]] = []
     self.cache: Counter[str] = Counter()
 
   def summary(self) -> dict[str, float | int]:
     host = _elapsed(self.host)
     combined = _elapsed(self.host + self.cuda)
+    disk_load = _elapsed(self.spec_disk_load)
     return {
       "total_compile_ms": round(host * 1000, 3),
       "deferred_cuda_ms": round((combined - host) * 1000, 3),
@@ -100,6 +102,9 @@ class _Timings:
       "core_op_compile_count": self.cache["core_op_compile"],
       "core_op_cache_hits": self.cache["core_op_hit"],
       "core_op_cache_misses": self.cache["core_op_miss"],
+      "spec_disk_cache_hits": self.cache["spec_disk_hit"],
+      "spec_disk_cache_misses": self.cache["spec_disk_miss"],
+      "spec_disk_cache_load_ms": round(disk_load * 1000, 3),
     }
 
 
@@ -125,18 +130,57 @@ def measure_compilation() -> Iterator[dict[str, float | int]]:
       stats.active = False
       stats.host.clear()
       stats.cuda.clear()
+      stats.spec_disk_load.clear()
       stats.cache.clear()
 
 
-def record_specialization(spec, start: float, stop: float) -> None:
+def record_spec_disk_hit(start: float, stop: float, spec=None) -> None:
+  """Record a frontend ``@par.jit`` specialization disk cache hit and load span."""
+  with _lock:
+    if spec is not None:
+      stats = getattr(spec, "_compilation", None)
+      if stats is not None:
+        stats.spec_disk_load.append((start, stop))
+        stats.cache["spec_disk_hit"] += 1
+        spec.compile_phases_ms.update(stats.summary())
+    for observer in _observers.get():
+      if observer.active:
+        observer.spec_disk_load.append((start, stop))
+        observer.cache["spec_disk_hit"] += 1
+
+
+def record_spec_disk_miss(spec=None) -> None:
+  """Record a frontend ``@par.jit`` specialization disk cache miss."""
+  with _lock:
+    if spec is not None:
+      stats = getattr(spec, "_compilation", None)
+      if stats is not None:
+        stats.cache["spec_disk_miss"] += 1
+        spec.compile_phases_ms.update(stats.summary())
+    for observer in _observers.get():
+      if observer.active:
+        observer.cache["spec_disk_miss"] += 1
+
+
+def record_specialization(spec, start: float, stop: float, *, disk_hit: bool = False, disk_miss: bool = False) -> None:
   stats = _Timings()
   stats.host.append((start, stop))
+  if disk_hit:
+    stats.spec_disk_load.append((start, stop))
+    stats.cache["spec_disk_hit"] += 1
+  if disk_miss:
+    stats.cache["spec_disk_miss"] += 1
   spec._compilation = stats
   spec.compile_phases_ms.update(stats.summary())
   with _lock:
     for observer in _observers.get():
       if observer.active:
         observer.host.append((start, stop))
+        if disk_hit:
+          observer.spec_disk_load.append((start, stop))
+          observer.cache["spec_disk_hit"] += 1
+        if disk_miss:
+          observer.cache["spec_disk_miss"] += 1
 
 
 def cache_worker_initializer():

@@ -69,18 +69,63 @@ def parse_memory_budget(val: str | int | None) -> str | int:
   return num_i
 
 
+def parse_cache_max_bytes(val: str | int | None) -> int:
+  """Parse ``config.cache_max_bytes`` into ``0`` (eviction disabled) or positive bytes."""
+  if val is None or val is False:
+    return 0
+  if isinstance(val, int) and not isinstance(val, bool):
+    if val < 0:
+      raise ValueError(f"cache_max_bytes must be non-negative, got {val}")
+    return int(val)
+  s = str(val).strip().lower()
+  if s in ("", "0", "off", "none", "false", "unbounded"):
+    return 0
+  for suffix, mult in _SIZE_SUFFIXES:
+    if s.endswith(suffix):
+      num = float(s[: -len(suffix)].strip())
+      if num < 0:
+        raise ValueError(f"cache_max_bytes must be non-negative, got {val!r}")
+      return int(num * mult)
+  num_i = int(s)
+  if num_i < 0:
+    raise ValueError(f"cache_max_bytes must be non-negative, got {val!r}")
+  return num_i
+
+
 def default_tile_bytes() -> int:
   """Half of the per-core L2 cache, within sane limits (256 KiB if unknown)."""
   l2 = 0
   try:
     if sys.platform == "darwin":
-      import subprocess
+      import ctypes
 
-      for key in ("hw.perflevel0.l2cachesize", "hw.l2cachesize"):
-        out = subprocess.run(["sysctl", "-n", key], capture_output=True, text=True, timeout=5).stdout.strip()
-        if out.isdigit() and int(out) > 0:
-          l2 = int(out)
-          break
+      try:
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+        fn = lib.sysctlbyname
+        fn.argtypes = [
+          ctypes.c_char_p,
+          ctypes.c_void_p,
+          ctypes.POINTER(ctypes.c_size_t),
+          ctypes.c_void_p,
+          ctypes.c_size_t,
+        ]
+        fn.restype = ctypes.c_int
+        for key in (b"hw.perflevel0.l2cachesize", b"hw.l2cachesize"):
+          val = ctypes.c_int64(0)
+          sz = ctypes.c_size_t(8)
+          if fn(key, ctypes.byref(val), ctypes.byref(sz), None, 0) == 0 and val.value > 0:
+            l2 = int(val.value)
+            break
+      except (OSError, AttributeError):
+        l2 = 0
+      if l2 <= 0:
+        import subprocess
+
+        for key in ("hw.perflevel0.l2cachesize", "hw.l2cachesize"):
+          out = subprocess.run(["sysctl", "-n", key], capture_output=True, text=True, timeout=5).stdout.strip()
+          if out.isdigit() and int(out) > 0:
+            l2 = int(out)
+            break
     elif sys.platform.startswith("linux"):
       with open("/sys/devices/system/cpu/cpu0/cache/index2/size") as f:
         text = f.read().strip().upper()
@@ -173,6 +218,13 @@ class Config:
   shape_specialization: bool = field(default_factory=lambda: _env_bool("PARAKEET_SHAPE_SPECIALIZATION", True))
   #: Where compiled modules are cached (default: per-user cache directory).
   cache_dir: str | None = field(default_factory=lambda: os.environ.get("PARAKEET_CACHE_DIR"))
+  #: Persist frontend @par.jit specializations across processes in user/specs/.
+  disk_cache: bool = field(default_factory=lambda: _env_bool("PARAKEET_DISK_CACHE", True))
+  #: Soft byte cap for the user/ disk cache namespace before LRU eviction runs
+  #: (default: 512 MiB; set to 0 or "off" to disable eviction).
+  cache_max_bytes: int = field(
+    default_factory=lambda: parse_cache_max_bytes(os.environ.get("PARAKEET_CACHE_MAX_BYTES", str(512 * 1024 * 1024)))
+  )
   #: Print the operator IR / typed loop IR / generated source of everything that gets compiled.
   print_operators: bool = field(default_factory=lambda: _env_bool("PARAKEET_PRINT_OPERATORS", False))
   print_ir: bool = field(default_factory=lambda: _env_bool("PARAKEET_PRINT_IR", False))
@@ -209,6 +261,10 @@ class Config:
       value = max(1024, int(value))
     if name == "memory_budget":
       value = parse_memory_budget(value)
+    if name == "disk_cache":
+      value = bool(value)
+    if name == "cache_max_bytes":
+      value = parse_cache_max_bytes(value)
     object.__setattr__(self, name, value)
     object.__setattr__(self, "_gen", self.__dict__.get("_gen", 0) + 1)
 

@@ -3568,11 +3568,38 @@ def _compile_lazy_cpu_fallback_worker(
 class CModule:
   """A compiled specialization: native entry point plus calling metadata."""
 
-  def __init__(self, fn: ir.Function, device=None, *, namespace: str = "user", output_path=None):
+  def __init__(
+    self,
+    fn: ir.Function,
+    device=None,
+    *,
+    namespace: str = "user",
+    output_path=None,
+    meta_builder=None,
+  ):
     emitter = HostEmitter(fn, device)
-    self.source = emitter.module()
+    raw_source = emitter.module()
+    self._source: str | None = raw_source
+    self._lazy_source_fn = None
+    self._lazy_fallback_loader = None
     if config.print_code:
-      print(self.source)
+      print(raw_source)
+    compile_source = raw_source
+    compile_entry_unit = emitter.entry_unit
+    effective_output_path = output_path
+    self.embedded_meta_written = False
+    if meta_builder is not None:
+      meta_bytes = meta_builder(emitter)
+      if meta_bytes:
+        from .spec_cache import format_embedded_meta_c
+
+        meta_c = format_embedded_meta_c(meta_bytes)
+        compile_source = raw_source + meta_c
+        if compile_entry_unit is not None:
+          compile_entry_unit = compile_entry_unit + meta_c
+        self.embedded_meta_written = True
+      else:
+        effective_output_path = None
     if (
       config.opt_level > 0
       and not emitter.has_host_loops
@@ -3592,17 +3619,17 @@ class CModule:
     else:
       gpu_opt = None
     self.path = toolchain.compile_shared(
-      self.source,
+      compile_source,
       opt_level=gpu_opt,
       prelude=PRELUDE,
       units=emitter.build_units,
       uses_gemm=emitter.uses_gemm,
       uses_linalg=emitter.uses_linalg,
-      entry_unit=emitter.entry_unit,
+      entry_unit=compile_entry_unit,
       worker_specs=emitter.worker_specs,
       entry_opt_level=emitter.entry_opt_level,
       namespace=namespace,
-      output_path=output_path,
+      output_path=effective_output_path,
     )
     self.lib = toolchain.load(self.path)
     self.entry = self.lib.parakeet_entry
@@ -3637,6 +3664,87 @@ class CModule:
     self._lazy_fallback_fns: dict[int, object] = {}
     self._lazy_fallback_ptrs: dict[int, int] = {}
 
+  @classmethod
+  def from_cached_library(
+    cls,
+    path,
+    lib: ctypes.CDLL,
+    *,
+    params_plan: list[tuple],
+    results_plan: list[tuple],
+    n_ia: int,
+    n_fa: int,
+    n_io: int,
+    n_fo: int,
+    has_finish: bool,
+    errors: list,
+    kernels: list,
+    device=None,
+    graph_safe: bool = False,
+    has_argsort: bool = False,
+    ctrl_ia_slots: tuple[int, ...] = (),
+    ctrl_fa_slots: tuple[int, ...] = (),
+    n_dev_slots: int = 0,
+    host_param_indices: frozenset[int] = frozenset(),
+    lazy_source_fn=None,
+    lazy_fallback_loader=None,
+  ) -> CModule:
+    """Reconstruct a ``CModule`` directly from a disk-cached compiled library."""
+    mod = object.__new__(cls)
+    mod._source = None
+    mod._lazy_source_fn = lazy_source_fn
+    mod._lazy_fallback_loader = lazy_fallback_loader
+    mod.path = path
+    mod.lib = lib
+    mod.entry = lib.parakeet_entry
+    mod.entry.restype = ctypes.c_int32
+    mod.entry.argtypes = [ctypes.c_void_p] * 5
+    if has_finish:
+      mod.finish = lib.parakeet_finish
+      mod.finish.restype = ctypes.c_int32
+      mod.finish.argtypes = [ctypes.c_void_p] * 3
+    else:
+      mod.finish = None
+    mod.decref = lib.parakeet_decref
+    mod.decref.restype = None
+    mod.decref.argtypes = [ctypes.c_void_p]
+    mod.errors = errors
+    mod.params_plan = params_plan
+    mod.results_plan = results_plan
+    mod.n_ia, mod.n_fa = n_ia, n_fa
+    mod.n_io, mod.n_fo = max(n_io, 1), max(n_fo, 1)
+    mod.kernels = kernels
+    mod.device = device
+    mod.graph_safe = graph_safe
+    mod.has_argsort = has_argsort
+    mod.ctrl_ia_slots = ctrl_ia_slots
+    mod.ctrl_fa_slots = ctrl_fa_slots
+    mod.n_dev_slots = n_dev_slots
+    mod.host_param_indices = host_param_indices
+    mod._lazy_fallbacks = {}
+    mod._lazy_stack_bufs = {}
+    mod._lazy_fallback_lock = threading.Lock()
+    mod._lazy_fallback_libs = []
+    mod._lazy_fallback_fns = {}
+    mod._lazy_fallback_ptrs = {}
+    return mod
+
+  @property
+  def source(self) -> str:
+    if self._source is None:
+      fn = self._lazy_source_fn
+      if fn is not None:
+        self._source = fn()
+        self._lazy_source_fn = None
+      else:
+        self._source = ""
+    return self._source
+
+  @source.setter
+  def source(self, value: str) -> None:
+    self._source = value
+    self._lazy_source_fn = None
+
   def get_lazy_fallback(self, shared_idx: int):
     fn = self._lazy_fallback_fns.get(shared_idx)
     if fn is not None:
@@ -3646,6 +3754,12 @@ class CModule:
       if fn is not None:
         return fn
       recipe = self._lazy_fallbacks.get(shared_idx)
+      if recipe is None and self._lazy_fallback_loader is not None:
+        loaded = self._lazy_fallback_loader()
+        if loaded is not None:
+          self._lazy_fallbacks, self._lazy_stack_bufs = loaded
+          self._lazy_fallback_loader = None
+          recipe = self._lazy_fallbacks.get(shared_idx)
       if recipe is None:
         return None
       lib, fn, fn_addr = _compile_lazy_cpu_fallback_worker(shared_idx, recipe, self.errors, self._lazy_stack_bufs)

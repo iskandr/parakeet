@@ -10,6 +10,7 @@ not support - transparently run on the CPU thread pool instead.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import sys
 import threading
 
@@ -339,8 +340,74 @@ class MetalDevice(DeviceBase):
     self.queue = self.dev.newCommandQueue()
     self.device_name = str(self.dev.name())
     self._compiled_cache: dict[str, object] = {}
+    self._binary_store = None
     self.profile = self._query_profile()
     super().__init__()
+
+  def _get_binary_store(self):
+    if self._binary_store is None:
+      from .spec_cache import DeviceBinaryStore
+
+      self._binary_store = DeviceBinaryStore("metal")
+    return self._binary_store
+
+  def _archive_digest(self, source: str) -> str:
+    return hashlib.sha256(f"{self.device_name}|v1|{source}".encode()).hexdigest()[:24]
+
+  def _compile_pso_with_archive(self, fn, source: str):
+    """Create a Metal compute pipeline state, reusing or saving a ``MTLBinaryArchive``
+    in ``user/device_bins/metal/`` when supported by the macOS Metal runtime."""
+    Metal = self.Metal
+    store = self._get_binary_store()
+    digest = self._archive_digest(source)
+    arch_path = store.path_for(digest, ext=".metalarchive")
+    has_archive_api = hasattr(Metal, "MTLBinaryArchiveDescriptor") and hasattr(
+      self.dev, "newBinaryArchiveWithDescriptor_error_"
+    )
+    if has_archive_api and hasattr(Metal, "MTLComputePipelineDescriptor"):
+      try:
+        from Foundation import NSURL
+
+        desc = Metal.MTLComputePipelineDescriptor.alloc().init()
+        desc.setComputeFunction_(fn)
+        if arch_path.is_file() and arch_path.stat().st_size > 0:
+          adesc = Metal.MTLBinaryArchiveDescriptor.alloc().init()
+          adesc.setUrl_(NSURL.fileURLWithPath_(str(arch_path)))
+          archive, _err = self.dev.newBinaryArchiveWithDescriptor_error_(adesc, None)
+          if archive is not None:
+            desc.setBinaryArchives_([archive])
+            pso, _perr = self.dev.newComputePipelineStateWithDescriptor_options_reflection_error_(desc, 0, None, None)
+            if pso is not None:
+              from .spec_cache import _touch_if_stale
+
+              _touch_if_stale(arch_path)
+              return pso
+        # Miss: build pipeline and persist archive atomically
+        pso, err = self.dev.newComputePipelineStateWithFunction_error_(fn, None)
+        if pso is not None:
+          try:
+            adesc = Metal.MTLBinaryArchiveDescriptor.alloc().init()
+            archive, _err = self.dev.newBinaryArchiveWithDescriptor_error_(adesc, None)
+            if archive is not None and hasattr(archive, "addComputePipelineFunctionsWithDescriptor_error_"):
+              ok, _aerr = archive.addComputePipelineFunctionsWithDescriptor_error_(desc, None)
+              if ok:
+                arch_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = arch_path.with_suffix(f".{threading.get_ident()}.tmp")
+                ok2, _serr = archive.serializeToURL_error_(NSURL.fileURLWithPath_(str(tmp)), None)
+                if ok2 and tmp.is_file():
+                  from . import toolchain as _tc
+
+                  _tc._publish_file(tmp, arch_path)
+                tmp.unlink(missing_ok=True)
+          except Exception:  # noqa: BLE001
+            pass
+          return pso
+      except Exception:  # noqa: BLE001
+        pass
+    pso, err = self.dev.newComputePipelineStateWithFunction_error_(fn, None)
+    if pso is None:
+      raise InternalError(f"Metal could not create a pipeline for a generated kernel: {err}")
+    return pso
 
   def _query_profile(self) -> TargetProfile:
     Metal = self.Metal
@@ -420,9 +487,7 @@ class MetalDevice(DeviceBase):
     if lib is None:
       raise InternalError(f"Metal rejected a generated kernel:\n{err}\n--- kernel source ---\n{plan.source}")
     fn = lib.newFunctionWithName_("parakeet_kernel")
-    pso, err = self.dev.newComputePipelineStateWithFunction_error_(fn, None)
-    if pso is None:
-      raise InternalError(f"Metal could not create a pipeline for a generated kernel: {err}")
+    pso = self._compile_pso_with_archive(fn, plan.source)
     self._compiled_cache[plan.source] = pso
     return pso
 

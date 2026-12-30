@@ -362,6 +362,18 @@ def clear_cache(include_core: bool = False) -> int:
   return toolchain.clear_cache(include_core=include_core)
 
 
+def inspect_cache_entry(path) -> dict:
+  """Inspect a Parakeet binary cache entry (``.idx``, ``.spec``, or compiled
+  ``.so``/``.dylib``/``.dll`` with embedded ``parakeet_spec_meta``).
+
+  Returns a dictionary with the ``PRK1`` envelope header, CRC32 validation
+  status, and decoded specialization metadata.
+  """
+  from .backends.spec_cache import inspect_cache_entry as _inspect
+
+  return _inspect(path)
+
+
 __all__ = [
   "EventStream", "Intervals", "SequenceAlignment", "SequenceReads", "from_awkward", "from_sequence_alignment", "from_sequence_rows", "read_sequences",
   "AtomTable", "MolGraph", "Neighbors", "from_atoms", "from_fingerprint", "from_graph", "from_molecules",
@@ -384,7 +396,7 @@ __all__ = [
     "allpairs", "arrow", "available_backends", "batched_wavefront", "bf16_to_f32", "block_sparse_attention",
     "bswap", "check_target_hull", "checkpoint", "clear_cache", "clz", "config", "core_ops", "ctz", "custom_jvp", "custom_vjp", "each", "einops", "errors",
     "f32_to_bf16", "filter", "filter_pairs", "filter_reduce", "fixed_list", "flatmap", "fold", "from_arrow", "from_arrow_stream", "hessian", "hvp", "ifilter_reduce",
-    "imap", "ipa_attention", "ireduce", "iscan", "iscatter", "jacfwd", "jacrev", "jit", "jvp", "jvp_for", "lib",
+    "imap", "inspect_cache_entry", "ipa_attention", "ireduce", "iscan", "iscatter", "jacfwd", "jacrev", "jit", "jvp", "jvp_for", "lib",
     "linear_transpose", "linearize", "map", "measure_compilation", "morton_order", "nn", "numpy", "optim",
     "options", "outer_map", "pandas", "parfor", "parse_float32", "parse_float64", "parse_int64", "partition_by_size", "pmap1", "pmap2",
     "pmap2_trim", "popcount", "prewarm_core", "ragged_matmul", "ragged_partition", "record", "reduce", "rotl", "rotr", "run", "scan", "scan_parquet", "scatter", "scatter_add", "scatter_reduce", "scipy", "seed",
