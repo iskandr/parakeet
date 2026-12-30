@@ -42,10 +42,22 @@ from ._version import __version__
 from .alignment import (
   AlignmentBatch,
   AlignmentGeometry,
+  CigarGeometry,
+  LocusProjection,
+  array_tag,
+  char_tag,
+  cigar_geometry,
+  decode_bases,
+  float_tag,
   from_alignment_arrow,
   from_packed_columns,
   from_pysam,
+  integer_tag,
   iter_pysam,
+  project_loci,
+  soft_clip_bounds,
+  splice_junctions,
+  string_tag,
 )
 from .api import (
   DeviceArray,
@@ -353,7 +365,7 @@ def clear_cache(include_core: bool = False) -> int:
 __all__ = [
   "EventStream", "Intervals", "SequenceAlignment", "SequenceReads", "from_awkward", "from_sequence_alignment", "from_sequence_rows", "read_sequences",
   "AtomTable", "MolGraph", "Neighbors", "from_atoms", "from_fingerprint", "from_graph", "from_molecules",
-  "AlignmentBatch", "AlignmentGeometry", "AnnotatedMatrix", "CompressedMatrix", "from_alignment_arrow", "from_anndata", "from_packed_columns", "from_pysam", "from_scipy", "iter_pysam", "normalize_rows",
+  "AlignmentBatch", "AlignmentGeometry", "AnnotatedMatrix", "CigarGeometry", "CompressedMatrix", "LocusProjection", "array_tag", "char_tag", "cigar_geometry", "decode_bases", "float_tag", "from_alignment_arrow", "from_anndata", "from_packed_columns", "from_pysam", "from_scipy", "integer_tag", "iter_pysam", "normalize_rows", "project_loci", "soft_clip_bounds", "splice_junctions", "string_tag",
   "from_dlpack",
   "torch_op",
   "AlgebraicGraph", "BoundaryAction", "BoundaryProfile", "CallNode", "CondExpr", "CoordNode", "EqualReduction",

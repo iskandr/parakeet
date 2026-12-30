@@ -451,6 +451,10 @@ the offending row. [Input conversion](https://github.com/iskandr/parakeet/blob/v
 
 ::: parakeet.AlignmentGeometry
 
+::: parakeet.CigarGeometry
+
+::: parakeet.LocusProjection
+
 ::: parakeet.AtomTable
 
 ::: parakeet.MolGraph
@@ -509,6 +513,26 @@ full adapter tables and version compatibility details.
 ::: parakeet.from_pysam
 
 ::: parakeet.iter_pysam
+
+::: parakeet.integer_tag
+
+::: parakeet.float_tag
+
+::: parakeet.char_tag
+
+::: parakeet.string_tag
+
+::: parakeet.array_tag
+
+::: parakeet.cigar_geometry
+
+::: parakeet.project_loci
+
+::: parakeet.soft_clip_bounds
+
+::: parakeet.splice_junctions
+
+::: parakeet.decode_bases
 
 ::: parakeet.from_alignment_arrow
 
