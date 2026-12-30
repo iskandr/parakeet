@@ -3012,15 +3012,6 @@ class HostEmitter(CFamilyEmitter):
 
       tail: list[str] = []
       tail.append(f"  if (PARAKEET_UNLIKELY(rt->err_code)) goto {self.fail_label};")
-      for k, r in enumerate(sub.results):
-        assert isinstance(r, ir.Var)
-        tail.append(f"  *parakeet_out_{k} = {r.name};")
-      self.release_many(sub.scope.owned, tail, "  ")
-      tail.append("  return 0;")
-      tail.append(f"{self.fail_label}:")
-      fail_owned = list(owned_vars(sub.body, sub.scope))
-      released_uids = {v.uid for v in fail_owned}
-      # Release locally allocated escaping BufType results on error (caller never receives them).
       local_alloc_uids: set[int] = set()
       for st in ir.walk_stmts(sub.body):
         if isinstance(st, ir.Alloc) and not st.stack:
@@ -3029,6 +3020,22 @@ class HostEmitter(CFamilyEmitter):
           for ov in st.outs:
             if isinstance(ov.type, BufType):
               local_alloc_uids.add(ov.uid)
+      owned_uids = {v.uid for v in sub.scope.owned}
+      transferred_uids: set[int] = set()
+      for k, r in enumerate(sub.results):
+        assert isinstance(r, ir.Var)
+        if isinstance(r.type, BufType):
+          if r.uid in local_alloc_uids and r.uid not in owned_uids and r.uid not in transferred_uids:
+            transferred_uids.add(r.uid)
+          else:
+            tail.append(f"  if ({r.name}) parakeet_incref({r.name});")
+        tail.append(f"  *parakeet_out_{k} = {r.name};")
+      self.release_many(sub.scope.owned, tail, "  ")
+      tail.append("  return 0;")
+      tail.append(f"{self.fail_label}:")
+      fail_owned = list(owned_vars(sub.body, sub.scope))
+      released_uids = {v.uid for v in fail_owned}
+      # Release locally allocated escaping BufType results on error (caller never receives them).
       for r in sub.results:
         if (
           isinstance(r, ir.Var)

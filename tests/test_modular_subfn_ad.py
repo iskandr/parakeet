@@ -273,7 +273,8 @@ def test_tree_map_homogeneous_leaf_grouping_adamw_parity():
 
 
 def test_optim_adam_step_modular_grouping_parity():
-  """par.optim.adam_step over a multi-layer NanoGPT parameter tree uses modular grouping cleanly."""
+  """par.optim.adam_step keeps single-map Adam updates coalescible for CPU/CUDA horizontal batching
+  while multi-op tree_map_floating updates group cleanly into O(1) modular subfunctions."""
   rng = np.random.default_rng(9)
   params = init_params(24, 8, 16, 4, rng)
   grads = tree_map_floating(lambda a: rng.normal(scale=0.05, size=a.shape).astype(a.dtype), params)
@@ -287,9 +288,24 @@ def test_optim_adam_step_modular_grouping_parity():
     res_ref = j_ref(params, grads, m, v, 3)
 
   assert _max_tree_abs_diff(res_mod, res_ref) < 1e-6
-  # 52+ floating parameter leaves grouped into O(1) subfunctions (1D + 2D per tree_map_floating stage)
-  spec = j_mod.specialize(params, grads, m, v, 3)
-  assert 2 <= len(spec.elaborated.function.subfunctions) <= 6
+
+  # Multi-output fused Adam leaf under tree_map_floating groups 52+ leaves into O(1) subfunctions!
+  def fused_adam_leaf(p, g, mi, vi):
+    m_n = (0.9 * mi + 0.1 * g).astype(mi.dtype)
+    v_n = (0.99 * vi + 0.01 * g * g).astype(vi.dtype)
+    p_n = p - (3e-3 * m_n / (np.sqrt(v_n) + 1e-8)).astype(p.dtype)
+    return p_n, m_n, v_n
+
+  @par.jit
+  def fused_adam_tree(p, g, mi, vi):
+    return tree_map_floating(fused_adam_leaf, p, g, mi, vi)
+
+  spec_fused = fused_adam_tree.specialize(params, grads, m, v)
+  assert 1 <= len(spec_fused.elaborated.function.subfunctions) <= 4
+  assert (
+    _max_tree_abs_diff(fused_adam_tree(params, grads, m, v), tree_map_floating(fused_adam_leaf, params, grads, m, v))
+    < 1e-5
+  )
 
 
 # ---------------------------------------------------------------------------
@@ -524,3 +540,53 @@ print("MODULAR_CUDA_SIM_OK")
   )
   assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
   assert "MODULAR_CUDA_SIM_OK" in proc.stdout
+
+
+def test_modular_subfn_returned_if_else_buffer_alias_refcount():
+  """Returning an if/else-merged local buffer alias from a modular SubFunction must
+  retain ownership (parakeet_incref before sub-scope release) with zero UAF/corruption."""
+
+  def branch_reduce(x, flag):
+    if flag > 0:
+      out = np.cumsum(x) + 1.0
+    else:
+      out = np.cumsum(x * 2.0) - 1.0
+    return out
+
+  @par.jit
+  def caller(a, b, f1, f2):
+    r1 = branch_reduce(a, f1)
+    r2 = branch_reduce(b, f2)
+    return r1, r2
+
+  rng = np.random.default_rng(19)
+  a = rng.standard_normal(64)
+  b = rng.standard_normal(64)
+  for f1, f2 in ((1, 0), (0, 1), (1, 1), (0, 0)):
+    r1, r2 = caller(a, b, f1, f2)
+    ref1 = branch_reduce(a, f1)
+    ref2 = branch_reduce(b, f2)
+    np.testing.assert_allclose(r1, ref1, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(r2, ref2, rtol=1e-12, atol=1e-12)
+
+
+def test_modular_subfn_sliced_view_ad_exact_gradient():
+  """Passing shifted/sliced views (e.g. x[1:] and x[:-1]) to a repeated modular SubFunction
+  must differentiate back into the exact source slices with zero offset shift."""
+
+  def pair_energy(u, v):
+    diff = u - v
+    sq = np.sum(diff * diff, axis=-1)
+    return np.sqrt(sq + 1e-6)
+
+  def chain_loss(x):
+    e1 = pair_energy(x[:-1], x[1:])
+    e2 = pair_energy(x[1:], x[:-1] * 0.5)
+    return np.sum(e1 * e1 + np.sin(e2))
+
+  rng = np.random.default_rng(23)
+  x = rng.standard_normal((16, 8))
+  g_mod = par.grad(chain_loss)(x)
+  with par.options(skip_transforms=("modular subfunctions", "block outlining")):
+    g_ref = par.grad(chain_loss)(x)
+  np.testing.assert_allclose(g_mod, g_ref, rtol=1e-10, atol=1e-10)

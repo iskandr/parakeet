@@ -99,37 +99,127 @@ class _ModularSubEntry:
   seen_disjoint: set[int] = field(default_factory=set)
 
 
-_FRAME_CALL_COUNTS_CACHE: dict[int, tuple[ast.AST, Counter[str]]] = {}
+_FRAME_CALL_COUNTS_CACHE: dict[int, tuple[ast.AST, Counter[tuple]]] = {}
 
 
-def _frame_call_name(call_node: ast.AST | None) -> str | None:
+def _frame_call_key(call_node: ast.AST | None) -> tuple | None:
   if not isinstance(call_node, ast.Call):
     return None
   func = call_node.func
   if isinstance(func, ast.Name):
-    return func.id
-  if isinstance(func, ast.Attribute):
-    return f".{func.attr}"
-  return None
+    cname = func.id
+  elif isinstance(func, ast.Attribute):
+    cname = f".{func.attr}"
+  else:
+    return None
+  kw_static: list[tuple[str, Any]] = []
+  for kw in call_node.keywords:
+    if kw.arg is None:
+      continue
+    if isinstance(kw.value, ast.Constant):
+      kw_static.append((kw.arg, (type(kw.value.value), kw.value.value)))
+    elif (
+      isinstance(kw.value, ast.UnaryOp)
+      and isinstance(kw.value.op, ast.USub)
+      and isinstance(kw.value.operand, ast.Constant)
+    ):
+      v = kw.value.operand.value
+      if isinstance(v, (int, float)):
+        kw_static.append((kw.arg, (type(v), -v)))
+  kw_static.sort()
+  return (cname, len(call_node.args), tuple(kw_static))
+
+
+def _block_always_terminates(stmts: list[ast.stmt]) -> bool:
+  if not stmts:
+    return False
+  last = stmts[-1]
+  if isinstance(last, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+    return True
+  if isinstance(last, ast.If):
+    return _block_always_terminates(last.body) and _block_always_terminates(last.orelse)
+  return False
+
+
+def _max_path_block_counts(stmts: list[ast.stmt]) -> Counter[tuple]:
+  out: Counter[tuple] = Counter()
+  for i, s in enumerate(stmts):
+    if isinstance(s, ast.If):
+      out += _max_path_call_counts(s.test)
+      then_c = _max_path_block_counts(s.body)
+      else_c = _max_path_block_counts(s.orelse)
+      then_term = _block_always_terminates(s.body)
+      else_term = _block_always_terminates(s.orelse)
+      if then_term and else_term:
+        out += then_c | else_c
+        return out
+      if then_term:
+        # Remaining statements only run when the `if` branch is NOT taken.
+        rest_c = _max_path_block_counts(stmts[i + 1 :])
+        out += then_c | (else_c + rest_c)
+        return out
+      if else_term:
+        rest_c = _max_path_block_counts(stmts[i + 1 :])
+        out += (then_c + rest_c) | else_c
+        return out
+      out += then_c | else_c
+      continue
+    out += _max_path_call_counts(s)
+    if isinstance(s, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+      return out
+  return out
+
+
+def _max_path_call_counts(node: ast.AST, *, is_root: bool = False) -> Counter[tuple]:
+  """Count maximum calls to each call key along any single dynamic execution path in ``node``.
+
+  Sequential statements add counts; mutually exclusive ``if``/``else`` branches (including
+  early-return ``if`` guards followed by fall-through statements) take the elementwise
+  maximum so a helper called once per path counts as 1; nested function/lambda/class
+  definitions are skipped because they belong to separate frames.
+  """
+  if not is_root and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+    return Counter()
+  if is_root and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+    return _max_path_block_counts(node.body)
+  if isinstance(node, ast.If):
+    return _max_path_block_counts([node])
+  if isinstance(node, ast.IfExp):
+    return _max_path_call_counts(node.test) + (_max_path_call_counts(node.body) | _max_path_call_counts(node.orelse))
+  if isinstance(node, (ast.For, ast.AsyncFor)):
+    # Unrolled static loops with >= 2 iterations already set `_modular_call_hint = len(items)`
+    # in `elab.py:_unrolled_for` (and runtime loops have `loop_depth > 0`), so count the body
+    # once here to avoid falsely outlining a 1-iteration loop (e.g. a 1-layer model).
+    return _max_path_call_counts(node.iter) + _max_path_block_counts(node.body) + _max_path_block_counts(node.orelse)
+  if isinstance(node, ast.While):
+    out = _max_path_call_counts(node.test)
+    body_c = _max_path_block_counts(node.body)
+    for k, v in body_c.items():
+      out[k] += v * 2
+    out += _max_path_block_counts(node.orelse)
+    return out
+  out = Counter()
+  if isinstance(node, ast.Call):
+    ck = _frame_call_key(node)
+    if ck is not None:
+      out[ck] += 1
+  for child in ast.iter_child_nodes(node):
+    out += _max_path_call_counts(child)
+  return out
 
 
 def _frame_has_repeated_call(frame_node: ast.AST, call_node: ast.AST | None) -> bool:
-  cname = _frame_call_name(call_node)
-  if cname is None:
+  ckey = _frame_call_key(call_node)
+  if ckey is None:
     return False
   fid = id(frame_node)
   hit = _FRAME_CALL_COUNTS_CACHE.get(fid)
   if hit is not None and hit[0] is frame_node:
     counts = hit[1]
   else:
-    counts: Counter[str] = Counter()
-    for sub in ast.walk(frame_node):
-      if isinstance(sub, ast.Call):
-        k = _frame_call_name(sub)
-        if k is not None:
-          counts[k] += 1
+    counts = _max_path_call_counts(frame_node, is_root=True)
     _FRAME_CALL_COUNTS_CACHE[fid] = (frame_node, counts)
-  return counts.get(cname, 0) >= 2
+  return counts.get(ckey, 0) >= 2
 
 
 def _is_const_zero(e: ir.Expr) -> bool:
@@ -457,6 +547,7 @@ def _check_sub_soundness_and_cost(
   *,
   n_arr_outputs: int,
   tree_map_group: int,
+  dim_samples: dict[int, int] | None = None,
 ) -> bool:
   """Verify purity/isolation invariants and non-trivial IR cost for modularizing ``sub_block``."""
   local_allocs: set[int] = set()
@@ -486,7 +577,23 @@ def _check_sub_soundness_and_cost(
         local_allocs.add(b.uid)
       heavy_non_maps += 1
     elif isinstance(st, ir.IndexReduce):
-      heavy_non_maps += 1
+      # Tiny fixed-width vector reductions (e.g. 3D cross/dot/norm with extent <= 4) unroll
+      # into inline scalar arithmetic inside an IndexMap during normalize; treat them as maps
+      # rather than heavy reductions so geometry helpers fuse cleanly without outlining.
+      is_tiny_vec_reduce = bool(st.shape)
+      prod_red = 1
+      for rd in st.shape:
+        if isinstance(rd, ir.Const) and isinstance(rd.value, int):
+          prod_red *= rd.value
+        elif isinstance(rd, ir.Var) and dim_samples and rd.uid in dim_samples:
+          prod_red *= dim_samples[rd.uid]
+        else:
+          is_tiny_vec_reduce = False
+          break
+      if is_tiny_vec_reduce and prod_red <= 4:
+        heavy_maps += 1
+      else:
+        heavy_non_maps += 1
     elif isinstance(st, ir.IndexScan):
       heavy_non_maps += 1
     elif isinstance(st, ir.IndexWavefront):
@@ -516,14 +623,17 @@ def _check_sub_soundness_and_cost(
       if st.var.uid not in local_allocs:
         return False
 
-  # Check complexity threshold: avoid modularizing trivial 1-op scalar/map helpers
+  # Check complexity threshold:
+  # - Always modularize repeated bodies containing reductions, scans, scatters, filters,
+  #   expands, matmuls, or explicit loops (e.g. Transformer / MLP / LayerNorm / attention blocks).
+  # - For pure-elementwise-only bodies (0 non-map ops), only modularize multi-op / multi-output
+  #   homogeneous par.tree_map groups (e.g. fused AdamW returning (p, m, v)); never outline small
+  #   ordinary elementwise helpers (like Black-Scholes _cnd, dihedral cross/dot, or single-map
+  #   Adam updates), because outlining them erects a fusion barrier that blocks vertical fusion,
+  #   CPU ParLoop coalescing (coal_off), and CUDA disjoint-union horizontal map batching.
   if heavy_non_maps >= 1:
     return True
-  if heavy_maps >= 2:
-    return True
-  if n_arr_outputs >= 2 and heavy_maps >= 1:
-    return True
-  if tree_map_group >= 4 and heavy_maps >= 1:
+  if tree_map_group >= 3 and (heavy_maps >= 2 or n_arr_outputs >= 2):
     return True
   return False
 
@@ -1027,6 +1137,7 @@ def try_call_modular(
       sub_param_uids,
       n_arr_outputs=len(buf_results_list),
       tree_map_group=tree_map_group,
+      dim_samples=sub_dim_samples,
     ):
       raise _ModularBailout("soundness_or_cost")
 
