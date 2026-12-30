@@ -65,6 +65,7 @@ from .kernel_lower_collectives import (
 from .kernel_lower_monoidal import generate_monoidal_gpu_kernel
 from .kernel_lower_tiled import (
   BLOCK_THREADS,
+  emit_wgmma_smem_desc_helper,
   generate_tiled_gpu_kernel,
 )
 from .ptx import bundle_ptx_module, default_ptx_version_for_arch, emit_ptx_entry_body, verify_ptx
@@ -1040,40 +1041,11 @@ __device__ __forceinline__ void parakeet_cluster_sync() { __syncthreads(); }
 #endif
 """
 
-_CUDA_PRELUDE_MODERN_MMA = r"""
-#ifndef PARAKEET_CUDA_SIMULATE
-__device__ __forceinline__ unsigned int parakeet_smem_ptr_to_u32(const void* ptr) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-  unsigned int s;
-  asm("{\n .reg .u64 smem64;\n cvta.to.shared.u64 smem64, %1;\n cvt.u32.u64 %0, smem64;\n}\n"
-      : "=r"(s) : "l"(ptr));
-  return s;
-#else
-  return (unsigned int)((unsigned long long)ptr & 0x3FFFFULL);
-#endif
-}
-__device__ __forceinline__ unsigned long long parakeet_make_smem_desc(
-    unsigned int smem_addr,
-    unsigned int lbo_bytes,
-    unsigned int sbo_bytes,
-    unsigned int swizzle_mode,
-    unsigned int version = 0u,
-    unsigned int base_offset = 0u) {
-  unsigned long long d = 0ULL;
-  d |= (unsigned long long)((smem_addr >> 4) & 0x3FFFu);
-  d |= (unsigned long long)((lbo_bytes >> 4) & 0x3FFFu) << 16;
-  d |= (unsigned long long)((sbo_bytes >> 4) & 0x3FFFu) << 32;
-  d |= (unsigned long long)(version & 0x7u) << 46;
-  d |= (unsigned long long)(base_offset & 0x7u) << 49;
-  if (swizzle_mode == 4u) {
-    d |= (1ULL << 61);
-  } else {
-    d |= (unsigned long long)(swizzle_mode & 0x3u) << 62;
-  }
-  return d;
-}
-#endif
-"""
+_CUDA_PRELUDE_MODERN_MMA = (
+  "\n#ifndef PARAKEET_CUDA_SIMULATE\n"
+  + emit_wgmma_smem_desc_helper(qualifier="__device__ __forceinline__", include_device_asm=True)
+  + "\n#endif\n"
+)
 
 _CUDA_PRELUDE_SECTIONS: tuple[str, ...] = (
   runtime_c.HELPERS_INT,
@@ -1299,7 +1271,8 @@ static inline T parakeet_load_coherent(const T* p) { return *p; }
 static inline long long min(long long a, long long b) { return a < b ? a : b; }
 """
 
-SIM_SHIM_TILED = r"""
+SIM_SHIM_TILED = (
+  r"""
 #define PARAKEET_CUDA_SIMULATE 1
 #include <atomic>
 #include <cmath>
@@ -1655,29 +1628,9 @@ static inline void parakeet_setmaxnreg_inc() {}
 static inline unsigned int parakeet_cluster_rank() { return 0u; }
 static inline void parakeet_cluster_sync() { __syncthreads(); }
 static inline int parakeet_elect_one_sync() { return (int)((threadIdx.x & 31u) == 0u); }
-static inline unsigned int parakeet_smem_ptr_to_u32(const void* ptr) {
-  return (unsigned int)((unsigned long long)ptr & 0x3FFFFULL);
-}
-static inline unsigned long long parakeet_make_smem_desc(
-    unsigned int smem_addr,
-    unsigned int lbo_bytes,
-    unsigned int sbo_bytes,
-    unsigned int swizzle_mode,
-    unsigned int version = 0u,
-    unsigned int base_offset = 0u) {
-  unsigned long long d = 0ULL;
-  d |= (unsigned long long)((smem_addr >> 4) & 0x3FFFu);
-  d |= (unsigned long long)((lbo_bytes >> 4) & 0x3FFFu) << 16;
-  d |= (unsigned long long)((sbo_bytes >> 4) & 0x3FFFu) << 32;
-  d |= (unsigned long long)(version & 0x7u) << 46;
-  d |= (unsigned long long)(base_offset & 0x7u) << 49;
-  if (swizzle_mode == 4u) {
-    d |= (1ULL << 61);
-  } else {
-    d |= (unsigned long long)(swizzle_mode & 0x3u) << 62;
-  }
-  return d;
-}
+"""
+  + emit_wgmma_smem_desc_helper(qualifier="static inline", include_device_asm=False)
+  + r"""
 static inline void parakeet_store_u32_to_u16(unsigned short* dst, unsigned int packed) {
   std::memcpy(dst, &packed, sizeof(unsigned int));
 }
@@ -1771,6 +1724,7 @@ static inline void parakeet_mma_16x16x8_store(float* dst, const float c[8], int 
   dst[(grp + 8) * ldm + col + 9] = c[7];
 }
 """
+)
 
 
 _KERNEL_MARKER = 'extern "C" __global__ void parakeet_kernel('

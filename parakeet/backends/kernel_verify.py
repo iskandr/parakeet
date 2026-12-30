@@ -11,9 +11,12 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from ..syntax import ir
 from .gpu_schedule import compute_ctas_per_sm_py, cuda_sm_occupancy_limits
 from .kernel_ir import (
+  BlockScope,
   BufferArg,
+  CheckGuardBlock,
   ClcQueryCancel,
   ClcTryCancel,
   ClusterPeerOp,
@@ -21,6 +24,9 @@ from .kernel_ir import (
   CpAsyncCopy,
   EpochBarrier,
   EpochBarrierArg,
+  FloatBitNeIf,
+  ForLoop,
+  GridStrideLoop,
   IfBranch,
   IssueScope,
   KernelFn,
@@ -49,6 +55,7 @@ from .kernel_ir import (
   TmemLoad,
   TmemStore,
   WarpSpecialize,
+  WhileLoop,
   WorkQueueArg,
   walk_kernel_stmts,
 )
@@ -263,6 +270,13 @@ def _check_tmem_paths(
       cur, _ = _check_tmem_paths(
         st.compute_body, cur, fn, errors, tmem_max_cols=tmem_max_cols, tmem_min_alloc=tmem_min_alloc
       )
+    elif isinstance(st, MegakernelStage):
+      if st.body:
+        cur, _ = _check_tmem_paths(st.body, cur, fn, errors, tmem_max_cols=tmem_max_cols, tmem_min_alloc=tmem_min_alloc)
+      if st.barrier_after is not None:
+        cur, _ = _check_tmem_paths(
+          (st.barrier_after,), cur, fn, errors, tmem_max_cols=tmem_max_cols, tmem_min_alloc=tmem_min_alloc
+        )
     elif isinstance(st, MegakernelTaskTape):
       for task in st.tasks:
         cur, _ = _check_tmem_paths(
@@ -276,17 +290,134 @@ def _check_tmem_paths(
   return cur, False
 
 
+def _parse_const_int_expr(expr: int | str | ir.Expr | None) -> int | None:
+  """Return exact integer value when ``expr`` is a simple integer/bool constant, else ``None``."""
+  if expr is None:
+    return None
+  if isinstance(expr, bool):
+    return int(expr)
+  if isinstance(expr, int):
+    return expr
+  if isinstance(expr, ir.Const):
+    if isinstance(expr.value, bool):
+      return int(expr.value)
+    if isinstance(expr.value, int):
+      return expr.value
+    return None
+  if not isinstance(expr, str):
+    return None
+  s = expr.strip()
+  while len(s) >= 2 and s[0] == "(" and s[-1] == ")":
+    depth = 0
+    balanced = True
+    for i, ch in enumerate(s):
+      if ch == "(":
+        depth += 1
+      elif ch == ")":
+        depth -= 1
+        if depth == 0 and i != len(s) - 1:
+          balanced = False
+          break
+    if balanced and depth == 0:
+      s = s[1:-1].strip()
+    else:
+      break
+  if not s:
+    return None
+  low = s.lower()
+  if low == "true":
+    return 1
+  if low == "false":
+    return 0
+  # Strip standard C integer suffixes (u/U/l/L/ll/LL/ull/ULL)
+  core = s
+  while core and core[-1] in "uUlL":
+    core = core[:-1]
+  if not core:
+    return None
+  sign = 1
+  if core[0] in "+-":
+    sign = -1 if core[0] == "-" else 1
+    core = core[1:].strip()
+  if core.isdigit():
+    return sign * int(core)
+  if core.lower().startswith("0x") and len(core) > 2:
+    try:
+      return sign * int(core, 16)
+    except ValueError:
+      return None
+  return None
+
+
+def _const_truthiness(expr: int | str | ir.Expr | None) -> bool | None:
+  """Return ``True``/``False`` when ``expr`` is statically constant boolean, else ``None``."""
+  val = _parse_const_int_expr(expr)
+  return None if val is None else (val != 0)
+
+
+def _for_loop_trip_bounds(st: ForLoop) -> tuple[int, int | None]:
+  """Return ``(min_trips, max_trips)`` for a :class:`ForLoop` (``None`` means unbounded/dynamic)."""
+  start_v = _parse_const_int_expr(st.start)
+  stop_v = _parse_const_int_expr(st.stop)
+  step_v = _parse_const_int_expr(st.step)
+  if start_v is None or stop_v is None or step_v is None or step_v == 0:
+    return (0, None)
+  if step_v > 0:
+    span = (stop_v - start_v + 1) if st.inclusive else (stop_v - start_v)
+    trips = (span + step_v - 1) // step_v if span > 0 else 0
+    return (trips, trips)
+  neg_step = -step_v
+  span = (start_v - stop_v + 1) if st.inclusive else (start_v - stop_v)
+  trips = (span + neg_step - 1) // neg_step if span > 0 else 0
+  return (trips, trips)
+
+
+def _check_cp_async_loop(
+  body: Sequence[KernelStmt],
+  pending_in: int,
+  min_trips: int,
+  max_trips: int | None,
+  fn: KernelFn,
+  errors: list[KernelVerifyError],
+) -> int:
+  """Transfer minimum guaranteed pending copies across a loop, checking backedge invariants."""
+  if max_trips == 0:
+    # Body never executes at runtime; still check body for internal unguarded commits,
+    # but do not allow dead copies to increase guaranteed pending count after the loop.
+    _check_cp_async_dominance(body, pending_in, fn, errors)
+    return pending_in
+  if min_trips == 1 and max_trips == 1:
+    # Executes exactly once with no backedge.
+    return _check_cp_async_dominance(body, pending_in, fn, errors)
+
+  # Loop may execute >= 2 times: find greatest fixed-point header invariant p_hdr <= pending_in
+  # such that every backedge preserves p_out >= p_hdr.
+  p_hdr = pending_in
+  for _ in range(4):
+    probe_errs: list[KernelVerifyError] = []
+    p_out = _check_cp_async_dominance(body, p_hdr, fn, probe_errs)
+    next_hdr = min(p_hdr, p_out)
+    if next_hdr == p_hdr:
+      break
+    p_hdr = next_hdr
+  # Emit diagnostics once at the converged loop header invariant.
+  p_out = _check_cp_async_dominance(body, p_hdr, fn, errors)
+  return p_out if min_trips >= 1 else min(pending_in, p_out)
+
+
 def _check_cp_async_dominance(
   stmts: Sequence[KernelStmt],
   pending_copies: int,
   fn: KernelFn,
   errors: list[KernelVerifyError],
 ) -> int:
-  """Verify every :class:`CpAsyncCommit` is dominated by at least one :class:`CpAsyncCopy`."""
+  """Verify every :class:`CpAsyncCommit` is dominated by at least one guaranteed :class:`CpAsyncCopy`."""
   pending = pending_copies
   for st in stmts:
     if isinstance(st, CpAsyncCopy):
-      pending += 1
+      # Only unconditional copies (pred_expr is None or statically constant true) guarantee a pending copy.
+      if st.pred_expr is None or _const_truthiness(st.pred_expr) is True:
+        pending += 1
     elif isinstance(st, CpAsyncCommit):
       if not st.non_empty_proven or pending <= 0:
         _err(
@@ -298,10 +429,50 @@ def _check_cp_async_dominance(
         )
       pending = 0
     elif isinstance(st, IfBranch):
-      p_then = _check_cp_async_dominance(st.then_body, pending, fn, errors)
-      p_else = _check_cp_async_dominance(st.else_body, pending, fn, errors) if st.else_body else pending
-      # Conservatively take min across branches so a commit after an If only passes if BOTH paths copied
-      pending = min(p_then, p_else)
+      truth = _const_truthiness(st.cond)
+      if truth is True:
+        pending = _check_cp_async_dominance(st.then_body, pending, fn, errors)
+      elif truth is False:
+        pending = _check_cp_async_dominance(st.else_body, pending, fn, errors) if st.else_body else pending
+      else:
+        p_then = _check_cp_async_dominance(st.then_body, pending, fn, errors)
+        p_else = _check_cp_async_dominance(st.else_body, pending, fn, errors) if st.else_body else pending
+        # Conservatively take min across branches so a commit after an If only passes if BOTH paths copied
+        pending = min(p_then, p_else)
+    elif isinstance(st, ForLoop):
+      min_trips, max_trips = _for_loop_trip_bounds(st)
+      pending = _check_cp_async_loop(st.body, pending, min_trips, max_trips, fn, errors)
+    elif isinstance(st, (WhileLoop, GridStrideLoop)):
+      pending = _check_cp_async_loop(st.body, pending, 0, None, fn, errors)
+    elif isinstance(st, ScopeGuard):
+      if st.pred_expr is not None:
+        truth = _const_truthiness(st.pred_expr)
+        if truth is True:
+          pending = _check_cp_async_dominance(st.body, pending, fn, errors)
+        elif truth is False:
+          _check_cp_async_dominance(st.body, pending, fn, errors)
+        else:
+          p_body = _check_cp_async_dominance(st.body, pending, fn, errors)
+          pending = min(pending, p_body)
+      else:
+        p_body = _check_cp_async_dominance(st.body, pending, fn, errors)
+        pending = min(pending, p_body)
+    elif isinstance(st, FloatBitNeIf):
+      p_body = _check_cp_async_dominance(st.body, pending, fn, errors)
+      pending = min(pending, p_body)
+    elif isinstance(st, CheckGuardBlock):
+      p_body = _check_cp_async_dominance(st.body, pending, fn, errors)
+      pending = min(pending, p_body)
+      if st.post_stmts:
+        pending = _check_cp_async_dominance(st.post_stmts, pending, fn, errors)
+    elif isinstance(st, (BlockScope, TileContract)):
+      if st.body:
+        pending = _check_cp_async_dominance(st.body, pending, fn, errors)
+    elif isinstance(st, MegakernelStage):
+      if st.body:
+        pending = _check_cp_async_dominance(st.body, pending, fn, errors)
+      if st.barrier_after is not None:
+        pending = _check_cp_async_dominance((st.barrier_after,), pending, fn, errors)
     elif isinstance(st, RingPipeline):
       _check_cp_async_dominance(st.load_body, 0, fn, errors)
       _check_cp_async_dominance(st.compute_body, 0, fn, errors)
@@ -373,6 +544,11 @@ def _check_barrier_uniformity(
     elif isinstance(st, RingPipeline):
       _check_barrier_uniformity(st.load_body, divergent_ctx, fn, errors)
       _check_barrier_uniformity(st.compute_body, divergent_ctx, fn, errors)
+    elif isinstance(st, MegakernelStage):
+      if st.body:
+        _check_barrier_uniformity(st.body, divergent_ctx, fn, errors)
+      if st.barrier_after is not None:
+        _check_barrier_uniformity((st.barrier_after,), divergent_ctx, fn, errors)
     elif isinstance(st, MegakernelTaskTape):
       for task in st.tasks:
         _check_barrier_uniformity(task.body, divergent_ctx, fn, errors)
@@ -388,7 +564,7 @@ def _check_task_tape(
   fn: KernelFn,
   errors: list[KernelVerifyError],
 ) -> None:
-  """Verify acyclic ``Signal -> Wait`` dependencies and legal memory scopes/orders."""
+  """Verify acyclic ``Signal -> Wait`` dependencies, feasible sequential execution order, and legal scopes/orders."""
   if not tape.tasks:
     _err(errors, fn, "empty_task_tape", "MegakernelTaskTape has no tasks")
     return
@@ -496,6 +672,66 @@ def _check_task_tape(
         f"MegakernelTaskTape contains a Signal->Wait cycle involving task `{tid}` (guaranteed deadlock)",
       )
       break
+
+  # Sequential execution-order feasibility: CUDA and PTX execute tape.tasks in tuple order on every CTA,
+  # with page counters initialized to 0. Each wait_dep must be satisfied by prior tasks' signal_deps.
+  prior_const_sum: dict[tuple[str, int], int] = {}
+  prior_pos_signals: dict[tuple[str, int], int] = {}
+  prior_has_symbolic: dict[tuple[str, int], bool] = {}
+
+  for task in tape.tasks:
+    for wt in task.wait_deps:
+      if wt.op != "wait":
+        continue
+      key = (wt.counter_param, wt.page_id)
+      wt_val = _parse_const_int_expr(wt.expected_val)
+      if wt_val is not None and wt_val < 0:
+        _err(
+          errors,
+          fn,
+          "page_counter_negative_threshold",
+          f"Task `{task.task_id}` wait on ({wt.counter_param}, page={wt.page_id}) has negative threshold {wt_val}",
+        )
+        continue
+      if key not in signal_producers:
+        continue
+      if wt_val is None or wt_val > 0:
+        if prior_pos_signals.get(key, 0) <= 0:
+          _err(
+            errors,
+            fn,
+            "task_tape_wait_before_signal",
+            f"Task `{task.task_id}` waits on ({wt.counter_param}, page={wt.page_id}, threshold={wt.expected_val}) "
+            "before any prior task signals it in sequential execution order",
+          )
+        elif wt_val is not None and not prior_has_symbolic.get(key, False):
+          avail = prior_const_sum.get(key, 0)
+          if avail < wt_val:
+            _err(
+              errors,
+              fn,
+              "task_tape_insufficient_prior_signals",
+              f"Task `{task.task_id}` waits for threshold {wt_val} on ({wt.counter_param}, page={wt.page_id}), "
+              f"but prior tasks only signal {avail}",
+            )
+    for sig in task.signal_deps:
+      if sig.op != "signal":
+        continue
+      key = (sig.counter_param, sig.page_id)
+      sig_val = _parse_const_int_expr(sig.expected_val)
+      if sig_val is None:
+        prior_has_symbolic[key] = True
+        prior_pos_signals[key] = prior_pos_signals.get(key, 0) + 1
+      elif sig_val < 0:
+        _err(
+          errors,
+          fn,
+          "page_counter_negative_signal",
+          f"Task `{task.task_id}` signal on ({sig.counter_param}, page={sig.page_id}) has negative increment {sig_val}",
+        )
+      elif sig_val > 0:
+        prior_const_sum[key] = prior_const_sum.get(key, 0) + sig_val
+        prior_pos_signals[key] = prior_pos_signals.get(key, 0) + 1
 
 
 # ---------------------------------------------------------------------------
@@ -927,6 +1163,13 @@ def check_kernel_ir(fn: KernelFn) -> list[KernelVerifyError]:
           "vectorized_odd_tail_unguarded",
           f"TileContract(vec_width={st.vec_width}) requires odd_tail_guarded=True for non-multiple tails",
         )
+      if st.atom_kind not in ("simt", "simdgroup_mma", "mma_sync", "wgmma", "tcgen05"):
+        _err(
+          errors,
+          fn,
+          "tile_contract_invalid_atom_kind",
+          f"TileContract has unrecognized atom_kind `{st.atom_kind}`",
+        )
       if st.atom_kind == "wgmma" and has_cc and not (9 <= cc[0] < 10):
         _err(
           errors,
@@ -941,7 +1184,124 @@ def check_kernel_ir(fn: KernelFn) -> list[KernelVerifyError]:
           "tcgen05_unsupported_target",
           f"TileContract(tcgen05) is datacenter Blackwell SM100-only, illegal on sm_{cc[0]}{cc[1]}",
         )
-      is_tf32 = st.mma_atom is not None and st.mma_atom.a_dtype == "float32"
+      atom = st.mma_atom
+      if st.atom_kind == "simt":
+        if atom is not None:
+          _err(
+            errors,
+            fn,
+            "tile_contract_mma_atom_mismatch",
+            f"TileContract(atom_kind='simt') must not attach an MmaAtom (got `{atom.kind}`)",
+          )
+      elif st.atom_kind in ("simdgroup_mma", "mma_sync", "wgmma", "tcgen05"):
+        if atom is None:
+          _err(
+            errors,
+            fn,
+            "tile_contract_missing_mma_atom",
+            f"TileContract(atom_kind='{st.atom_kind}') requires a matching MmaAtom",
+          )
+        else:
+          atom_k = atom.kind
+          if st.atom_kind == "mma_sync":
+            if not atom_k.startswith("mma_sync"):
+              _err(
+                errors,
+                fn,
+                "tile_contract_mma_atom_mismatch",
+                f"TileContract(atom_kind='mma_sync') incompatible with mma_atom.kind=`{atom_k}`",
+              )
+            if atom.threads != 32:
+              _err(
+                errors,
+                fn,
+                "tile_contract_mma_atom_threads",
+                f"TileContract(atom_kind='mma_sync') requires mma_atom.threads == 32, got {atom.threads}",
+              )
+            if atom.uses_tmem:
+              _err(
+                errors,
+                fn,
+                "tile_contract_mma_atom_tmem",
+                "TileContract(atom_kind='mma_sync') requires mma_atom.uses_tmem=False",
+              )
+          elif st.atom_kind == "wgmma":
+            if not atom_k.startswith("wgmma"):
+              _err(
+                errors,
+                fn,
+                "tile_contract_mma_atom_mismatch",
+                f"TileContract(atom_kind='wgmma') incompatible with mma_atom.kind=`{atom_k}`",
+              )
+            if atom.threads != 128:
+              _err(
+                errors,
+                fn,
+                "tile_contract_mma_atom_threads",
+                f"TileContract(atom_kind='wgmma') requires warpgroup mma_atom.threads == 128, got {atom.threads}",
+              )
+            if atom.uses_tmem:
+              _err(
+                errors,
+                fn,
+                "tile_contract_mma_atom_tmem",
+                "TileContract(atom_kind='wgmma') requires mma_atom.uses_tmem=False",
+              )
+          elif st.atom_kind == "tcgen05":
+            if not atom_k.startswith("tcgen05"):
+              _err(
+                errors,
+                fn,
+                "tile_contract_mma_atom_mismatch",
+                f"TileContract(atom_kind='tcgen05') incompatible with mma_atom.kind=`{atom_k}`",
+              )
+            expected_threads = 128 * max(1, int(atom.cta_group))
+            if atom.threads != expected_threads:
+              _err(
+                errors,
+                fn,
+                "tile_contract_mma_atom_threads",
+                f"TileContract(atom_kind='tcgen05', cta_group={atom.cta_group}) requires "
+                f"mma_atom.threads == {expected_threads}, got {atom.threads}",
+              )
+            if not atom.uses_tmem:
+              _err(
+                errors,
+                fn,
+                "tile_contract_mma_atom_tmem",
+                "TileContract(atom_kind='tcgen05') requires mma_atom.uses_tmem=True",
+              )
+            if atom.cta_group != lc.cta_group:
+              _err(
+                errors,
+                fn,
+                "tile_contract_mma_atom_cta_group",
+                f"TileContract(atom_kind='tcgen05') mma_atom.cta_group={atom.cta_group} != "
+                f"LaunchContract.cta_group={lc.cta_group}",
+              )
+          elif st.atom_kind == "simdgroup_mma":
+            if not atom_k.startswith("simdgroup"):
+              _err(
+                errors,
+                fn,
+                "tile_contract_mma_atom_mismatch",
+                f"TileContract(atom_kind='simdgroup_mma') incompatible with mma_atom.kind=`{atom_k}`",
+              )
+            if atom.threads != 32:
+              _err(
+                errors,
+                fn,
+                "tile_contract_mma_atom_threads",
+                f"TileContract(atom_kind='simdgroup_mma') requires mma_atom.threads == 32, got {atom.threads}",
+              )
+            if atom.uses_tmem:
+              _err(
+                errors,
+                fn,
+                "tile_contract_mma_atom_tmem",
+                "TileContract(atom_kind='simdgroup_mma') requires mma_atom.uses_tmem=False",
+              )
+      is_tf32 = st.mma_atom is not None and st.mma_atom.a_dtype in ("float32", "tf32")
       if st.atom_kind in ("wgmma", "tcgen05") and is_tf32 and st.tf32_rounding == "rtz" and not st.allow_tf32_rtz:
         _err(
           errors,

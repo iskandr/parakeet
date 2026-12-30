@@ -31,6 +31,7 @@ from parakeet.backends.kernel_lower_tiled import (
   SMEM_DESC_SWIZZLE_32B,
   SMEM_DESC_SWIZZLE_64B,
   SMEM_DESC_SWIZZLE_128B,
+  SMEM_DESC_SWIZZLE_128B_32B,
   SMEM_DESC_SWIZZLE_NONE,
   TCGEN05_ACC_F32,
   TCGEN05_DTYPE_BF16,
@@ -236,15 +237,34 @@ def test_encode_smem_matrix_desc_bit_layout_and_roundtrip():
 
 @_SKIP_NON_POSIX
 def test_cpp_parakeet_make_smem_desc_matches_python_reference(tmp_path):
-  """Compile emit_wgmma_smem_desc_helper() as C++ and verify exact 64-bit parity."""
+  """#808: Compile the exact production _CUDA_PRELUDE_MODERN_MMA and simulator shim bodies
+  as C++ and verify exact 64-bit parity against the independent Python reference encoder."""
+  from parakeet.backends import cuda as cuda_mod
+
+  # Single shared body powers device prelude, simulator shim, and emit_wgmma_smem_desc_helper().
+  dev_helper = emit_wgmma_smem_desc_helper(qualifier="__device__ __forceinline__", include_device_asm=True)
+  sim_helper = emit_wgmma_smem_desc_helper(qualifier="static inline", include_device_asm=False)
+  assert dev_helper in cuda_mod._CUDA_PRELUDE_MODERN_MMA
+  assert sim_helper in cuda_mod.SIM_SHIM_TILED
+
+  # Prelude trimming must retain _CUDA_PRELUDE_MODERN_MMA when referenced and drop it otherwise.
+  used_src = (
+    cuda_mod.PRELUDE + '\nextern "C" __global__ void k() { (void)parakeet_make_smem_desc(0u, 16u, 1024u, 1u); }\n'
+  )
+  unused_src = cuda_mod.PRELUDE + '\nextern "C" __global__ void k() {}\n'
+  assert "parakeet_make_smem_desc(" in _trim_cuda_prelude(used_src)
+  assert "parakeet_make_smem_desc(" not in _trim_cuda_prelude(unused_src)
+
   cxx = os.environ.get("CXX", "c++")
   cpp = tmp_path / "desc_test.cpp"
   so = tmp_path / "desc_test.so"
-  helper = emit_wgmma_smem_desc_helper()
+  # Compile the exact production _CUDA_PRELUDE_MODERN_MMA section (without PARAKEET_CUDA_SIMULATE,
+  # so #ifndef PARAKEET_CUDA_SIMULATE is active and tests the exact production bit-packing body).
   cpp.write_text(
-    "#define PARAKEET_CUDA_SIMULATE 1\n"
     "#define __device__ static\n"
-    "#define __forceinline__ inline\n" + helper + '\nextern "C" unsigned long long test_make_desc('
+    "#define __forceinline__ inline\n"
+    + cuda_mod._CUDA_PRELUDE_MODERN_MMA
+    + '\nextern "C" unsigned long long test_make_desc('
     "unsigned int addr, unsigned int lbo, unsigned int sbo, unsigned int swiz, unsigned int ver, unsigned int boff) {\n"
     "  return parakeet_make_smem_desc(addr, lbo, sbo, swiz, ver, boff);\n"
     "}\n"
@@ -265,6 +285,7 @@ def test_cpp_parakeet_make_smem_desc_matches_python_reference(tmp_path):
     (0x4080, 128, 512, 2, 0, 2),
     (0x18F00, 16, 256, 3, 1, 5),
     (0x3FFF0, 16, 2048, 0, 1, 7),
+    (0x2000, 16, 1024, SMEM_DESC_SWIZZLE_128B_32B, 1, 3),
   ]
   for addr, lbo, sbo, swiz, ver, boff in cases:
     got = int(lib.test_make_desc(addr, lbo, sbo, swiz, ver, boff))
