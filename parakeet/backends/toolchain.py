@@ -642,6 +642,7 @@ def supports_simd_pragmas() -> bool:
 
 def _publish_file(tmp_path: Path, dst: Path) -> None:
   """Atomically publish ``tmp_path`` to ``dst`` without clobbering an existing immutable inode."""
+  dst.parent.mkdir(parents=True, exist_ok=True)
   try:
     os.link(tmp_path, dst)
   except FileExistsError:

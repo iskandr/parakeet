@@ -23,6 +23,9 @@ def _run_py(
   code: str, *, env_extra: dict[str, str] | None = None, cwd: Path | None = None
 ) -> subprocess.CompletedProcess:
   env = dict(os.environ)
+  # Strip contract/analysis verification flags that intentionally disable spec disk caching in CI.
+  env.pop("PARAKEET_VERIFY_CONTRACTS", None)
+  env.pop("PARAKEET_VERIFY_ANALYSIS", None)
   if env_extra:
     env.update(env_extra)
   return subprocess.run(
@@ -58,6 +61,30 @@ def test_prk1_envelope_roundtrip_and_corrupt_crc():
   # Schema mismatch
   with pytest.raises(spec_cache.CorruptCacheEntryError, match="schema"):
     spec_cache.decode_envelope(spec_cache.encode_envelope(payload, schema_ver=99))
+
+
+def test_order_guard_and_overlapping_dtype_serialization_roundtrip():
+  from parakeet.transforms.index_network import Network, OrderGuard
+
+  net = Network(factors=(frozenset({0, 1}), frozenset({1, 2})), output=frozenset({0, 2}), ordered=False, widths=(1, 1))
+  og = OrderGuard(net, (0, (1, 2)), ((0, 1), 2), (0, (1, 2)))
+  ser_og = spec_cache.serialize_order_guards([og])
+  assert ser_og is not None
+  rt_og = spec_cache.deserialize_order_guards(ser_og)
+  assert len(rt_og) == 1
+  assert rt_og[0].network == net
+  assert rt_og[0].dimensions == og.dimensions
+  assert rt_og[0].chosen == og.chosen
+
+  for dt in (
+    np.dtype({"names": ["val", "r"], "formats": ["f8", "u8"], "offsets": [0, 0], "itemsize": 9}),
+    np.dtype({"names": ["val", "r"], "formats": ["f8", "u8"], "offsets": [1, 1], "itemsize": 9}),
+    np.dtype({"names": ["vec", "x", "y"], "formats": [("f8", (2,)), "u8", "u8"], "offsets": [0, 0, 8], "itemsize": 17}),
+    np.dtype({"names": ["b", "a"], "formats": ["f4", "i8"], "offsets": [8, 0], "itemsize": 16}),
+  ):
+    ser_dt = spec_cache._serialize_dtype(dt)
+    rt_dt = spec_cache._deserialize_dtype(ser_dt)
+    assert rt_dt == dt and rt_dt.itemsize == dt.itemsize and rt_dt.fields == dt.fields
 
 
 def test_c_module_embedded_meta_disk_hit_and_lazy_introspection(tmp_path):

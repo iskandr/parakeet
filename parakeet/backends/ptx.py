@@ -7386,6 +7386,8 @@ def _emit_block_scatter_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
 
 def emit_ptx_entry_body(plan: KernelPlan, entry_name: str = "parakeet_kernel", arch: str = "sm_80") -> str | None:
   """Try to emit a tidied ``.visible .entry`` body for ``plan``; return ``None`` on fallback."""
+  if not isinstance(plan.loop, ir.ParLoop):
+    return None
   try:
     if plan.loop.column_reduce is not None:
       entry = _emit_column_reduce_entry(plan, entry_name, arch=arch)

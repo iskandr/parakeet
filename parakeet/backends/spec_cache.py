@@ -715,6 +715,8 @@ def fingerprint_jit_callable(
             "__firstlineno__",
             "__static_attributes__",
             "__annotations__",
+            "__annotate__",
+            "__annotate_func__",
             "__dataclass_fields__",
             "__dataclass_params__",
             "__match_args__",
@@ -1094,18 +1096,13 @@ def fingerprint_jit_callable(
 def _serialize_dtype(dt: np.dtype | None) -> Any:
   if dt is None:
     return None
-
-  # np.dtype.descr is a list of tuples; convert nested lists/tuples to pure marshal-safe tuples
-  def _freeze(x: Any) -> Any:
-    if isinstance(x, list):
-      return tuple(_freeze(i) for i in x)
-    if isinstance(x, tuple):
-      return tuple(_freeze(i) for i in x)
-    return x
-
-  if dt.names is None:
-    return ("s", dt.str)
-  return ("d", _freeze(dt.descr), bool(dt.isalignedstruct))
+  if dt.names is not None and dt.fields is not None:
+    fields_ser = tuple((str(name), _serialize_dtype(dt.fields[name][0]), int(dt.fields[name][1])) for name in dt.names)
+    return ("sd", fields_ser, int(dt.itemsize), bool(dt.isalignedstruct))
+  if dt.subdtype is not None:
+    base_dt, shape = dt.subdtype
+    return ("sub", _serialize_dtype(base_dt), tuple(int(x) for x in shape))
+  return ("s", dt.str)
 
 
 def _deserialize_dtype(raw: Any) -> np.dtype | None:
@@ -1114,8 +1111,21 @@ def _deserialize_dtype(raw: Any) -> np.dtype | None:
   kind = raw[0]
   if kind == "s":
     return np.dtype(raw[1])
+  if kind == "sub":
+    return np.dtype((_deserialize_dtype(raw[1]), tuple(int(x) for x in raw[2])))
+  if kind == "sd":
+    fields_raw, itemsize, aligned = raw[1], int(raw[2]), bool(raw[3])
+    return np.dtype(
+      {
+        "names": [str(n) for n, _, _ in fields_raw],
+        "formats": [_deserialize_dtype(fdt) for _, fdt, _ in fields_raw],
+        "offsets": [int(off) for _, _, off in fields_raw],
+        "itemsize": itemsize,
+      },
+      align=aligned,
+    )
   if kind == "d":
-    # Convert outer tuple back to list for np.dtype(descr)
+    # Legacy descr encoding fallback
     def _unfreeze(x: Any) -> Any:
       if isinstance(x, tuple):
         return tuple(_unfreeze(i) for i in x)
@@ -1582,7 +1592,7 @@ def serialize_order_guards(guards: Sequence[OrderGuard]) -> tuple | None:
   for g in guards:
     net = g.network
     factors = tuple(tuple(sorted(int(x) for x in f)) for f in net.factors)
-    outputs = tuple(sorted(int(x) for x in net.outputs))
+    output = tuple(sorted(int(x) for x in net.output))
     widths = tuple(int(w) for w in net.widths)
     dims = tuple(("i", int(d)) if isinstance(d, int) else ("t", int(d[0]), int(d[1])) for d in g.dimensions)
     try:
@@ -1590,17 +1600,17 @@ def serialize_order_guards(guards: Sequence[OrderGuard]) -> tuple | None:
       chosen = _freeze_tree(g.chosen)
     except TypeError:
       return None
-    out.append(((factors, outputs, bool(net.ordered), widths), dims, orig, chosen))
+    out.append(((factors, output, bool(net.ordered), widths), dims, orig, chosen))
   return tuple(out)
 
 
 def deserialize_order_guards(raw: tuple) -> tuple[OrderGuard, ...]:
   out: list[OrderGuard] = []
   for net_raw, dims_raw, orig, chosen in raw:
-    factors_raw, outputs_raw, ordered, widths_raw = net_raw
+    factors_raw, output_raw, ordered, widths_raw = net_raw
     net = Network(
       factors=tuple(frozenset(int(x) for x in f) for f in factors_raw),
-      outputs=frozenset(int(x) for x in outputs_raw),
+      output=frozenset(int(x) for x in output_raw),
       ordered=bool(ordered),
       widths=tuple(int(w) for w in widths_raw),
     )
@@ -1884,9 +1894,40 @@ class CachedArrayParam:
   shape: tuple = ()
 
 
+_CACHED_LOOP_PLAN_ATTRS: tuple[str, ...] = (
+  "shared_tile",
+  "monoidal_tile",
+  "warp_reduce",
+  "column_reduce",
+  "block_resident",
+  "chained_scan",
+  "block_reduce",
+  "block_filter",
+  "block_scatter",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedPlanMarker:
+  """Non-None placeholder indicating a GPU ParLoop plan attribute was present when cached."""
+
+  name: str
+
+
 @dataclass(frozen=True, slots=True)
 class CachedLoop:
   kind: str
+  heavy: bool = False
+  work: Any = None
+  shared_tile: Any = None
+  monoidal_tile: Any = None
+  warp_reduce: Any = None
+  column_reduce: Any = None
+  block_resident: Any = None
+  chained_scan: Any = None
+  block_reduce: Any = None
+  block_filter: Any = None
+  block_scatter: Any = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2063,6 +2104,10 @@ def encode_c_module_payload(
         continue
       if store is None:
         return None
+      # Keep deferred lazy GPU plans (e.g. defer_cublas WMMA fallback kernels) strictly lazy:
+      # never force-materialize source codegen just to populate the spec disk cache.
+      if not getattr(p, "has_source", True):
+        return None
       # Persist kernel source in DeviceBinaryStore so embedded metadata stays tiny.
       src_text = p.source
       src_sha = store.put_text(src_text, ext=".src")
@@ -2076,10 +2121,11 @@ def encode_c_module_payload(
       if not ok_ex:
         return None
       loop_kind = str(getattr(p.loop, "kind", "map"))
+      loop_plans = tuple(attr for attr in _CACHED_LOOP_PLAN_ATTRS if getattr(p.loop, attr, None) is not None)
       kernels_ser.append(
         (
           int(k.index),
-          (loop_kind, src_sha, fields_ser, scalars_ser, bufs_ser, errors_ser, extra_ser),
+          (loop_kind, src_sha, fields_ser, scalars_ser, bufs_ser, errors_ser, extra_ser, loop_plans),
         )
       )
 
@@ -2292,7 +2338,11 @@ def decode_c_module_payload(
       if store is None:
         raise CorruptCacheEntryError("GPU kernel metadata requires DeviceBinaryStore")
       has_device_kernels = True
-      loop_kind, src_sha, fields_raw, scalars_raw, bufs_raw, k_errs_raw, extra_raw = k_data
+      if len(k_data) >= 8:
+        loop_kind, src_sha, fields_raw, scalars_raw, bufs_raw, k_errs_raw, extra_raw, loop_plans_raw = k_data[:8]
+      else:
+        loop_kind, src_sha, fields_raw, scalars_raw, bufs_raw, k_errs_raw, extra_raw = k_data
+        loop_plans_raw = ()
       fields = [
         (str(fn), str(fk), None if ft is None else ScalarType(str(ft[0]), bool(ft[1]))) for fn, fk, ft in fields_raw
       ]
@@ -2330,7 +2380,10 @@ def decode_c_module_payload(
       arg_fields = [("total", ctypes.c_int64), ("csize", ctypes.c_int64)]
       arg_fields += [(v.name, ctype_of(v.type)) for v in scalars]
 
-      loop_stub = CachedLoop(str(loop_kind))
+      loop_kw = {
+        str(attr): _CachedPlanMarker(str(attr)) for attr in loop_plans_raw if str(attr) in _CACHED_LOOP_PLAN_ATTRS
+      }
+      loop_stub = CachedLoop(str(loop_kind), **loop_kw)
       plan = KernelPlan(
         loop=loop_stub,  # type: ignore[arg-type]
         source=None,  # type: ignore[arg-type]
