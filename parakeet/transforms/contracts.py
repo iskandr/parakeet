@@ -151,6 +151,13 @@ IR_PASS_CONTRACTS: dict[str, PassContract] = {
     may_mutate_dim_guards=True,
     description="Simplify index arithmetic, Euclidean divmod, size-1 dims, and hoist/elide redundant checks.",
   ),
+  "boundary peeling": PassContract(
+    name="boundary peeling",
+    stage="ir",
+    preserves_check_exc_types=False,
+    may_mutate_dim_guards=True,
+    description="Peel lightweight frontier Map skins or inline cancelling CallSub boundaries via BoundaryProfile.",
+  ),
   "pointwise recurrence interchange": PassContract(
     name="pointwise recurrence interchange",
     stage="ir",
@@ -1110,20 +1117,29 @@ class _IRAbstractInterpreter:
           if isinstance(ob, ir.Var) and isinstance(ob.type, BufType):
             self._mark_write(ob.uid)
       elif isinstance(s, ir.CallSub):
-        for a in s.args:
-          self._scan_expr(a, env, nz)
-          if isinstance(a, ir.Var) and isinstance(a.type, BufType):
-            self._mark_write(a.uid)
+        sub_fn = None
+        sub_state = None
         if 0 <= s.sub_idx < len(self.fn.subfunctions):
+          sub_fn = self.fn.subfunctions[s.sub_idx]
           sub_state = self._sub_cache.get(s.sub_idx)
           if sub_state is None:
-            sub_state = abstract_interpret_ir(self.fn.subfunctions[s.sub_idx])
+            sub_state = abstract_interpret_ir(sub_fn)
             self._sub_cache[s.sub_idx] = sub_state
           for name, cnt in sub_state.impure_calls:
             self.impure_calls[name] += cnt
           for name, cnt in sub_state.library_calls:
             self.library_calls[name] += cnt
           self.check_exc_types.update(sub_state.check_exc_types)
+        for pi, a in enumerate(s.args):
+          self._scan_expr(a, env, nz)
+          if isinstance(a, ir.Var) and isinstance(a.type, BufType):
+            if sub_fn is not None and sub_state is not None and pi < len(sub_fn.params):
+              sp = sub_fn.params[pi]
+              sp_uid = sp.buf.uid if isinstance(sp, ir.ArrayParam) else sp.uid
+              if sp_uid in sub_state.written_params:
+                self._mark_write(a.uid)
+            else:
+              self._mark_write(a.uid)
         for ov in s.outs:
           if isinstance(ov.type, BufType):
             self.parent[ov.uid] = ov.uid

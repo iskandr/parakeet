@@ -495,13 +495,7 @@ def _inline_unary_load_expr(
   return out_expr, x_var_holder[0]
 
 
-def _infer_map_homomorphisms(val: ir.Expr, local_defs: dict[int, ir.Expr]) -> tuple[tuple[str, str], ...]:
-  """Infer monoid homomorphism pairs ``(in_op, out_op)`` for a unary map expression via general IR analysis."""
-  extracted = _inline_unary_load_expr(val, local_defs)
-  if extracted is None:
-    return ()
-  expr_in_x, x_var = extracted
-  # Identity map `x` has no non-trivial cross-monoid cancellation.
+def _probe_unary_expr_homomorphisms(expr_in_x: ir.Expr, x_var: ir.Var) -> tuple[tuple[str, str], ...]:
   if isinstance(expr_in_x, ir.Var) and expr_in_x.uid == x_var.uid:
     return ()
   key = _canonical_unary_expr_key(expr_in_x, x_var.uid)
@@ -512,6 +506,39 @@ def _infer_map_homomorphisms(val: ir.Expr, local_defs: dict[int, ir.Expr]) -> tu
   if key is not None:
     _UNARY_HOM_CACHE[key] = pairs
   return pairs
+
+
+def _infer_map_homomorphisms(val: ir.Expr, local_defs: dict[int, ir.Expr]) -> tuple[tuple[str, str], ...]:
+  """Infer monoid homomorphism pairs ``(in_op, out_op)`` for a map expression via general IR analysis."""
+  extracted = _inline_unary_load_expr(val, local_defs)
+  if extracted is not None:
+    expr_in_x, x_var = extracted
+    return _probe_unary_expr_homomorphisms(expr_in_x, x_var)
+  # Multi-load expression (e.g. `log(a) + log(b)`): probe direct unary wrappers around Load nodes.
+  found: set[tuple[str, str]] = set()
+
+  def _resolve(e: ir.Expr, seen: frozenset[int] = frozenset()) -> ir.Expr:
+    while isinstance(e, ir.Var) and e.uid in local_defs and e.uid not in seen:
+      seen = seen | {e.uid}
+      e = local_defs[e.uid]
+    return e
+
+  def _scan(e: ir.Expr, seen: frozenset[int] = frozenset()) -> None:
+    e = _resolve(e, seen)
+    if isinstance(e, ir.Prim):
+      if len(e.args) == 1:
+        inner = _resolve(e.args[0], seen)
+        if isinstance(inner, ir.Load):
+          xv = ir.Var("hx", inner.type)
+          found.update(_probe_unary_expr_homomorphisms(ir.Prim(e.op, (xv,), e.type), xv))
+          return
+      for a in e.args:
+        _scan(a, seen)
+    elif isinstance(e, ir.Cast):
+      _scan(e.arg, seen)
+
+  _scan(val)
+  return tuple(sorted(found))
 
 
 # ---------------------------------------------------------------------------
@@ -2142,15 +2169,24 @@ def _find_exit_map_homomorphisms(sub_fn: ir.Function, out_uid: int) -> tuple[tup
   for s in reversed(sub_fn.body):
     if isinstance(s, ir.IndexMap) and not s.ordered:
       reds = [t for t in s.body if isinstance(t, ir.IndexReduce)]
-      if reds:
-        continue
       local_defs = {t.var.uid: t.value for t in s.body if isinstance(t, ir.Assign)}
       for st in s.body:
         if isinstance(st, ir.Store) and isinstance(st.buf, ir.Var) and st.buf.uid == out_uid:
           val = st.value
           while isinstance(val, ir.Var) and val.uid in local_defs:
             val = local_defs[val.uid]
-          return _infer_map_homomorphisms(val, local_defs)
+          if not reds:
+            return _infer_map_homomorphisms(val, local_defs)
+          # Fused epilogue after IndexReduce (e.g. `exp(x @ w)`): probe unary wrapper around fold result var!
+          red_res_vars = {f.result.uid: f.result for r in reds for f in r.folds}
+          if isinstance(val, ir.Prim) and len(val.args) == 1:
+            inner = val.args[0]
+            while isinstance(inner, ir.Var) and inner.uid in local_defs:
+              inner = local_defs[inner.uid]
+            if isinstance(inner, ir.Var) and inner.uid in red_res_vars:
+              xv = ir.Var("hx", inner.type)
+              return _probe_unary_expr_homomorphisms(ir.Prim(val.op, (xv,), val.type), xv)
+          return ()
   return ()
 
 

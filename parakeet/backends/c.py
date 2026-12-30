@@ -325,6 +325,7 @@ class HostEmitter(CFamilyEmitter):
       device.parloop_distinct = self._parloop_distinct
       device.tracked_aliased_bufs = self._tracked_aliased_bufs
     self.functions: list[str] = []
+    self.sub_decls: list[str] = []
     self.sub_functions: list[str] = []
     self.uses_gemm = False
     self.uses_linalg = False
@@ -3011,15 +3012,6 @@ class HostEmitter(CFamilyEmitter):
 
       tail: list[str] = []
       tail.append(f"  if (PARAKEET_UNLIKELY(rt->err_code)) goto {self.fail_label};")
-      for k, r in enumerate(sub.results):
-        assert isinstance(r, ir.Var)
-        tail.append(f"  *parakeet_out_{k} = {r.name};")
-      self.release_many(sub.scope.owned, tail, "  ")
-      tail.append("  return 0;")
-      tail.append(f"{self.fail_label}:")
-      fail_owned = list(owned_vars(sub.body, sub.scope))
-      released_uids = {v.uid for v in fail_owned}
-      # Release locally allocated escaping BufType results on error (caller never receives them).
       local_alloc_uids: set[int] = set()
       for st in ir.walk_stmts(sub.body):
         if isinstance(st, ir.Alloc) and not st.stack:
@@ -3028,6 +3020,22 @@ class HostEmitter(CFamilyEmitter):
           for ov in st.outs:
             if isinstance(ov.type, BufType):
               local_alloc_uids.add(ov.uid)
+      owned_uids = {v.uid for v in sub.scope.owned}
+      transferred_uids: set[int] = set()
+      for k, r in enumerate(sub.results):
+        assert isinstance(r, ir.Var)
+        if isinstance(r.type, BufType):
+          if r.uid in local_alloc_uids and r.uid not in owned_uids and r.uid not in transferred_uids:
+            transferred_uids.add(r.uid)
+          else:
+            tail.append(f"  if ({r.name}) parakeet_incref({r.name});")
+        tail.append(f"  *parakeet_out_{k} = {r.name};")
+      self.release_many(sub.scope.owned, tail, "  ")
+      tail.append("  return 0;")
+      tail.append(f"{self.fail_label}:")
+      fail_owned = list(owned_vars(sub.body, sub.scope))
+      released_uids = {v.uid for v in fail_owned}
+      # Release locally allocated escaping BufType results on error (caller never receives them).
       for r in sub.results:
         if (
           isinstance(r, ir.Var)
@@ -3040,14 +3048,16 @@ class HostEmitter(CFamilyEmitter):
       self.release_many(fail_owned, tail, "  ")
       tail.append("  return 1;")
 
+      fn_sig = f"static int32_t parakeet_sub_{sub_idx}({', '.join(sig_params)})"
       fn_src = [
-        f"static int32_t parakeet_sub_{sub_idx}({', '.join(sig_params)}) {{",
+        f"{fn_sig} {{",
         "  (void)parakeet_slot_base;",
         *head,
         *body,
         *tail,
         "}",
       ]
+      self.sub_decls.append(f"{fn_sig};")
       self.sub_functions.append("\n".join(fn_src))
     finally:
       self.fail_label = saved_fail
@@ -3394,7 +3404,7 @@ class HostEmitter(CFamilyEmitter):
       finish_fn.append("}")
 
     loc = fn.loc.short() if fn.loc else fn.name
-    entry = [*self.sub_functions, *head, *body, *tail, *finish_fn, ""]
+    entry = [*self.sub_decls, *self.sub_functions, *head, *body, *tail, *finish_fn, ""]
     entry_has_loops = main_has_loops or any(_entry_has_cpu_loops(sub.body, self.loop_info) for sub in fn.subfunctions)
     self.has_host_loops = entry_has_loops or any(k.device is None for k in self.kernels)
     # Split CPU modules into a cold (-O0) or hot (-O3) entry/subfunction unit plus

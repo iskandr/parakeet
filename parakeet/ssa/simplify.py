@@ -1282,6 +1282,19 @@ def ssa_algebraic_simplify(
 ) -> ssa.Function:
   """Run Value-Level SSA fusion, algebraic reassociation, rematerialization, and DCE in place."""
   any_changed = False
+  for sub in fn.subfunctions:
+    if isinstance(sub, ssa.Function):
+      ssa_algebraic_simplify(
+        sub,
+        fuse_filters=fuse_filters,
+        rematerialize_maps=rematerialize_maps,
+        fuse_vertical=fuse_vertical,
+        fuse_siblings=fuse_siblings,
+        algebraic_reassociate=algebraic_reassociate,
+        fast_math=fast_math,
+      )
+      if getattr(sub, "_simplify_changed", False):
+        any_changed = True
   while True:
     c_scat = _rewrite_identity_scatter_to_map(fn.body, fast_math=fast_math)
     use_counts = count_ssa_uses(fn)

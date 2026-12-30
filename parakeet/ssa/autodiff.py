@@ -1264,6 +1264,17 @@ def _clone_ssa_stmt(
     str_es = None if s.strides is None else tuple(subst_ssa_expr(se, vm, sm) for se in s.strides)
     return ssa.BridgeToBuf(t_e, buf_e, offset=off_e, strides=str_es, define_buf=s.define_buf)
 
+  if isinstance(s, ssa.CallSub):
+    new_args = tuple(subst_ssa_expr(a, vm, sm) for a in s.args)
+    new_outs_list: list[ssa.Val | None] = [None] * len(s.outs)
+    for k, o in enumerate(s.outs):
+      if o.is_scalar:
+        new_outs_list[k] = _fresh_val(o)
+    for k, o in enumerate(s.outs):
+      if new_outs_list[k] is None:
+        new_outs_list[k] = _fresh_val(o)
+    return ssa.CallSub(sub_idx=s.sub_idx, args=new_args, outs=tuple(new_outs_list), slot_base=s.slot_base, ir_outs=())  # type: ignore[arg-type]
+
   if isinstance(s, ssa.LegacyStmt):
     return ssa.LegacyStmt(_subst_legacy_ir_stmt(s.stmt, vm, sm))
 
@@ -2572,6 +2583,7 @@ def pre_ad_simplify_ssa(fn: ssa.Function) -> ssa.Function:
      into 1-pass associative ``online_lse`` (enabling zero-``O(T^2)`` saved residuals in ``ssa_vjp``).
   """
   fn = _normalize_ssa_for_ad(fn)
+  simplified_subs = [pre_ad_simplify_ssa(sub) if isinstance(sub, ssa.Function) else sub for sub in fn.subfunctions]
   result_uids = {r.uid for r in fn.results if isinstance(r, ssa.Val)}
   fused_body = _pre_simplify_ssa_block(list(fn.body), result_uids)
   return ssa.Function(
@@ -2584,7 +2596,7 @@ def pre_ad_simplify_ssa(fn: ssa.Function) -> ssa.Function:
     dim_samples=dict(fn.dim_samples),
     order_guards=list(fn.order_guards),
     dim_guards=set(fn.dim_guards),
-    subfunctions=list(fn.subfunctions),
+    subfunctions=simplified_subs,
     param_layouts=dict(fn.param_layouts),
   )
 
@@ -3312,6 +3324,9 @@ class _JVPBuilder:
     self.tang_var: dict[int, ir.Expr] = {}
     self.params: list[ssa.Val | ir.Var | ir.ArrayParam] = []
     self.tangent_params: list[ssa.Val] = []
+    self.out_subfunctions: list[ir.Function | ssa.Function] = []
+    self._jvp_sub_cache: dict[tuple[int, tuple[int, ...]], int] = {}
+    self._inert_sub_cache: dict[int, int] = {}
 
   def _lookup_ssa(self, v: ssa.Val) -> ir.Expr | None:
     return self.tang_ssa.get(v.uid)
@@ -3465,6 +3480,10 @@ class _JVPBuilder:
       self._jvp_custom_ad(s, out)
       return
 
+    if isinstance(s, ssa.CallSub):
+      self._jvp_callsub(s, out)
+      return
+
     if isinstance(s, ssa.ForRange):
       self._jvp_for_range(s, out)
       return
@@ -3474,6 +3493,97 @@ class _JVPBuilder:
       return
 
     raise UnsupportedError(f"ssa_jvp does not support {type(s).__name__}")
+
+  def _append_sub_with_nested(self, sub: ssa.Function) -> int:
+    """Append ``sub`` (and any nested modular subfunctions it calls) into ``self.out_subfunctions``."""
+    if not sub.subfunctions:
+      idx = len(self.out_subfunctions)
+      self.out_subfunctions.append(sub)
+      return idx
+    nested_map: dict[int, int] = {}
+    for ni, nsub in enumerate(sub.subfunctions):
+      if isinstance(nsub, ssa.Function):
+        nested_map[ni] = self._append_sub_with_nested(nsub)
+      else:
+        nested_map[ni] = len(self.out_subfunctions)
+        self.out_subfunctions.append(nsub)
+    for st in walk_ssa_stmts(sub.body):
+      if isinstance(st, ssa.CallSub):
+        st.sub_idx = nested_map[st.sub_idx]
+    sub.subfunctions = []
+    idx = len(self.out_subfunctions)
+    self.out_subfunctions.append(sub)
+    return idx
+
+  def _jvp_callsub(self, s: ssa.CallSub, out: list[ssa.Stmt]) -> None:
+    """Differentiate a modular ``ssa.CallSub`` ONCE per ``(sub_idx, active_wrt_mask)``."""
+    if not (0 <= s.sub_idx < len(self.fn.subfunctions)):
+      raise UnsupportedError(f"ssa_jvp: invalid CallSub index {s.sub_idx}")
+    sub_fn = self.fn.subfunctions[s.sub_idx]
+    if not isinstance(sub_fn, ssa.Function):
+      raise UnsupportedError("ssa_jvp does not support non-SSA CallSub")
+
+    tang_args: list[ssa.Val | None] = []
+    wrt_sub: list[int] = []
+    for pi, (p, a) in enumerate(zip(sub_fn.params, s.args)):
+      if not (isinstance(p, ssa.Val) and _is_float_val(p)):
+        tang_args.append(None)
+        continue
+      if isinstance(a, ssa.Val) and a.is_tensor:
+        dt = self.tang_ssa.get(a.uid)
+        if dt is not None:
+          tang_args.append(dt)
+          wrt_sub.append(pi)
+        else:
+          tang_args.append(None)
+      else:
+        dt_e = self._push_expr(a, out)
+        if dt_e is not None:
+          if isinstance(dt_e, ssa.Val):
+            dt_v = dt_e
+          else:
+            dt_v = ssa.Val(f"dt_{p.name}", p.dtype)
+            out.append(ssa.Const(dt_v, _cast_scalar(dt_e, p.dtype)))
+          tang_args.append(dt_v)
+          wrt_sub.append(pi)
+        else:
+          tang_args.append(None)
+
+    wrt_key = tuple(wrt_sub)
+    if not wrt_key:
+      # No active tangent inputs: keep primal CallSub targeting a cloned/registered copy of sub_fn.
+      if s.sub_idx not in self._inert_sub_cache:
+        self._inert_sub_cache[s.sub_idx] = self._append_sub_with_nested(sub_fn)
+      out.append(ssa.CallSub(self._inert_sub_cache[s.sub_idx], s.args, s.outs, s.slot_base))
+      return
+
+    cache_key = (s.sub_idx, wrt_key)
+    jvp_sub_idx = self._jvp_sub_cache.get(cache_key)
+    if jvp_sub_idx is None:
+      sub_jvp = ssa_jvp(sub_fn, wrt=wrt_key, name=f"{sub_fn.name}_jvp")
+      # Ensure every result of sub_jvp is a ssa.Val
+      fixed_results: list[ssa.Val] = []
+      for rk, r in enumerate(sub_jvp.results):
+        if isinstance(r, ssa.Val):
+          fixed_results.append(r)
+        elif isinstance(r, ir.Expr):
+          rv = ssa.Val(f"jr{rk}", r.type.strong)
+          sub_jvp.body.append(ssa.Const(rv, r))
+          fixed_results.append(rv)
+        else:
+          raise UnsupportedError(f"ssa_jvp CallSub result type {type(r).__name__}")
+      sub_jvp.results = fixed_results  # type: ignore[assignment]
+      jvp_sub_idx = self._append_sub_with_nested(sub_jvp)
+      self._jvp_sub_cache[cache_key] = jvp_sub_idx
+
+    jvp_call_args = (*s.args, *(tang_args[i] for i in wrt_key))
+    out_tang_vals: list[ssa.Val] = []
+    for o in s.outs:
+      dt_o = ssa.Val(f"d_{o.name}", o.ty)
+      out_tang_vals.append(dt_o)
+      if _is_float_val(o):
+        self.tang_ssa[o.uid] = dt_o
+    out.append(ssa.CallSub(jvp_sub_idx, jvp_call_args, (*s.outs, *out_tang_vals), s.slot_base))  # type: ignore[arg-type]
 
   def _jvp_custom_ad(self, s: ssa.CustomAD, out: list[ssa.Stmt]) -> None:
     if not any(_is_float_val(o) for o in (*s.outputs, *s.residuals)):
@@ -4596,19 +4706,24 @@ class _JVPBuilder:
     # Clone the primal function body so original ssa.Function is never mutated
     vm: dict[int, ir.Expr] = {}
     sm: dict[int, ir.Expr] = {}
-    # Two-pass param clone: clone ir.Var shape/scalar params FIRST so ssa.Val TensorTypes
-    # declared before their shape params receive the cloned ir.Var dims!
+    # Two-pass param clone: clone ir.Var and scalar ssa.Val shape/scalar params FIRST so
+    # tensor ssa.Val TensorTypes declared before their shape params receive the cloned dims!
     for p in self.fn.params:
       if isinstance(p, ir.Var):
         vm[p.uid] = ir.Var(p.name, p.type)
+      elif isinstance(p, ssa.Val) and p.is_scalar:
+        sm[p.uid] = ssa.Val(p.name, p.ty)
     primal_params: list[ssa.Val | ir.Var | ir.ArrayParam] = []
     for p in self.fn.params:
       if isinstance(p, ir.Var):
         primal_params.append(vm[p.uid])  # type: ignore[arg-type]
       elif isinstance(p, ssa.Val):
-        nv_ssa = ssa.Val(p.name, _clone_ssa_ty(p.ty, vm, sm))
-        sm[p.uid] = nv_ssa
-        primal_params.append(nv_ssa)
+        if p.is_scalar:
+          primal_params.append(sm[p.uid])  # type: ignore[arg-type]
+        else:
+          nv_ssa = ssa.Val(p.name, _clone_ssa_ty(p.ty, vm, sm))
+          sm[p.uid] = nv_ssa
+          primal_params.append(nv_ssa)
       else:
         primal_params.append(p)
 
@@ -4663,7 +4778,7 @@ class _JVPBuilder:
       dim_samples=dict(self.fn.dim_samples),
       order_guards=list(self.fn.order_guards),
       dim_guards=set(self.fn.dim_guards),
-      subfunctions=list(self.fn.subfunctions),
+      subfunctions=list(self.out_subfunctions) if self.out_subfunctions else list(self.fn.subfunctions),
       param_layouts=jvp_layouts,
     )
     jvp_fn._ssa_ad_meta = {
@@ -4875,6 +4990,13 @@ class _VJPBuilder:
     self._attn_o_stmt_uids: dict[int, int] = {}
     self._attn_saved_gO: dict[int, ir.Expr | None] = {}
     self._skip_vjp_stmt_ids: set[int] = set()
+    # Modular CallSub AD state: differentiates each unique (sub_idx, wrt_sub_indices) ONCE!
+    self.out_subfunctions: list[ir.Function | ssa.Function] = []
+    self._vjp_sub_cache: dict[tuple[int, tuple[int, ...]], tuple] = {}
+    self._inert_sub_cache: dict[int, int] = {}
+    self._callsub_loc: dict[int, tuple[list[ssa.Stmt], int]] = {}
+    self._callsub_rewritten_ids: set[int] = set()
+    self._active_uids: set[int] = set()
 
   def _dim_find(self, k: tuple) -> tuple:
     while self._dim_parent.get(k, k) != k:
@@ -6056,6 +6178,10 @@ class _VJPBuilder:
       self._vjp_custom_ad(s)
       return
 
+    if isinstance(s, ssa.CallSub):
+      self._vjp_callsub(s)
+      return
+
     if isinstance(s, ssa.ForRange):
       self._vjp_for_range(s)
       return
@@ -6065,6 +6191,513 @@ class _VJPBuilder:
       return
 
     raise UnsupportedError(f"ssa_vjp does not support {type(s).__name__}")
+
+  def _register_callsub_locs(self, block: list[ssa.Stmt]) -> None:
+    """Record ``(owning_block, index)`` for every ``ssa.CallSub`` in ``block`` and nested blocks."""
+    for pos, st in enumerate(block):
+      if isinstance(st, ssa.CallSub):
+        self._callsub_loc[id(st)] = (block, pos)
+      elif isinstance(st, ssa.If):
+        self._register_callsub_locs(st.then)
+        self._register_callsub_locs(st.orelse)
+      elif isinstance(st, (ssa.ForRange, ssa.While, ssa.Checkpoint)):
+        self._register_callsub_locs(st.body)
+        if isinstance(st, ssa.While):
+          self._register_callsub_locs(st.cond_body)
+      elif isinstance(st, ssa.CustomAD):
+        self._register_callsub_locs(st.primal_body)
+
+  def _remap_inert_callsubs(self, block: list[ssa.Stmt]) -> None:
+    """Remap any un-differentiated ``ssa.CallSub`` in ``block`` (and nested blocks) to ``out_subfunctions``."""
+    for pos, st in enumerate(block):
+      if isinstance(st, ssa.CallSub):
+        if id(st) in self._callsub_rewritten_ids:
+          continue
+        orig_idx = st.sub_idx
+        if orig_idx not in self._inert_sub_cache:
+          orig_sub = self.fn.subfunctions[orig_idx]
+          if isinstance(orig_sub, ssa.Function):
+            self._inert_sub_cache[orig_idx] = self._append_sub_with_nested(orig_sub)
+          else:
+            self._inert_sub_cache[orig_idx] = len(self.out_subfunctions)
+            self.out_subfunctions.append(orig_sub)
+        remapped = ssa.CallSub(self._inert_sub_cache[orig_idx], st.args, st.outs, st.slot_base)
+        self._callsub_rewritten_ids.add(id(remapped))
+        block[pos] = remapped
+      elif isinstance(st, ssa.If):
+        self._remap_inert_callsubs(st.then)
+        self._remap_inert_callsubs(st.orelse)
+      elif isinstance(st, (ssa.ForRange, ssa.While, ssa.Checkpoint)):
+        self._remap_inert_callsubs(st.body)
+        if isinstance(st, ssa.While):
+          self._remap_inert_callsubs(st.cond_body)
+      elif isinstance(st, ssa.CustomAD):
+        self._remap_inert_callsubs(st.primal_body)
+
+  def _append_sub_with_nested(self, sub: ssa.Function) -> int:
+    """Append ``sub`` (and any nested modular subfunctions it calls) into ``self.out_subfunctions``."""
+    if not sub.subfunctions:
+      idx = len(self.out_subfunctions)
+      self.out_subfunctions.append(sub)
+      return idx
+    nested_map: dict[int, int] = {}
+    for ni, nsub in enumerate(sub.subfunctions):
+      if isinstance(nsub, ssa.Function):
+        nested_map[ni] = self._append_sub_with_nested(nsub)
+      else:
+        nested_map[ni] = len(self.out_subfunctions)
+        self.out_subfunctions.append(nsub)
+    for st in walk_ssa_stmts(sub.body):
+      if isinstance(st, ssa.CallSub):
+        st.sub_idx = nested_map[st.sub_idx]
+    sub.subfunctions = []
+    idx = len(self.out_subfunctions)
+    self.out_subfunctions.append(sub)
+    return idx
+
+  def _build_modular_vjp_pair(self, sub_idx: int, wrt_sub: tuple[int, ...]) -> tuple:
+    """Differentiate ``self.fn.subfunctions[sub_idx]`` ONCE into ``(sub_fwd, sub_vjp)``.
+
+    ``sub_fwd`` returns ``(*primal_results, *minimal_saved_intermediates)``.
+    ``sub_vjp`` takes ``(zero-copy param/primal residuals, saved intermediates, float out cotangents)``
+    with all scalar parameters ordered before tensor parameters so every tensor shape/layout is in scope,
+    and returns the ``len(wrt_sub)`` input cotangents.
+    """
+    sub_fn = self.fn.subfunctions[sub_idx]
+    assert isinstance(sub_fn, ssa.Function)
+    raw_vjp = ssa_vjp(
+      sub_fn,
+      wrt=wrt_sub,
+      rematerialize=self.rematerialize,
+      return_primals=True,
+      name=f"{sub_fn.name}_vjp",
+    )
+    n_in = len(sub_fn.params)
+    n_out = len(sub_fn.results)
+    primal_params = list(raw_vjp.params[:n_in])
+    cot_params = list(raw_vjp.params[n_in:])
+    n_fwd = int((getattr(raw_vjp, "_ssa_ad_meta", None) or {}).get("n_fwd_stmts", 0))
+    fwd_stmts = list(raw_vjp.body[:n_fwd])
+    bwd_stmts = list(raw_vjp.body[n_fwd:])
+    primal_results = list(raw_vjp.results[:n_out])
+    grad_results = list(raw_vjp.results[n_out:])
+
+    # Ensure every primal and gradient result is a clean ssa.Val
+    for k, r in enumerate(primal_results):
+      if not isinstance(r, ssa.Val):
+        assert isinstance(r, ir.Expr)
+        rv = ssa.Val(f"pr{k}", r.type.strong)
+        fwd_stmts.append(ssa.Const(rv, r))
+        primal_results[k] = rv
+    for k, g in enumerate(grad_results):
+      if not isinstance(g, ssa.Val):
+        assert isinstance(g, ir.Expr)
+        gv = ssa.Val(f"gr{k}", g.type.strong)
+        bwd_stmts.append(ssa.Const(gv, g))
+        grad_results[k] = gv
+
+    # Identify all forward ssa.Vals defined in primal_params or fwd_stmts
+    fwd_val_by_uid: dict[int, ssa.Val] = {}
+    for p in primal_params:
+      if isinstance(p, ssa.Val):
+        fwd_val_by_uid[p.uid] = p
+    fwd_def_order: list[ssa.Val] = []
+    seen_fwd_def: set[int] = set(fwd_val_by_uid.keys())
+    for st in fwd_stmts:
+      for sub_st in walk_ssa_stmts([st]):
+        for dv in ssa_stmt_defs(sub_st):
+          fwd_val_by_uid[dv.uid] = dv
+          if dv.uid not in seen_fwd_def:
+            seen_fwd_def.add(dv.uid)
+            fwd_def_order.append(dv)
+
+    # Active float cotangents accepted by sub_vjp
+    active_cot_out_indices = [k for k, r in enumerate(sub_fn.results) if isinstance(r, ssa.Val) and _is_float_val(r)]
+
+    # Collect transitive closure of all forward ssa.Val uids needed by bwd_stmts / grad_results / cot_params
+    needed_uids: set[int] = set()
+
+    def _add_expr_uids(e: ir.Expr) -> None:
+      for n in walk_ssa_expr(e):
+        if isinstance(n, ssa.Val):
+          needed_uids.add(n.uid)
+
+    for st in bwd_stmts:
+      for sub_st in walk_ssa_stmts([st]):
+        for e in ssa_stmt_reads(sub_st):
+          _add_expr_uids(e)
+        for dv in ssa_stmt_defs(sub_st):
+          if isinstance(dv.ty, TensorType):
+            for d in dv.ty.shape:
+              _add_expr_uids(d)
+    for g in grad_results:
+      _add_expr_uids(g)
+      if isinstance(g, ssa.Val) and isinstance(g.ty, TensorType):
+        for d in g.ty.shape:
+          _add_expr_uids(d)
+    for k in active_cot_out_indices:
+      cp = cot_params[k]
+      if isinstance(cp, ssa.Val) and isinstance(cp.ty, TensorType):
+        for d in cp.ty.shape:
+          _add_expr_uids(d)
+
+    # Identify top-level pure scalar shape/index ssa.Const definitions in fwd_stmts so cheap
+    # symbolic shape derivations (e.g. `dim = x_d0 * x_d1`, `head_dim = x_d2 // n_head`) stay
+    # algebraically transparent inside sub_vjp instead of arriving as opaque saved parameters
+    # (which would otherwise block bijective scatter promotion & dead-zero-alloc elision!).
+    def _is_pure_scalar_shape_expr(e: ir.Expr) -> bool:
+      n_nodes = 0
+      for node in walk_ssa_expr(e):
+        n_nodes += 1
+        if n_nodes > 16 or isinstance(node, (TensorGet, ir.Load, ir.RtCall)):
+          return False
+      return True
+
+    param_uid_to_idx = {p.uid: i for i, p in enumerate(primal_params) if isinstance(p, ssa.Val)}
+    primal_out_uid_to_idx = {r.uid: i for i, r in enumerate(primal_results) if isinstance(r, ssa.Val)}
+
+    pure_scalar_consts: dict[int, ssa.Const] = {}
+    pure_scalar_order: list[ssa.Const] = []
+    for st in fwd_stmts:
+      if isinstance(st, ssa.Const) and st.result.is_scalar and _is_pure_scalar_shape_expr(st.value):
+        pure_scalar_consts[st.result.uid] = st
+        pure_scalar_order.append(st)
+
+    remat_scalar_uids: set[int] = set()
+    base_avail_uids = set(param_uid_to_idx.keys()) | set(primal_out_uid_to_idx.keys())
+    while True:
+      added_remat = False
+      for st in pure_scalar_order:
+        uid = st.result.uid
+        if uid in remat_scalar_uids or uid in base_avail_uids:
+          continue
+        deps = {n.uid for n in walk_ssa_expr(st.value) if isinstance(n, ssa.Val)}
+        if deps <= (base_avail_uids | remat_scalar_uids):
+          remat_scalar_uids.add(uid)
+          added_remat = True
+      if not added_remat:
+        break
+
+    # Transitive shape + param_layout + rematerializable scalar closure over needed forward values
+    while True:
+      before = len(needed_uids)
+      for u in list(needed_uids):
+        if u in remat_scalar_uids:
+          _add_expr_uids(pure_scalar_consts[u].value)
+        fv = fwd_val_by_uid.get(u)
+        if fv is None:
+          continue
+        if isinstance(fv.ty, TensorType):
+          for d in fv.ty.shape:
+            _add_expr_uids(d)
+        if u in raw_vjp.param_layouts:
+          off_e, str_es = raw_vjp.param_layouts[u]
+          _add_expr_uids(off_e)
+          for se in str_es:
+            _add_expr_uids(se)
+      if len(needed_uids) == before:
+        break
+
+    needed_fwd = needed_uids & set(fwd_val_by_uid.keys())
+
+    # Only inline pure scalar shape defs whose expanded expression stays compact (<= 24 AST nodes).
+    def _expr_size(e: ir.Expr) -> int:
+      return sum(1 for _ in walk_ssa_expr(e))
+
+    res_param_indices = [i for i, p in enumerate(primal_params) if isinstance(p, ssa.Val) and p.uid in needed_fwd]
+    res_out_indices = [
+      i
+      for i, r in enumerate(primal_results)
+      if isinstance(r, ssa.Val) and r.uid in needed_fwd and r.uid not in param_uid_to_idx
+    ]
+    # Tentatively expand remat_scalar_uids to drop any oversized expression back into saved residuals.
+    remat_probe_env: dict[int, ir.Expr] = {p.uid: p for p in primal_params if isinstance(p, ssa.Val)}
+    for r in primal_results:
+      if isinstance(r, ssa.Val):
+        remat_probe_env.setdefault(r.uid, r)
+    kept_remat_uids: set[int] = set()
+    for st in pure_scalar_order:
+      u = st.result.uid
+      if u not in remat_scalar_uids or u not in needed_fwd:
+        continue
+      expanded = subst_ssa_expr(st.value, {}, remat_probe_env)
+      if _expr_size(expanded) <= 24:
+        remat_probe_env[u] = expanded
+        kept_remat_uids.add(u)
+      else:
+        remat_probe_env[u] = st.result
+
+    raw_saved = [
+      v
+      for v in fwd_def_order
+      if v.uid in needed_fwd
+      and v.uid not in param_uid_to_idx
+      and v.uid not in primal_out_uid_to_idx
+      and v.uid not in kept_remat_uids
+    ]
+    # Order saved residuals with scalars BEFORE tensors so dynamic shape dims precede tensors!
+    res_saved_vals = [v for v in raw_saved if v.is_scalar] + [v for v in raw_saved if not v.is_scalar]
+
+    # Build sub_fwd: returns (*primal_results, *res_saved_vals)
+    sub_fwd = ssa.Function(
+      name=f"{sub_fn.name}_fwd",
+      params=primal_params,
+      body=fwd_stmts,
+      results=[*primal_results, *res_saved_vals],
+      loc=sub_fn.loc,
+      dim_facts=dict(raw_vjp.dim_facts),
+      dim_samples=dict(raw_vjp.dim_samples),
+      order_guards=list(raw_vjp.order_guards),
+      dim_guards=set(raw_vjp.dim_guards),
+      subfunctions=list(raw_vjp.subfunctions),
+      param_layouts=dict(raw_vjp.param_layouts),
+    )
+
+    # Build sub_vjp: order ALL scalar params before ALL tensor params!
+    raw_specs: list[tuple[str, int, ssa.Val]] = []
+    for p_idx in res_param_indices:
+      pv = primal_params[p_idx]
+      assert isinstance(pv, ssa.Val)
+      raw_specs.append(("param", p_idx, pv))
+    for r_idx in res_out_indices:
+      rv = primal_results[r_idx]
+      assert isinstance(rv, ssa.Val)
+      raw_specs.append(("primal_out", r_idx, rv))
+    for s_idx, sv in enumerate(res_saved_vals):
+      raw_specs.append(("saved", s_idx, sv))
+    for k in active_cot_out_indices:
+      cp = cot_params[k]
+      assert isinstance(cp, ssa.Val)
+      raw_specs.append(("cot", k, cp))
+
+    bwd_specs = [sp for sp in raw_specs if sp[2].is_scalar] + [sp for sp in raw_specs if not sp[2].is_scalar]
+
+    bwd_sm: dict[int, ir.Expr] = {}
+    bwd_params: list[ssa.Val] = []
+    bwd_dim_samples: dict[int, int] = {}
+    bwd_dim_facts: dict[int, tuple] = {}
+    # Pass 1: bind scalar bwd_params first, then populate rematerialized scalar shape expressions
+    # so tensor parameter shapes in Pass 2 directly inherit transparent algebraic dims!
+    for _kind, _idx, orig in bwd_specs:
+      if orig.is_scalar:
+        npv = ssa.Val(f"bp_{orig.name}", orig.ty)
+        bwd_sm[orig.uid] = npv
+        bwd_params.append(npv)
+        if orig.uid in raw_vjp.dim_samples:
+          bwd_dim_samples[npv.uid] = raw_vjp.dim_samples[orig.uid]
+        if orig.uid in raw_vjp.dim_facts:
+          bwd_dim_facts[npv.uid] = raw_vjp.dim_facts[orig.uid]
+    for st in pure_scalar_order:
+      u = st.result.uid
+      if u in kept_remat_uids:
+        bwd_sm[u] = subst_ssa_expr(st.value, {}, bwd_sm)
+    for _kind, _idx, orig in bwd_specs:
+      if not orig.is_scalar:
+        npv = ssa.Val(f"bp_{orig.name}", _clone_ssa_ty(orig.ty, {}, bwd_sm))
+        bwd_sm[orig.uid] = npv
+        bwd_params.append(npv)
+        if orig.uid in raw_vjp.dim_samples:
+          bwd_dim_samples[npv.uid] = raw_vjp.dim_samples[orig.uid]
+        if orig.uid in raw_vjp.dim_facts:
+          bwd_dim_facts[npv.uid] = raw_vjp.dim_facts[orig.uid]
+
+    # Propagate pure scalar dimension-equality Checks from fwd_stmts whose operands resolve
+    # into bwd_sm (transitively through fwd `eq(a, b)` Checks and pure scalar `ssa.Const`s)
+    # so IndexFacts inside sub_vjp knows cross-parameter equalities (e.g. causal_d0 == x_d1,
+    # B*T*H*head_dim == B*T*C for reshape bijective promotion and dead-zero-alloc elision).
+    def _is_pure_scalar_check(e: ir.Expr) -> bool:
+      return not any(isinstance(node, (TensorGet, ir.Load, ir.RtCall)) for node in walk_ssa_expr(e))
+
+    check_sm: dict[int, ir.Expr] = dict(bwd_sm)
+    while True:
+      progressed = False
+      for st in fwd_stmts:
+        if isinstance(st, ssa.Check) and isinstance(st.cond, ir.Prim) and st.cond.op == "eq" and len(st.cond.args) == 2:
+          lhs, rhs = st.cond.args
+          if isinstance(lhs, ssa.Val) and isinstance(rhs, ssa.Val):
+            if lhs.uid in check_sm and rhs.uid not in check_sm:
+              check_sm[rhs.uid] = check_sm[lhs.uid]
+              progressed = True
+            elif rhs.uid in check_sm and lhs.uid not in check_sm:
+              check_sm[lhs.uid] = check_sm[rhs.uid]
+              progressed = True
+        elif isinstance(st, ssa.Const) and st.result.is_scalar and st.result.uid not in check_sm:
+          if _is_pure_scalar_shape_expr(st.value):
+            deps = {n.uid for n in walk_ssa_expr(st.value) if isinstance(n, ssa.Val)}
+            if deps <= set(check_sm.keys()):
+              exp_v = subst_ssa_expr(st.value, {}, check_sm)
+              if _expr_size(exp_v) <= 24:
+                check_sm[st.result.uid] = exp_v
+                progressed = True
+      if not progressed:
+        break
+
+    bwd_dim_checks: list[ssa.Stmt] = []
+    for st in fwd_stmts:
+      if isinstance(st, ssa.Check) and _is_pure_scalar_check(st.cond):
+        c_reads = {n.uid for n in walk_ssa_expr(st.cond) if isinstance(n, ssa.Val)}
+        if c_reads and c_reads <= set(check_sm.keys()):
+          new_cond = subst_ssa_expr(st.cond, {}, check_sm)
+          if (
+            isinstance(new_cond, ir.Prim)
+            and new_cond.op == "eq"
+            and len(new_cond.args) == 2
+            and ir.same(new_cond.args[0], new_cond.args[1])
+          ):
+            continue
+          c_args = tuple(subst_ssa_expr(a, {}, check_sm) for a in st.args)
+          bwd_dim_checks.append(ssa.Check(new_cond, st.err, c_args))
+
+    cloned_bwd_body = [*bwd_dim_checks, *_clone_ssa_block(bwd_stmts, {}, bwd_sm)]
+    cloned_grad_results = [subst_ssa_expr(g, {}, bwd_sm) for g in grad_results]
+    for k, cg in enumerate(cloned_grad_results):
+      if not isinstance(cg, ssa.Val):
+        gv = ssa.Val(f"bg{k}", cg.type.strong)
+        cloned_bwd_body.append(ssa.Const(gv, cg))
+        cloned_grad_results[k] = gv
+
+    vjp_layouts: dict[int, tuple[ir.Expr, tuple[ir.Expr, ...]]] = {}
+    for orig_u, (off_e, str_es) in raw_vjp.param_layouts.items():
+      mapped = bwd_sm.get(orig_u)
+      if isinstance(mapped, ssa.Val):
+        vjp_layouts[mapped.uid] = (
+          subst_ssa_expr(off_e, {}, bwd_sm),
+          tuple(subst_ssa_expr(se, {}, bwd_sm) for se in str_es),
+        )
+
+    sub_vjp = ssa.Function(
+      name=f"{sub_fn.name}_bwd",
+      params=bwd_params,  # type: ignore[arg-type]
+      body=cloned_bwd_body,
+      results=cloned_grad_results,  # type: ignore[arg-type]
+      loc=sub_fn.loc,
+      dim_facts=bwd_dim_facts,
+      dim_samples=bwd_dim_samples,
+      order_guards=list(raw_vjp.order_guards),
+      dim_guards=set(raw_vjp.dim_guards),
+      subfunctions=list(raw_vjp.subfunctions),
+      param_layouts=vjp_layouts,
+    )
+
+    fwd_idx = self._append_sub_with_nested(sub_fwd)
+    vjp_idx = self._append_sub_with_nested(sub_vjp)
+    remat_fwd_exprs = tuple(
+      (st.result.uid, remat_probe_env[st.result.uid]) for st in pure_scalar_order if st.result.uid in kept_remat_uids
+    )
+    entry = (
+      fwd_idx,
+      vjp_idx,
+      sub_fwd,
+      res_saved_vals,
+      tuple((kind, idx) for kind, idx, _ in bwd_specs),
+      wrt_sub,
+      remat_fwd_exprs,
+    )
+    return entry
+
+  def _vjp_callsub(self, s: ssa.CallSub) -> None:
+    """Reverse-mode VJP for a modular ``ssa.CallSub`` (differentiating each unique subfunction ONCE)."""
+    if not (0 <= s.sub_idx < len(self.fn.subfunctions)):
+      raise UnsupportedError(f"ssa_vjp: invalid CallSub index {s.sub_idx}")
+    sub_fn = self.fn.subfunctions[s.sub_idx]
+    if not isinstance(sub_fn, ssa.Function):
+      raise UnsupportedError("ssa_vjp does not support non-SSA CallSub")
+
+    # Skip backward pass if no float output has an active cotangent
+    if not any(o.uid in self.adj and _is_float_val(o) for o in s.outs):
+      return
+
+    # Determine active float inputs at this call site
+    wrt_sub = tuple(
+      i
+      for i, (p, a) in enumerate(zip(sub_fn.params, s.args))
+      if isinstance(p, ssa.Val)
+      and _is_float_val(p)
+      and any(isinstance(n, ssa.Val) and n.uid in self._active_uids for n in walk_ssa_expr(a))
+    )
+    if not wrt_sub:
+      return
+
+    cache_key = (s.sub_idx, wrt_sub)
+    entry = self._vjp_sub_cache.get(cache_key)
+    if entry is None:
+      entry = self._build_modular_vjp_pair(s.sub_idx, wrt_sub)
+      self._vjp_sub_cache[cache_key] = entry
+    fwd_idx, vjp_idx, sub_fwd, res_saved_vals, bwd_arg_specs, _wrt, remat_fwd_exprs = entry
+
+    # Build caller ssa.Vals for saved intermediate residuals returned by sub_fwd
+    fwd_sm: dict[int, ir.Expr] = {sp.uid: sa for sp, sa in zip(sub_fwd.params, s.args) if isinstance(sp, ssa.Val)}
+    for sr, co in zip(sub_fwd.results[: len(s.outs)], s.outs):
+      if isinstance(sr, ssa.Val) and sr.is_scalar:
+        fwd_sm[sr.uid] = co
+    for r_uid, r_expr in remat_fwd_exprs:
+      fwd_sm[r_uid] = subst_ssa_expr(r_expr, {}, fwd_sm)
+
+    caller_saved_vals: list[ssa.Val] = []
+    for rv in res_saved_vals:
+      cv = ssa.Val(f"{rv.name}_c", _clone_ssa_ty(rv.ty, {}, fwd_sm))
+      fwd_sm[rv.uid] = cv
+      self.val_by_uid[cv.uid] = cv
+      caller_saved_vals.append(cv)
+
+    # Upgrade forward CallSub in its owning block (top-level fwd_body or nested branch/checkpoint)
+    loc = self._callsub_loc.get(id(s))
+    if loc is not None:
+      blk, pos = loc
+      upgraded = ssa.CallSub(fwd_idx, s.args, (*s.outs, *caller_saved_vals), s.slot_base)
+      blk[pos] = upgraded
+      self._callsub_rewritten_ids.add(id(upgraded))
+    elif caller_saved_vals:
+      raise UnsupportedError("ssa_vjp: modular CallSub requiring saved residuals inside untracked block")
+
+    # Assemble backward CallSub arguments in sub_vjp.params order
+    vjp_args: list[ir.Expr] = []
+    for kind, idx in bwd_arg_specs:
+      if kind == "param":
+        arg_e = s.args[idx]
+        if isinstance(arg_e, ssa.Val) and arg_e.uid in self.remat_set:
+          arg_e = self._resolve_primal_val(arg_e)
+        vjp_args.append(arg_e)
+      elif kind == "primal_out":
+        vjp_args.append(s.outs[idx])
+      elif kind == "saved":
+        vjp_args.append(caller_saved_vals[idx])
+      elif kind == "cot":
+        out_v = s.outs[idx]
+        ct = self.adj.get(out_v.uid)
+        if ct is None:
+          if out_v.is_tensor:
+            assert isinstance(out_v.ty, TensorType)
+            ct = _emit_zero_tensor(self.bwd_body, out_v.ty, f"gz_{out_v.name}")
+          else:
+            ct = _zero_const(out_v.dtype)
+        elif not isinstance(ct, ssa.Val):
+          ct_v = ssa.Val(f"ct_{out_v.name}", out_v.dtype)
+          self.bwd_body.append(ssa.Const(ct_v, _cast_scalar(ct, out_v.dtype)))
+          ct = ct_v
+        vjp_args.append(ct)
+
+    # Emit CallSub to sub_vjp returning input cotangents for wrt_sub
+    caller_in_cts: list[ssa.Val] = []
+    for p_idx in wrt_sub:
+      arg_e = s.args[p_idx]
+      p_sub = sub_fn.params[p_idx]
+      pname = p_sub.name if isinstance(p_sub, ssa.Val) else f"p{p_idx}"
+      ct_ty = arg_e.ty if isinstance(arg_e, ssa.Val) else arg_e.type.strong
+      in_ct = ssa.Val(f"g_{pname}", ct_ty)
+      caller_in_cts.append(in_ct)
+
+    bwd_call = ssa.CallSub(vjp_idx, tuple(vjp_args), tuple(caller_in_cts), s.slot_base)
+    self._callsub_rewritten_ids.add(id(bwd_call))
+    self.bwd_body.append(bwd_call)
+
+    # Accumulate returned input cotangents into caller adjoints
+    for p_idx, in_ct in zip(wrt_sub, caller_in_cts):
+      arg_e = s.args[p_idx]
+      if isinstance(arg_e, ssa.Val) and arg_e.is_tensor:
+        self._add_tensor_adj(arg_e, in_ct)
+      elif is_float(arg_e):
+        self._backprop_top_level(self._resolve_expr_remat(arg_e), in_ct)
 
   def _vjp_checkpoint(self, s: ssa.Checkpoint) -> None:
     if not any(r.uid in self.adj and _is_float_val(r) for r in s.results):
@@ -6081,6 +6714,7 @@ class _VJPBuilder:
       for v in ssa_stmt_defs(sub):
         self.val_by_uid[v.uid] = v
     self.bwd_body.extend(cloned_body)
+    self._register_callsub_locs(self.bwd_body)
     for r, y in zip(s.results, s.yields):
       dr = self.adj.get(r.uid)
       if dr is None or not _is_float_val(r):
@@ -6937,6 +7571,7 @@ class _VJPBuilder:
       # Re-execute cloned branch primals under the taken condition so all
       # branch-local intermediates are in SSA scope for the reverse sweep.
       branch_body.extend(cloned_branch)
+      self._register_callsub_locs(branch_body)
 
       # Seed cotangents from active ssa.Phi outputs into this branch's incoming values
       branch_results: list[ir.Expr] = []
@@ -10887,19 +11522,24 @@ class _VJPBuilder:
     # Clone the primal function cleanly so the input ssa.Function is untouched
     vm: dict[int, ir.Expr] = {}
     sm: dict[int, ir.Expr] = {}
-    # Two-pass param clone: clone ir.Var shape/scalar params FIRST so ssa.Val TensorTypes
-    # declared before their shape params receive the cloned ir.Var dims!
+    # Two-pass param clone: clone ir.Var and scalar ssa.Val shape/scalar params FIRST so
+    # tensor ssa.Val TensorTypes declared before their shape params receive the cloned dims!
     for p in self.fn.params:
       if isinstance(p, ir.Var):
         vm[p.uid] = ir.Var(p.name, p.type)
+      elif isinstance(p, ssa.Val) and p.is_scalar:
+        sm[p.uid] = ssa.Val(p.name, p.ty)
     primal_params: list[ssa.Val | ir.Var | ir.ArrayParam] = []
     for p in self.fn.params:
       if isinstance(p, ir.Var):
         primal_params.append(vm[p.uid])  # type: ignore[arg-type]
       elif isinstance(p, ssa.Val):
-        nv_ssa = ssa.Val(p.name, _clone_ssa_ty(p.ty, vm, sm))
-        sm[p.uid] = nv_ssa
-        primal_params.append(nv_ssa)
+        if p.is_scalar:
+          primal_params.append(sm[p.uid])  # type: ignore[arg-type]
+        else:
+          nv_ssa = ssa.Val(p.name, _clone_ssa_ty(p.ty, vm, sm))
+          sm[p.uid] = nv_ssa
+          primal_params.append(nv_ssa)
       else:
         primal_params.append(p)
 
@@ -10954,6 +11594,7 @@ class _VJPBuilder:
         for dv in ssa_stmt_defs(st):
           self.non_wrt_param_uids.add(dv.uid)
 
+    self._active_uids = active_uids
     for p in primal_params:
       if isinstance(p, ssa.Val):
         self.val_by_uid[p.uid] = p
@@ -10964,8 +11605,12 @@ class _VJPBuilder:
 
     cloned_dim_samples: dict[int, int] = {}
     for u, sv in self.fn.dim_samples.items():
-      mv = vm.get(u)
-      cloned_dim_samples[mv.uid if isinstance(mv, ir.Var) else u] = sv
+      mv = vm.get(u) or sm.get(u)
+      cloned_dim_samples[mv.uid if isinstance(mv, (ir.Var, ssa.Val)) else u] = sv
+    cloned_dim_facts: dict[int, tuple] = {}
+    for u, fv in self.fn.dim_facts.items():
+      mv = vm.get(u) or sm.get(u)
+      cloned_dim_facts[mv.uid if isinstance(mv, (ir.Var, ssa.Val)) else u] = fv
 
     cloned_fn = ssa.Function(
       name=self.fn.name,
@@ -10973,6 +11618,7 @@ class _VJPBuilder:
       body=cloned_body,
       results=cloned_results,
       dim_samples=cloned_dim_samples,
+      dim_facts=cloned_dim_facts,
     )
 
     # Run general structural rematerialization policy (zero domain-specific matchers!)
@@ -11034,6 +11680,7 @@ class _VJPBuilder:
 
     # Forward section
     self.fwd_body = list(cloned_body)
+    self._register_callsub_locs(self.fwd_body)
 
     # Detect shift-invariant Softmax/Attention and LSE/CCE subgraphs (100% pure 5-op SSA)
     self._init_shift_invariant_plans(cloned_body, cloned_results)
@@ -11078,6 +11725,14 @@ class _VJPBuilder:
         self._vjp_shift_invariant_cce(self._cce_out_plans[sid])
         continue
       self._vjp_stmt(st)
+
+    # Forward any un-differentiated CallSub statements (top-level or nested inside If/ForRange/While/Checkpoint)
+    # into self.out_subfunctions so every surviving CallSub points to a valid inert subfunction index.
+    if self.out_subfunctions or any(
+      isinstance(st, ssa.CallSub) for st in walk_ssa_stmts([*self.fwd_body, *self.bwd_body])
+    ):
+      self._remap_inert_callsubs(self.fwd_body)
+      self._remap_inert_callsubs(self.bwd_body)
 
     # Collect gradient outputs for wrt parameters
     grad_results: list[ir.Expr] = []
@@ -11144,11 +11799,11 @@ class _VJPBuilder:
       body=[*fwd_emitted, *self.bwd_body],
       results=final_results,
       loc=self.fn.loc,
-      dim_facts=dict(self.fn.dim_facts),
-      dim_samples=dict(self.fn.dim_samples),
+      dim_facts=cloned_dim_facts,
+      dim_samples=cloned_dim_samples,
       order_guards=list(self.fn.order_guards),
       dim_guards=set(self.fn.dim_guards),
-      subfunctions=list(self.fn.subfunctions),
+      subfunctions=list(self.out_subfunctions) if self.out_subfunctions else list(self.fn.subfunctions),
       param_layouts=vjp_layouts,
     )
 

@@ -614,6 +614,14 @@ def ssa_attach_schedules(
         for sub in ssa_sub_blocks(s):
           _sched_block(sub, in_parallel, enclosing)
 
+  for sub in fn.subfunctions:
+    if isinstance(sub, ssa.Function):
+      ssa_attach_schedules(
+        sub,
+        target=target,
+        allow_parallel=allow_parallel,
+        attach_tile_hints=attach_tile_hints,
+      )
   _sched_block(fn.body, False, AxisBinding.SERIAL)
   return fn
 

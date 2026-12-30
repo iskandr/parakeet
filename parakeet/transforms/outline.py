@@ -1096,21 +1096,35 @@ def _build_outline_summary(sub_fn: ir.Function) -> OutlineSummary:
 
   pure_defs = {u: values[u] for u, c in counts.items() if c == 1 and is_pure_expr(values[u])}
 
-  def _resolve_to_params(e: ir.Expr, budget: int = 20) -> ir.Expr | None:
-    if budget <= 0:
+  def _resolve_to_params(e: ir.Expr, budget: int = 20, nodes_left: list[int] | None = None) -> ir.Expr | None:
+    if nodes_left is None:
+      nodes_left = [16]
+    if budget <= 0 or nodes_left[0] <= 0:
       return None
+    nodes_left[0] -= 1
     if isinstance(e, ir.Const):
       return e
     if isinstance(e, ir.Var):
       if e.uid in param_idx_by_uid:
         return e
       d = pure_defs.get(e.uid)
-      return None if d is None else _resolve_to_params(d, budget - 1)
+      return None if d is None else _resolve_to_params(d, budget - 1, nodes_left)
     if isinstance(e, ir.Prim):
-      args = tuple(_resolve_to_params(a, budget - 1) for a in e.args)
+      if e.op == "select" and len(e.args) == 3:
+        # Collapse trivial select(cond, x, x) -> x; refuse branching select trees to prevent
+        # exponential expression blowup when chaining L CallSub layers in IndexFacts.
+        a_t = _resolve_to_params(e.args[1], budget - 1, nodes_left)
+        a_f = _resolve_to_params(e.args[2], budget - 1, nodes_left)
+        if a_t is not None and a_f is not None:
+          u_t = a_t.arg if isinstance(a_t, ir.Cast) and a_t.arg.type.kind == a_t.type.kind else a_t
+          u_f = a_f.arg if isinstance(a_f, ir.Cast) and a_f.arg.type.kind == a_f.type.kind else a_f
+          if ir.same(u_t, u_f):
+            return u_t
+        return None
+      args = tuple(_resolve_to_params(a, budget - 1, nodes_left) for a in e.args)
       return None if any(a is None for a in args) else ir.Prim(e.op, args, e.type)  # type: ignore[arg-type]
     if isinstance(e, ir.Cast):
-      arg = _resolve_to_params(e.arg, budget - 1)
+      arg = _resolve_to_params(e.arg, budget - 1, nodes_left)
       return None if arg is None else ir.Cast(arg, e.type)
     return None
 

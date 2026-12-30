@@ -878,6 +878,8 @@ class _DirectFunctionBuilder:
     self.gc_keep_bufs = _find_gc_keep_bufs(fn)
     self.pure_int_aliases = _find_pure_int_aliases(fn, self.var_by_uid)
     self.ad_hooks: dict[int, tuple] = dict(getattr(fn, "_ssa_ad_hooks", {}) or {})
+    self.subfunctions: list[ir.Function | ssa.Function] = list(fn.subfunctions)
+    self._lifted_modular_subs: dict[int, ssa.Function] = {}
     self.buf_states: dict[int, _DirectBufState] = {}
     self.var_to_ssa: dict[int, ssa.Val] = {}
     self.var_subst: dict[int, ir.Expr] = {}
@@ -2861,10 +2863,279 @@ class _DirectFunctionBuilder:
       )
     )
 
+  def _lift_modular_subfunction(self, sub_idx: int) -> ssa.Function:
+    """Lift a flat-Var modular ``ir.Function`` subfunction with ``SubABI`` once to value-level SSA."""
+    cached = self._lifted_modular_subs.get(sub_idx)
+    if cached is not None:
+      return cached
+    sub_ir = self.fn.subfunctions[sub_idx]
+    sub_abi = getattr(sub_ir, "_sub_abi", None)
+    if sub_abi is None:
+      raise _DirectBailout("non_hook_callsub")
+
+    sub_builder = _DirectFunctionBuilder(self.emitter, sub_ir, lift_control_flow=True, for_ad=self.for_ad)
+    sub_ssa_params: list[ssa.Val | None] = [None] * len(sub_ir.params)
+    # Pass 1: bind scalar parameters first so BufType shape/offset/stride expressions resolve to them.
+    for pi, p in enumerate(sub_ir.params):
+      assert isinstance(p, ir.Var)
+      if not isinstance(p.type, BufType):
+        pv = sub_builder._fresh_ssa(p.name, p.type.strong)
+        sub_ssa_params[pi] = pv
+        sub_builder.var_to_ssa[p.uid] = pv
+        sub_builder.defined_ir_scalars.add(p.uid)
+    # Pass 2: bind BufType parameters as value-level TensorType ssa.Val parameters via SubABI.
+    for pi, p in enumerate(sub_ir.params):
+      assert isinstance(p, ir.Var)
+      if isinstance(p.type, BufType):
+        if pi not in sub_abi.buf_params:
+          raise _DirectBailout("modular_sub_missing_buf_abi")
+        off_e, shp_es, str_es, is_contig = sub_abi.buf_params[pi]
+        l_off = sub_builder._lift_expr(off_e)
+        l_shp = tuple(sub_builder._lift_expr(d) for d in shp_es)
+        l_str = tuple(sub_builder._lift_expr(st) for st in str_es)
+        tv = sub_builder._fresh_ssa(p.name, TensorType(p.type.elt, l_shp))
+        sub_ssa_params[pi] = tv
+        sub_builder.val_to_ir_var[tv.uid] = p
+        if not is_contig:
+          sub_builder.param_layouts[tv.uid] = (l_off, l_str)
+        sub_builder.buf_states[p.uid] = _DirectBufState(
+          buf_var=p,
+          shape=l_shp,
+          offset=l_off,
+          strides=l_str,
+          current_val=tv,
+          writable=False,
+          is_param=True,
+          disjoint=(p.uid in sub_ir.disjoint_var_params),
+          is_unit_contig=is_contig,
+        )
+        sub_builder.defined_ir_bufs.add(p.uid)
+        sub_builder.synced_buf_vals[p.uid] = tv
+
+    sub_body: list[ssa.Stmt] = []
+    sub_builder._emit_block(sub_ir.body, sub_body, bound=frozenset(), allow_legacy=False)
+
+    sub_ssa_results: list[ssa.Val] = []
+    for r in sub_ir.results:
+      assert isinstance(r, ir.Var)
+      if isinstance(r.type, BufType):
+        if r.uid not in sub_builder.buf_states:
+          raise _DirectBailout("modular_sub_untracked_result")
+        sub_ssa_results.append(sub_builder.buf_states[r.uid].current_val)
+      else:
+        re = sub_builder._lift_expr(r)
+        if isinstance(re, ssa.Val):
+          sub_ssa_results.append(re)
+        else:
+          rv = sub_builder._fresh_ssa(r.name, r.type.strong)
+          sub_body.append(ssa.Const(rv, re, ir_var=r))
+          sub_ssa_results.append(rv)
+
+    sub_dim_samples = dict(sub_ir.dim_samples)
+    sub_dim_facts = dict(sub_ir.dim_facts)
+    for pi, p in enumerate(sub_ir.params):
+      sp = sub_ssa_params[pi]
+      if isinstance(p, ir.Var) and isinstance(sp, ssa.Val):
+        if p.uid in sub_ir.dim_samples:
+          sub_dim_samples[sp.uid] = sub_ir.dim_samples[p.uid]
+        if p.uid in sub_ir.dim_facts:
+          sub_dim_facts[sp.uid] = sub_ir.dim_facts[p.uid]
+
+    sub_ssa = ssa.Function(
+      name=sub_ir.name,
+      params=sub_ssa_params,  # type: ignore[arg-type]
+      body=sub_body,
+      results=sub_ssa_results,
+      loc=sub_ir.loc,
+      dim_facts=sub_dim_facts,
+      dim_samples=sub_dim_samples,
+      order_guards=list(sub_ir.order_guards),
+      dim_guards=set(sub_ir.dim_guards),
+      subfunctions=list(sub_builder.subfunctions),
+      param_layouts=dict(sub_builder.param_layouts),
+    )
+    _prune_dead_pure_consts(sub_ssa)
+    self._lifted_modular_subs[sub_idx] = sub_ssa
+    self.subfunctions[sub_idx] = sub_ssa
+    return sub_ssa
+
+  def _emit_modular_callsub(self, s: ir.CallSub, out: list[ssa.Stmt], *, bound: frozenset[int]) -> None:
+    """Lift a modular ``ir.CallSub`` to a value-level ``ssa.CallSub`` targeting an ``ssa.Function``."""
+    sub_ssa = self._lift_modular_subfunction(s.sub_idx)
+    if len(s.args) != len(sub_ssa.params) or len(s.outs) != len(sub_ssa.results):
+      raise _DirectBailout("modular_call_arity_mismatch")
+
+    sub_ir = self.fn.subfunctions[s.sub_idx]
+    sub_abi = getattr(sub_ir, "_sub_abi", None)
+    param_uid_to_idx: dict[int, int] = {p.uid: i for i, p in enumerate(sub_ir.params) if isinstance(p, ir.Var)}
+
+    ssa_args: list[ir.Expr] = [ops.ZERO] * len(s.args)
+    sub_sm: dict[int, ir.Expr] = {}
+    ir_vm: dict[int, ir.Expr] = {}
+    # Pass 1: lift scalar args so tensor shape/offset/stride expressions can substitute them cleanly.
+    for pi, (a, sp, ir_p) in enumerate(zip(s.args, sub_ssa.params, sub_ir.params)):
+      if not (isinstance(a, ir.Var) and isinstance(a.type, BufType)):
+        la = self._lift_expr(a, bound=bound)
+        ssa_args[pi] = la
+        if isinstance(sp, ssa.Val):
+          sub_sm[sp.uid] = la
+        if isinstance(ir_p, ir.Var):
+          ir_vm[ir_p.uid] = la
+
+    sub_body_used_uids: set[int] | None = None
+
+    def _get_sub_body_used_uids() -> set[int]:
+      nonlocal sub_body_used_uids
+      if sub_body_used_uids is None:
+        used: set[int] = set()
+        for st_b in walk_ssa_stmts(sub_ssa.body):
+          for e_b in ssa_stmt_reads(st_b):
+            for n_b in walk_ssa_expr(e_b):
+              if isinstance(n_b, ssa.Val):
+                used.add(n_b.uid)
+          for dv_b in ssa_stmt_defs(st_b):
+            if isinstance(dv_b.ty, TensorType):
+              for d_b in dv_b.ty.shape:
+                for n_b in walk_ssa_expr(d_b):
+                  if isinstance(n_b, ssa.Val):
+                    used.add(n_b.uid)
+        for r_b in sub_ssa.results:
+          for n_b in walk_ssa_expr(r_b):
+            if isinstance(n_b, ssa.Val):
+              used.add(n_b.uid)
+        sub_body_used_uids = used
+      return sub_body_used_uids
+
+    # Pass 2: lift BufType args to their exact SSA TensorType Vals.
+    # Whenever the callee expects a sliced, shifted-offset, strided, or reshaped view of the
+    # caller's tensor (e.g. `CA[1:]` or `CA[:-1]` passed into a shared dihedral subfunction),
+    # materialize a value-level SSA view tensor with exact source coordinates and reset the
+    # callee's corresponding offset/stride args to contiguous zero-offset so both SSA AD and
+    # subsequent bufferization stay 100% exact with zero double-offset!
+    for pi, (a, sp) in enumerate(zip(s.args, sub_ssa.params)):
+      if isinstance(a, ir.Var) and isinstance(a.type, BufType):
+        if a.uid not in self.buf_states:
+          raise _DirectBailout("modular_call_untracked_buf")
+        outer_bs = self.buf_states[a.uid]
+        outer_val = outer_bs.current_val
+        if isinstance(sp, ssa.Val) and isinstance(sp.ty, TensorType) and isinstance(outer_val.ty, TensorType):
+          expected_shp = tuple(subst_ssa_expr(d, {}, sub_sm) for d in sp.ty.shape)
+          if sub_abi is not None and pi in sub_abi.buf_params:
+            sub_off, _sub_shp, sub_str, _sub_contig = sub_abi.buf_params[pi]
+            expected_off = subst_ssa_expr(sub_off, ir_vm, {})
+            expected_str = tuple(subst_ssa_expr(st, ir_vm, {}) for st in sub_str)
+          else:
+            sub_off = ops.ZERO
+            sub_str = _row_major_strides(expected_shp)
+            expected_off = outer_bs.offset
+            expected_str = outer_bs.strides
+
+          exact_match = (
+            outer_val.ty.ndim == len(expected_shp)
+            and ir.same(expected_off, outer_bs.offset)
+            and all(ir.same(d1, d2) for d1, d2 in zip(expected_shp, outer_val.ty.shape))
+            and all(ir.same(s1, s2) for s1, s2 in zip(expected_str, outer_bs.strides))
+          )
+          if not exact_match:
+            outer_is_row_major = outer_bs.is_unit_contig or all(
+              ir.same(s1, s2) for s1, s2 in zip(outer_bs.strides, _row_major_strides(outer_val.ty.shape))
+            )
+            if not outer_is_row_major:
+              raise _DirectBailout("modular_call_noncontig_view")
+            rm_exp_str = _row_major_strides(expected_shp)
+            r_idxs = tuple(ir.Var(f"mv_{k}", Int64) for k in range(len(expected_shp)))
+            if (
+              ir.same(expected_off, outer_bs.offset)
+              and all(ir.same(s1, s2) for s1, s2 in zip(expected_str, rm_exp_str))
+              and ir.same(ops.iprod(expected_shp), ops.iprod(outer_val.ty.shape))
+            ):
+              src_coords = _reshape_coords(r_idxs, expected_shp, outer_val.ty.shape)
+            else:
+              delta_off = (
+                ops.ZERO if ir.same(expected_off, outer_bs.offset) else ops.isub(expected_off, outer_bs.offset)
+              )
+              flat_rel: ir.Expr = delta_off
+              for idx_v, st_e in zip(r_idxs, expected_str):
+                term = idx_v if _is_const_int(st_e, 1) else ops.imul(idx_v, st_e)
+                flat_rel = term if _is_const_int(flat_rel, 0) else ops.iadd(flat_rel, term)
+              src_coords = _unravel_flat(flat_rel, outer_val.ty.shape)
+            r_val = self._fresh_ssa(f"{sp.name}_view", TensorType(outer_val.ty.dtype, expected_shp))
+            out.append(
+              ssa.Map(
+                shape=expected_shp,
+                indices=r_idxs,
+                body=[],
+                results=(r_val,),
+                yields=(TensorGet(outer_val, src_coords),),
+                ordered=False,
+                parallel=True,
+              )
+            )
+            outer_val = r_val
+            # Align callee layout args (offset -> 0, strides -> row-major) with the materialized view
+            used_uids = _get_sub_body_used_uids()
+            if isinstance(sub_off, ir.Var) and sub_off.uid in param_uid_to_idx:
+              off_pi = param_uid_to_idx[sub_off.uid]
+              sp_off = sub_ssa.params[off_pi]
+              if isinstance(sp_off, ssa.Val) and sp_off.uid in used_uids:
+                raise _DirectBailout("modular_call_offset_used_in_body")
+              ssa_args[off_pi] = ops.ZERO
+            elif not _is_const_int(sub_off, 0):
+              raise _DirectBailout("modular_call_const_nonzero_offset")
+            for se, rm_s in zip(sub_str, rm_exp_str):
+              if isinstance(se, ir.Var) and se.uid in param_uid_to_idx:
+                str_pi = param_uid_to_idx[se.uid]
+                sp_str = sub_ssa.params[str_pi]
+                if isinstance(sp_str, ssa.Val) and sp_str.uid in used_uids:
+                  raise _DirectBailout("modular_call_stride_used_in_body")
+                ssa_args[str_pi] = rm_s
+              elif not ir.same(subst_ssa_expr(se, ir_vm, {}), rm_s):
+                raise _DirectBailout("modular_call_const_noncontig_stride")
+        ssa_args[pi] = outer_val
+        if isinstance(sp, ssa.Val):
+          sub_sm[sp.uid] = outer_val
+
+    ssa_outs: list[ssa.Val | None] = [None] * len(s.outs)
+    # Pass 1: define scalar outs first (in case tensor out shapes reference them).
+    for k, (ov, sr, ir_r) in enumerate(zip(s.outs, sub_ssa.results, sub_ir.results)):
+      if not isinstance(ov.type, BufType):
+        rv = self._fresh_ssa(ov.name, ov.type.strong)
+        ssa_outs[k] = rv
+        self.var_to_ssa[ov.uid] = rv
+        if isinstance(sr, ssa.Val):
+          sub_sm[sr.uid] = rv
+        if isinstance(ir_r, ir.Var):
+          ir_vm[ir_r.uid] = rv
+    # Pass 2: define BufType outs as fresh TensorType ssa.Vals registered in buf_states.
+    for k, (ov, sr) in enumerate(zip(s.outs, sub_ssa.results)):
+      if isinstance(ov.type, BufType):
+        if not (isinstance(sr, ssa.Val) and isinstance(sr.ty, TensorType)):
+          raise _DirectBailout("modular_call_non_tensor_buf_out")
+        if sub_abi is not None and k in sub_abi.buf_results:
+          o_shp = tuple(subst_ssa_expr(d, ir_vm, {}) for d in sub_abi.buf_results[k][1])
+        else:
+          o_shp = tuple(subst_ssa_expr(d, {}, sub_sm) for d in sr.ty.shape)
+        rv = self._fresh_ssa(ov.name, TensorType(ov.type.elt, o_shp))
+        ssa_outs[k] = rv
+        self.buf_states[ov.uid] = _DirectBufState(
+          buf_var=ov,
+          shape=o_shp,
+          offset=ops.ZERO,
+          strides=_row_major_strides(o_shp),
+          current_val=rv,
+          writable=True,
+          is_param=False,
+          disjoint=True,
+          is_unit_contig=True,
+        )
+
+    out.append(ssa.CallSub(s.sub_idx, tuple(ssa_args), tuple(ssa_outs)))  # type: ignore[arg-type]
+
   def _emit_ad_hook_callsub(self, s: ir.CallSub, out: list[ssa.Stmt], *, bound: frozenset[int]) -> None:
     hook = self.ad_hooks.get(s.sub_idx)
     if hook is None:
-      raise _DirectBailout("non_hook_callsub")
+      self._emit_modular_callsub(s, out, bound=bound)
+      return
     sub_fn = self.fn.subfunctions[s.sub_idx]
     kind = hook[0]
 
@@ -3161,8 +3432,39 @@ class _DirectFunctionBuilder:
       else:
         raise _DirectBailout("inline_ad_arrayparam")
 
-    # Also bind any ir_params shape vars present on ad_fn
+    # Also bind any ir_params shape vars present on ad_fn and merge modular subfunctions
     spliced = clone_ssa_block(ad_fn.body, vm, sm, suffix="_ad")
+    if ad_fn.subfunctions:
+      sub_offset = len(self.subfunctions)
+      for sub in ad_fn.subfunctions:
+        if isinstance(sub, ssa.Function) and sub_offset:
+          sub_sm: dict[int, ir.Expr] = {}
+          sub_body_copy = clone_ssa_block(sub.body, {}, sub_sm)
+          for st_sub in walk_ssa_stmts(sub_body_copy):
+            if isinstance(st_sub, ssa.CallSub):
+              st_sub.sub_idx += sub_offset
+          sub_res_copy = [subst_ssa_expr(r, {}, sub_sm) if isinstance(r, ir.Expr) else r for r in sub.results]
+          self.subfunctions.append(
+            ssa.Function(
+              name=sub.name,
+              params=list(sub.params),
+              body=sub_body_copy,
+              results=sub_res_copy,
+              loc=sub.loc,
+              dim_facts=dict(sub.dim_facts),
+              dim_samples=dict(sub.dim_samples),
+              order_guards=list(sub.order_guards),
+              dim_guards=set(sub.dim_guards),
+              subfunctions=list(sub.subfunctions),
+              param_layouts=dict(sub.param_layouts),
+            )
+          )
+        else:
+          self.subfunctions.append(sub)
+      if sub_offset:
+        for st_sp in walk_ssa_stmts(spliced):
+          if isinstance(st_sp, ssa.CallSub):
+            st_sp.sub_idx += sub_offset
     out.extend(spliced)
 
     for r_ssa, out_v in zip(ad_fn.results, rec.out_vals):
@@ -4215,13 +4517,14 @@ class _DirectFunctionBuilder:
       dim_samples=dict(self.fn.dim_samples),
       order_guards=list(self.fn.order_guards),
       dim_guards=set(self.fn.dim_guards),
-      subfunctions=list(self.fn.subfunctions),
+      subfunctions=list(self.subfunctions),
       val_to_ir_var=self.val_to_ir_var,
       legacy_bufs=set(self.legacy_bufs),
       orig_owned_bufs=frozenset(v.uid for v in self.fn.scope.owned),
       param_layouts=self.param_layouts,
     )
     _prune_dead_pure_consts(ssa_fn)
+    _compact_unused_ssa_subfunctions(ssa_fn)
     op_counts = {"Map": 0, "Reduce": 0, "Recur": 0, "Expand": 0, "Scatter": 0}
     bridge_from = 0
     bridge_to = 0
@@ -4384,6 +4687,68 @@ def _prune_dead_pure_consts(ssa_fn: ssa.Function) -> None:
     used_ssa, used_ir = _collect_used()
     if not _prune_block(ssa_fn.body, used_ssa, used_ir):
       break
+
+
+def _compact_unused_ssa_subfunctions(ssa_fn: ssa.Function) -> None:
+  """Drop unreferenced subfunctions from ``ssa_fn.subfunctions`` and remap ``CallSub.sub_idx``."""
+  if not ssa_fn.subfunctions:
+    return
+  used: set[int] = set()
+  work_ssa: list[list[ssa.Stmt]] = [ssa_fn.body]
+  work_ir: list[list[ir.Stmt]] = []
+
+  def _mark(idx: int) -> None:
+    if 0 <= idx < len(ssa_fn.subfunctions) and idx not in used:
+      used.add(idx)
+      sf = ssa_fn.subfunctions[idx]
+      if isinstance(sf, ssa.Function):
+        work_ssa.append(sf.body)
+      else:
+        work_ir.append(sf.body)
+
+  while work_ssa or work_ir:
+    while work_ssa:
+      blk = work_ssa.pop()
+      for st in walk_ssa_stmts(blk):
+        if isinstance(st, ssa.CallSub):
+          _mark(st.sub_idx)
+        elif isinstance(st, ssa.LegacyStmt):
+          for ist in ir.walk_stmts([st.stmt]):
+            if isinstance(ist, ir.CallSub):
+              _mark(ist.sub_idx)
+    while work_ir:
+      iblk = work_ir.pop()
+      for ist in ir.walk_stmts(iblk):
+        if isinstance(ist, ir.CallSub):
+          _mark(ist.sub_idx)
+
+  if len(used) == len(ssa_fn.subfunctions):
+    return
+  remap: dict[int, int] = {}
+  new_subs: list[ir.Function | ssa.Function] = []
+  for old_i, sf in enumerate(ssa_fn.subfunctions):
+    if old_i in used:
+      remap[old_i] = len(new_subs)
+      new_subs.append(sf)
+
+  def _remap_ssa_block(blk: list[ssa.Stmt]) -> None:
+    for st in walk_ssa_stmts(blk):
+      if isinstance(st, ssa.CallSub) and st.sub_idx in remap:
+        st.sub_idx = remap[st.sub_idx]
+      elif isinstance(st, ssa.LegacyStmt):
+        for ist in ir.walk_stmts([st.stmt]):
+          if isinstance(ist, ir.CallSub) and ist.sub_idx in remap:
+            ist.sub_idx = remap[ist.sub_idx]
+
+  _remap_ssa_block(ssa_fn.body)
+  for sf in new_subs:
+    if isinstance(sf, ssa.Function):
+      _remap_ssa_block(sf.body)
+    else:
+      for ist in ir.walk_stmts(sf.body):
+        if isinstance(ist, ir.CallSub) and ist.sub_idx in remap:
+          ist.sub_idx = remap[ist.sub_idx]
+  ssa_fn.subfunctions = new_subs
 
 
 __all__ = ["DirectSSAEmitter"]

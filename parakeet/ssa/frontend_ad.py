@@ -128,6 +128,7 @@ class _SSAADTraceCtx:
   hooks: dict[int, tuple] = field(default_factory=dict)
   stmt_blame: dict[int, str] = field(default_factory=dict)
   blame_override: str | None = None
+  modular_subs: dict[Any, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -531,6 +532,22 @@ def _inline_ad_fn(
   base_len = len(el.block)
   cloned_body = cloner.block(body_to_inline)
 
+  # Merge any modular subfunctions from ad_ir_fn into the active subfunction table and remap CallSub indices.
+  if ad_ir_fn.subfunctions:
+    ssa_ctx = getattr(el, "_ssa_ad_ctx", None)
+    target_subs = ssa_ctx.subfunctions if ssa_ctx is not None else el.subfunctions
+    sub_offset = len(target_subs)
+    for sub in ad_ir_fn.subfunctions:
+      if sub_offset:
+        for st_sub in ir.walk_stmts(sub.body):
+          if isinstance(st_sub, ir.CallSub):
+            st_sub.sub_idx += sub_offset
+      target_subs.append(sub)
+    if sub_offset:
+      for st_cb in ir.walk_stmts(cloned_body):
+        if isinstance(st_cb, ir.CallSub):
+          st_cb.sub_idx += sub_offset
+
   el.block.extend(cloned_body)
   if split_idx_out is not None and (ad_split := getattr(ad_ir_fn, "_vjp_split_idx", None)) is not None:
     split_idx_out.append(base_len + ad_split)
@@ -578,7 +595,7 @@ def _emit_or_lift_ssa(el, ir_fn: Function, *, run_loop_lift: bool = False) -> ss
   direct_fn, bailout = el.ssa_emitter.emit_function(ir_fn, lift_control_flow=True, verify=True, for_ad=True)
   if direct_fn is None:
     raise _SSAAdFallback(bailout or "direct_ssa_failed")
-  if run_loop_lift and not ir_fn.subfunctions:
+  if run_loop_lift:
     from .loop_lift import lift_ssa_loops
 
     has_legacy = bool((getattr(direct_fn, "_ssa_lift_stats", None) or {}).get("legacy_stmts"))
@@ -593,10 +610,10 @@ def _lift_and_check_ssa(primal_fn: Function, *, el=None) -> ssa.Function:
 
   stmt_blame: dict[int, str] = getattr(primal_fn.scope, "_ssa_stmt_blame", {})
   legacy_stmts: list[ir.Stmt] = []
-  has_callsub = False
+  has_unlifted_callsub = False
 
-  def _collect_legacy(block: list[ssa.Stmt]) -> None:
-    nonlocal has_callsub
+  def _collect_legacy(block: list[ssa.Stmt], cur_subs: list) -> None:
+    nonlocal has_unlifted_callsub
     for st in block:
       if isinstance(st, ssa.CustomAD):
         # CustomAD.primal_body is opaque to AD (differentiated via s.vjp_rule / s.jvp_rule)
@@ -604,11 +621,15 @@ def _lift_and_check_ssa(primal_fn: Function, *, el=None) -> ssa.Function:
       if isinstance(st, ssa.LegacyStmt):
         legacy_stmts.append(st.stmt)
       if isinstance(st, ssa.CallSub):
-        has_callsub = True
+        if not (0 <= st.sub_idx < len(cur_subs)) or not isinstance(cur_subs[st.sub_idx], ssa.Function):
+          has_unlifted_callsub = True
       for sub in ssa.ssa_sub_blocks(st):
-        _collect_legacy(sub)
+        _collect_legacy(sub, cur_subs)
 
-  _collect_legacy(ssa_fn.body)
+  _collect_legacy(ssa_fn.body, ssa_fn.subfunctions)
+  for sub in ssa_fn.subfunctions:
+    if isinstance(sub, ssa.Function):
+      _collect_legacy(sub.body, sub.subfunctions)
   if legacy_stmts:
     for lst in legacy_stmts:
       for sub in ir.walk_stmts([lst]):
@@ -620,7 +641,7 @@ def _lift_and_check_ssa(primal_fn: Function, *, el=None) -> ssa.Function:
           if (bname := stmt_blame.get(id(sub))) is not None:
             raise UnsupportedError(f"cannot differentiate through {bname}(): its derivative is not implemented")
     raise _SSAAdFallback(f"unlifted {type(legacy_stmts[0]).__name__}")
-  if has_callsub:
+  if has_unlifted_callsub:
     raise _SSAAdFallback("unlifted CallSub")
   if stmt_blame:
     # Direct SSA emission + lift_ssa_loops lifts nested loops inside ssa.Map without LegacyStmt;

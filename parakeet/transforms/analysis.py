@@ -863,7 +863,8 @@ class IndexFacts:
         if a is raw_args[0] and b is raw_args[1]:
           return e
         return Prim(op, (a, b), e.type)
-      args = tuple(self.resolve(x, budget - 1) for x in raw_args)
+      next_b = min(budget - 1, 4) if e.op == "select" else budget - 1  # type: ignore[union-attr]
+      args = tuple(self.resolve(x, next_b) for x in raw_args)
       if all(x is y for x, y in zip(args, raw_args)):
         return e
       return Prim(e.op, args, e.type)  # type: ignore[union-attr]
@@ -937,7 +938,8 @@ class IndexFacts:
       args = e.args  # type: ignore[union-attr]
       if len(args) == 2:
         return ("p", e.op, (self._struct_key(args[0], budget - 1), self._struct_key(args[1], budget - 1)))  # type: ignore[union-attr]
-      return ("p", e.op, tuple(self._struct_key(a, budget - 1) for a in args))  # type: ignore[union-attr]
+      next_b = min(budget - 1, 4) if e.op == "select" else budget - 1  # type: ignore[union-attr]
+      return ("p", e.op, tuple(self._struct_key(a, next_b) for a in args))  # type: ignore[union-attr]
     if t is ir.Cast:
       return ("t", e.type, self._struct_key(e.arg, budget - 1))  # type: ignore[union-attr]
     if t is Load:

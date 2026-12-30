@@ -54,7 +54,8 @@ def test_algebraic_graph_lifts_outlined_subfunctions():
   mask = np.tril(np.ones((8, 8), dtype=np.bool_))
   p6 = init_params(32, 8, 16, 6, rng)
 
-  el, arg_names, arg_keys = _elaborate_no_jit(loss, (p6, tokens, targets, mask), {})
+  with par.options(skip_transforms=("modular subfunctions",)):
+    el, arg_names, arg_keys = _elaborate_no_jit(loss, (p6, tokens, targets, mask), {})
   assert outline_repeated_blocks(el.function)
   assert len(el.function.subfunctions) >= 1
   leaves = [(f"p_{i}", p, 0) for i, p in enumerate(el.function.params)]

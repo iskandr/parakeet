@@ -678,10 +678,18 @@ def clone_ssa_stmt(
 
   if isinstance(s, ssa.CallSub):
     new_args = tuple(subst_ssa_expr(a, vm, sm) for a in s.args)
-    new_outs = tuple(_fresh_val(o, vm, sm, suffix) for o in s.outs)
-    for old_o, new_o in zip(s.outs, new_outs):
-      sm[old_o.uid] = new_o
-    return ssa.CallSub(sub_idx=s.sub_idx, args=new_args, outs=new_outs, slot_base=s.slot_base, ir_outs=())
+    new_outs_list: list[ssa.Val | None] = [None] * len(s.outs)
+    for k, o in enumerate(s.outs):
+      if o.is_scalar:
+        no = _fresh_val(o, vm, sm, suffix)
+        sm[o.uid] = no
+        new_outs_list[k] = no
+    for k, o in enumerate(s.outs):
+      if new_outs_list[k] is None:
+        no = _fresh_val(o, vm, sm, suffix)
+        sm[o.uid] = no
+        new_outs_list[k] = no
+    return ssa.CallSub(sub_idx=s.sub_idx, args=new_args, outs=tuple(new_outs_list), slot_base=s.slot_base, ir_outs=())  # type: ignore[arg-type]
 
   if isinstance(s, ssa.BridgeFromBuf):
     nv = _fresh_val(s.result, vm, sm, suffix)
