@@ -824,27 +824,41 @@ def run_tier(
       "--ssh-flag=-oTCPKeepAlive=yes",
     ]
     # Run detached on the VM so a transient IAP/Wi-Fi blip never kills a 20+ min benchmark.
+    # Spawn via python3 Popen(close_fds=True, start_new_session=True) so ssh never blocks waiting
+    # on an inherited descriptor from the remote background shell.
     launch_cmd = (
       "rm -f ~/parakeet-bench/run.rc ~/parakeet-bench/run.log && "
-      "nohup bash -c 'bash ~/parakeet-bench/run.sh > ~/parakeet-bench/run.log 2>&1; "
-      "echo $? > ~/parakeet-bench/run.rc' >/dev/null 2>&1 < /dev/null &"
+      "python3 -c 'import os, subprocess; "
+      'p = os.path.expanduser("~/parakeet-bench"); '
+      'cmd = "bash " + p + "/run.sh > " + p + "/run.log 2>&1; echo $? > " + p + "/run.rc"; '
+      'subprocess.Popen(["bash", "-c", cmd], '
+      "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+      "close_fds=True, start_new_session=True)'"
     )
-    subprocess.run(
-      [
-        gcloud,
-        "compute",
-        "ssh",
-        vm_name,
-        "--zone",
-        zone,
-        *proj_args,
-        *iap_args,
-        *ssh_keepalive,
-        "--command",
-        launch_cmd,
-      ],
-      check=True,
-    )
+    for launch_try in range(1, 5):
+      lproc = subprocess.run(
+        [
+          gcloud,
+          "compute",
+          "ssh",
+          vm_name,
+          "--zone",
+          zone,
+          *proj_args,
+          *iap_args,
+          *ssh_keepalive,
+          "--command",
+          launch_cmd,
+        ],
+        check=False,
+      )
+      if lproc.returncode == 0:
+        break
+      if lproc.returncode == 255 and launch_try < 4:
+        print(f"Transient SSH launch error (try {launch_try}/4); retrying...", file=sys.stderr, flush=True)
+        time.sleep(5)
+        continue
+      raise subprocess.CalledProcessError(lproc.returncode, lproc.args)
     wait_cmd = (
       "n=0; while [ ! -f ~/parakeet-bench/run.rc ]; do "
       "sleep 5; n=$((n+1)); "

@@ -139,9 +139,9 @@ def test_modular_subfn_ad_compile_scaling_o1_in_depth():
     def f(p, tok, tgt, m):
       return vg(p, tok, tgt, m)
 
-    t0 = time.perf_counter()
+    t0 = time.process_time()
     spec = f.specialize(params, tokens, targets, mask)
-    elapsed = time.perf_counter() - t0
+    elapsed = time.process_time() - t0
     return spec, elapsed
 
   # Warm up JIT infrastructure once at L=2
@@ -153,13 +153,17 @@ def test_modular_subfn_ad_compile_scaling_o1_in_depth():
   assert len(spec2.function.subfunctions) == len(spec4.function.subfunctions) == len(spec12.function.subfunctions)
   assert len(spec12.function.subfunctions) <= 4
 
-  # O(1) IR growth from L=4 to L=12 (only extra CallSub dispatch lines, not 8x unrolled layer bodies)
+  # O(1) IR and generated C source growth from L=4 to L=12 (only extra CallSub dispatch lines,
+  # not 8x unrolled layer bodies)
   ir4_lines = spec4.ir.count("\n")
   ir12_lines = spec12.ir.count("\n")
   assert ir12_lines - ir4_lines < 400, f"IR grew too fast: {ir4_lines} -> {ir12_lines}"
+  c4_lines = spec4.source.count("\n")
+  c12_lines = spec12.source.count("\n")
+  assert c12_lines < c4_lines * 1.35, f"Generated C grew too fast: {c4_lines} -> {c12_lines}"
 
-  # Compile time for 3x deeper stack (L=12 vs L=4) must stay well below linear 3x scaling
-  assert t12 < max(t4 * 2.5, t4 + 2.0), f"Compile time scaled poorly: L=4 {t4:.2f}s vs L=12 {t12:.2f}s"
+  # Compiler CPU time for 3x deeper stack (L=12 vs L=4) must stay well below linear 3x scaling
+  assert t12 < max(t4 * 2.5, t4 + 2.0), f"Compile CPU time scaled poorly: L=4 {t4:.2f}s vs L=12 {t12:.2f}s"
 
 
 def test_modular_subfn_jvp_and_hvp_parity():
@@ -661,8 +665,8 @@ def test_modular_subfn_module_closure_and_vjp_apply_parity():
 
 
 def test_single_call_compact_modular_subfn_inlined_for_groupby_fusion():
-  """Distinct static aggregations in GroupBy.agg produce single-call compact modular
-  subfunctions that must inline in boundary_peel so sibling scatter fusion stays intact."""
+  """Distinct static aggregations in GroupBy.agg must not outline single-use dispatch
+  helpers or eagerly materialize delayed filtered columns, preserving sibling scatter fusion."""
   import parakeet.pandas as ppd
 
   @par.jit
@@ -688,7 +692,15 @@ def test_single_call_compact_modular_subfn_inlined_for_groupby_fusion():
     }
   )
   spec = gb_agg.specialize(df)
+  with par.options(skip_transforms=("modular subfunctions",)):
+    spec_ref = gb_agg.specialize(df)
+  with par.options(skip_transforms=("boundary peeling",)):
+    spec_no_peel = gb_agg.specialize(df)
   assert not any(sf.name.startswith("mod__dispatch_agg_memo") for sf in spec.function.subfunctions)
+  assert not any(sf.name.startswith("mod__dispatch_agg_memo") for sf in spec_no_peel.function.subfunctions)
+  par_opt = sum(1 for st in ir.walk_stmts(spec.function.body) if isinstance(st, ir.ParLoop))
+  par_ref = sum(1 for st in ir.walk_stmts(spec_ref.function.body) if isinstance(st, ir.ParLoop))
+  assert par_opt == par_ref, f"Expected identical fused ParLoop count ({par_opt} vs {par_ref})"
   out_opt = gb_agg(df)
   with par.options(skip_transforms=("modular subfunctions",)):
     out_ref = gb_agg(df)

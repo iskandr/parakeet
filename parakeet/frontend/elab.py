@@ -3829,10 +3829,16 @@ class Elaborator(ArrayMixin):
     if items and _loop_transfers(node.body):
       raise self.error(UnsupportedError, "break/continue in an unrolled differentiated loop is unsupported", node)
     prev_hint = self._modular_call_hint
+    item_hints: list[int] | None = None
     if len(items) >= 2:
-      self._modular_call_hint = max(prev_hint, len(items))
+      from .modular import unrolled_item_repeat_counts
+
+      item_hints = unrolled_item_repeat_counts(items, self.not_one)
     try:
-      for item in items:
+      for idx, item in enumerate(items):
+        if item_hints is not None:
+          cnt = item_hints[idx]
+          self._modular_call_hint = max(prev_hint, cnt) if cnt >= 2 else prev_hint
         self.assign(node.target, item)
         if self.exec_block(node.body):
           return True
