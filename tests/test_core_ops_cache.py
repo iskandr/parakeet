@@ -680,6 +680,61 @@ def test_core_op_error_metadata_persists_across_eviction_and_subprocess(tmp_path
   assert d2["stats"]["core_op_compile_count"] == 0
   assert d2["stats"]["core_op_cache_hits"] == 2
 
+  # Regression for #890: moving an unchanged @core_op (and helper) to another file/line hits the disk cache
+  # AND rebinds exception source notes to the active file and line, matching a cold compile exactly.
+  shared_cache = tmp_path / "shared_890"
+  fresh_cache = tmp_path / "fresh_890"
+  loc_a = tmp_path / "loc_a.py"
+  loc_b = tmp_path / "loc_b.py"
+  loc_c = tmp_path / "loc_c.py"
+  body_890 = (
+    "import json, numpy as np\n"
+    "from parakeet.core_ops import core_op, get_core_op_stats\n"
+    "def helper(x, i):\n"
+    "  return x[i]\n"
+    "@core_op\n"
+    "def at(x, i):\n"
+    "  return helper(x, i)\n"
+    "try:\n"
+    "  at(np.ones(3), 4)\n"
+    "except IndexError as e:\n"
+    "  print(json.dumps({'msg': str(e), 'notes': list(getattr(e, '__notes__', [])), 'stats': get_core_op_stats()}))\n"
+  )
+  loc_a.write_text(body_890, encoding="utf-8")
+  loc_b.write_text("\n\n\n\n\n" + body_890, encoding="utf-8")
+  # Intra-function blank line changes relative offset inside helper -> must recompile with new line number
+  loc_c.write_text(body_890.replace("  return x[i]\n", "\n  return x[i]\n"), encoding="utf-8")
+
+  ra = subprocess.run(
+    [sys.executable, str(loc_a)], env=_subprocess_env(shared_cache), check=True, capture_output=True, text=True
+  )
+  rb_warm = subprocess.run(
+    [sys.executable, str(loc_b)], env=_subprocess_env(shared_cache), check=True, capture_output=True, text=True
+  )
+  rb_cold = subprocess.run(
+    [sys.executable, str(loc_b)], env=_subprocess_env(fresh_cache), check=True, capture_output=True, text=True
+  )
+  rc = subprocess.run(
+    [sys.executable, str(loc_c)], env=_subprocess_env(shared_cache), check=True, capture_output=True, text=True
+  )
+
+  da = json.loads(ra.stdout.strip().splitlines()[-1])
+  db_warm = json.loads(rb_warm.stdout.strip().splitlines()[-1])
+  db_cold = json.loads(rb_cold.stdout.strip().splitlines()[-1])
+  dc = json.loads(rc.stdout.strip().splitlines()[-1])
+
+  assert da["stats"]["core_op_compile_count"] == 1
+  assert any("loc_a.py" in n and ":4" in n for n in da["notes"])
+  assert db_warm["stats"]["core_op_compile_count"] == 0
+  assert db_warm["stats"]["core_op_cache_hits"] == 1
+  assert db_warm["msg"] == db_cold["msg"]
+  assert db_warm["notes"] == db_cold["notes"]
+  assert any("loc_b.py" in n and ":9" in n for n in db_warm["notes"])
+  assert not any("loc_a.py" in n for n in db_warm["notes"])
+  # Intra-function line shift invalidates key and reports line 5 in loc_c.py
+  assert dc["stats"]["core_op_compile_count"] == 1
+  assert any("loc_c.py" in n and ":5" in n for n in dc["notes"])
+
 
 def test_core_op_disk_cache_tracks_transitive_helpers_across_processes(tmp_path):
   """Regression for #806: disk cache fingerprints transitive helpers and declines untrackable deps."""
