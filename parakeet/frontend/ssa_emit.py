@@ -3185,13 +3185,25 @@ class _DirectFunctionBuilder:
       nstr = tuple(cloner.expr(st) for st in arr.strides) if arr.strides is not None else None
       npar = _clone_arr(arr.view_parent) if arr.view_parent is not None else None
       nspec = arr.view_spec
-      if nspec is not None and nspec[0] == "slice":
-        nspec = (
-          "slice",
-          tuple(cloner.expr(e) for e in nspec[1]),
-          tuple(cloner.expr(e) for e in nspec[2]),
-          tuple(cloner.expr(e) for e in nspec[3]),
-        )
+      if nspec is not None:
+        if nspec[0] == "slice":
+          nspec = (
+            "slice",
+            tuple(cloner.expr(e) for e in nspec[1]),
+            tuple(cloner.expr(e) for e in nspec[2]),
+            tuple(cloner.expr(e) for e in nspec[3]),
+          )
+        elif nspec[0] == "remap":
+          nspec = (
+            "remap",
+            tuple((j, cloner.expr(b), cloner.expr(st)) for j, b, st in nspec[1]),
+          )
+        elif nspec[0] == "reshape":
+          nspec = (
+            "reshape",
+            tuple(cloner.expr(d) for d in nspec[1]),
+            tuple(cloner.expr(d) for d in nspec[2]),
+          )
       res = ArrayVal(
         arr.elt,
         nshp,
@@ -3199,9 +3211,9 @@ class _DirectFunctionBuilder:
         offset=noff,
         strides=nstr,
         contig=arr.contig,
-        view_parent=npar,
-        view_spec=nspec,
       )
+      res.view_parent = npar
+      res.view_spec = nspec
       arr_clone_cache[id(arr)] = res
       return res
 
