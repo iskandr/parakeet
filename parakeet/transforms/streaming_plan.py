@@ -1,4 +1,4 @@
-"""Data-parallel streaming analysis, predicate pushdown, and algebraic StreamPlan execution (#765).
+"""Data-parallel streaming analysis, predicate pushdown, and StreamPlan execution (#765).
 
 Classifies arbitrary ``@par.jit`` / IR functions operating over a
 :class:`~parakeet.transforms.algebraic_graph.StreamedAxis` purely from
@@ -7,35 +7,39 @@ and inferred :class:`~parakeet.transforms.algebraic_properties.CoupledGroupLaw`
 witness lattice (never a fixed aggregation allowlist), decomposing streaming
 programs into ``(init, update_chunk, merge_states, finalize)`` plans:
 
-* **Chunk-local streaming** (``Map`` / ``Expand`` / ``Filter``): ``O(chunk)`` RAM/VRAM.
+* **Chunk-local streaming** (``Map`` / ``Expand`` / ``Filter`` / inner-axis
+  ``Reduce`` & ``Recur``): ``O(chunk)`` RAM/VRAM.
 * **Associative monoid reductions, folds & scatters** (``Reduce`` / ``Scatter``
-  with ``Assoc`` / ``CommAssoc`` / ``CommAssocIdemp`` / ``RescaledMonoid`` /
-  ``WitnessedMonoid`` / ``Semiring``): ``O(1)`` GPU-resident state (or VRAM-watermarked
-  spillable ``GroupMap`` for dynamic-key grouped aggregations).
-* **Associative prefix scans** (``Recur`` with associative combiner): GPU-resident
-  running carry ``carry <- carry (+) chunk_scan(chunk_c)``.
+  eliminating the streamed axis with ``Assoc`` / ``CommAssoc`` / ``CommAssocIdemp`` /
+  ``RescaledMonoid`` / ``WitnessedMonoid`` / ``Semiring``): ``O(1)`` GPU-resident
+  state (or VRAM-watermarked spillable ``GroupMap`` for dynamic-key grouped aggregations).
+* **Associative prefix scans** (``Recur`` with causal streamed axis and associative
+  combiner): GPU-resident running carry ``carry <- carry (+) chunk_scan(chunk_c)``.
 * **Multi-pass vs. non-streamable static checks**: detects 2-pass statistics-then-map
   queries (e.g. z-score) requiring ``source.rewind()`` (raising
   :class:`NonRewindableStreamError` on one-shot pipes) and statically diagnoses
-  globally blocking ops (e.g. global ``sort`` or arbitrary cross-chunk gather) via
-  :class:`NonStreamableError`.
+  globally blocking ops (e.g. global ``sort``, cross-chunk gather, reversed/strided/shifted
+  views, or fixed-row scalar loads) via :class:`NonStreamableError`.
 * **Unified column projection & conservative row-group predicate pushdown**:
-  reuses :mod:`parakeet.transforms.live_fields` when available (and IR buffer
-  reachability otherwise) to skip unread Parquet/Arrow columns and extracts
-  conservative min/max :class:`PredicateClause` filters.
+  uses :mod:`parakeet.transforms.live_fields` to skip unread Parquet/Arrow columns
+  and extracts conservative min/max :class:`PredicateClause` filters proven
+  necessary for every observable output and effect.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 import numpy as np
 
+from ..ndtypes import BufType, ScalarType
 from ..syntax import ir
 from .algebraic_graph import (
   AlgebraicGraph,
+  CallNode,
   ExpandExpr,
   InputNode,
   MapExpr,
@@ -47,6 +51,7 @@ from .algebraic_graph import (
   lift_algebraic_graph,
 )
 from .algebraic_properties import CoupledGroupLaw
+from .live_fields import analyze_live_fields
 
 StreamMode = Literal[
   "chunk_local",
@@ -89,15 +94,36 @@ class PredicateClause:
   op: Literal["eq", "ne", "lt", "le", "gt", "ge"]
   value: int | float
 
-  def may_match_stats(self, min_val: int | float | None, max_val: int | float | None) -> bool:
-    """Return ``False`` if a row group with ``[min_val, max_val]`` can be safely skipped."""
+  def may_match_stats(
+    self,
+    min_val: int | float | None,
+    max_val: int | float | None,
+    *,
+    has_nan: bool | None = None,
+  ) -> bool:
+    """Return ``False`` only if a row group with ``[min_val, max_val]`` cannot match.
+
+    For floating-point inequality (``op == "ne"``), a NaN element always
+    satisfies ``x != v``, so the group is pruned only when ``has_nan is False``
+    (or exact integer bounds prove no NaNs are possible when ``has_nan is None``).
+    """
     if min_val is None or max_val is None:
       return True
     v = self.value
+    if (
+      (isinstance(min_val, float) and math.isnan(min_val))
+      or (isinstance(max_val, float) and math.isnan(max_val))
+      or (isinstance(v, float) and math.isnan(v))
+    ):
+      return True
+    if min_val > max_val:
+      return True
     if self.op == "eq":
       return min_val <= v <= max_val
     if self.op == "ne":
-      return not (min_val == v and max_val == v)
+      if has_nan is False:
+        return not (min_val == v and max_val == v)
+      return True
     if self.op == "gt":
       return max_val > v
     if self.op == "ge":
@@ -182,54 +208,17 @@ def _extract_param_buf_names(fn: ir.Function, column_names: Sequence[str] | None
 
 
 def _compute_live_columns(fn: ir.Function, buf_to_col: dict[int, str]) -> tuple[str, ...]:
-  """Compute live input columns via unified inter-procedural ``LiveFields`` (#762 -> #765)."""
-  # Prefer Phase 2A's unified inter-procedural LiveFields pass directly (handles CallSub + shape-only params)
-  try:
-    from .live_fields import analyze_live_fields  # type: ignore[import-not-found]
-
-    info = analyze_live_fields(fn)
-    ordered_lf: list[str] = []
-    seen_lf: set[str] = set()
-    for p_idx, p in enumerate(fn.params):
-      if isinstance(p, ir.ArrayParam) and p.buf.uid in buf_to_col and info.is_buf_live(p_idx):
-        col = buf_to_col[p.buf.uid]
-        if col not in seen_lf:
-          ordered_lf.append(col)
-          seen_lf.add(col)
-    return tuple(ordered_lf)
-  except ImportError:
-    pass
-
-  # Direct IR reachability fallback when LiveFields module is absent
-  used_uids: set[int] = set()
-
-  def _scan_fn(f: ir.Function) -> None:
-    for st in ir.walk_stmts(f.body):
-      for ex in ir.stmt_exprs(st):
-        for node in ir.walk_expr(ex):
-          if isinstance(node, ir.Load) and isinstance(node.buf, ir.Var):
-            used_uids.add(node.buf.uid)
-          elif isinstance(node, ir.Var) and node.uid in buf_to_col:
-            used_uids.add(node.uid)
-      if isinstance(st, ir.Store) and isinstance(st.buf, ir.Var):
-        used_uids.add(st.buf.uid)
-      elif isinstance(st, ir.CallSub):
-        for a in st.args:
-          if isinstance(a, ir.Var) and a.uid in buf_to_col:
-            used_uids.add(a.uid)
-    for r in f.results:
-      rb = r.buf if isinstance(r, ir.ArrayResult) else r
-      if isinstance(rb, ir.Var) and rb.uid in buf_to_col:
-        used_uids.add(rb.uid)
-
-  _scan_fn(fn)
-  ordered: list[str] = []
-  seen: set[str] = set()
-  for uid, col in buf_to_col.items():
-    if uid in used_uids and col not in seen:
-      ordered.append(col)
-      seen.add(col)
-  return tuple(ordered)
+  """Compute live input columns via unified inter-procedural ``LiveFields``."""
+  info = analyze_live_fields(fn)
+  ordered_lf: list[str] = []
+  seen_lf: set[str] = set()
+  for p_idx, p in enumerate(fn.params):
+    if isinstance(p, ir.ArrayParam) and p.buf.uid in buf_to_col and info.is_buf_live(p_idx):
+      col = buf_to_col[p.buf.uid]
+      if col not in seen_lf:
+        ordered_lf.append(col)
+        seen_lf.add(col)
+  return tuple(ordered_lf)
 
 
 _FLIP_CMP: dict[str, Literal["eq", "ne", "lt", "le", "gt", "ge"]] = {
@@ -241,76 +230,473 @@ _FLIP_CMP: dict[str, Literal["eq", "ne", "lt", "le", "gt", "ge"]] = {
   "ge": "le",
 }
 
+_FLOAT_SIG_BITS: dict[str, int] = {
+  "bfloat16": 8,
+  "float16": 11,
+  "float32": 24,
+  "float64": 53,
+}
 
-def _extract_predicate_clauses(fn: ir.Function, buf_to_col: dict[int, str]) -> tuple[PredicateClause, ...]:
-  """Extract conservative ``col <cmp> const`` clauses from entry filter / where IR."""
-  clauses: list[PredicateClause] = []
-  seen: set[PredicateClause] = set()
+_LOSSLESS_FLOAT_WIDEN: frozenset[tuple[str, str]] = frozenset(
+  {
+    ("float16", "float32"),
+    ("float16", "float64"),
+    ("bfloat16", "float32"),
+    ("bfloat16", "float64"),
+    ("float32", "float64"),
+  }
+)
 
-  def _const_num(e: ir.Expr) -> int | float | None:
-    if isinstance(e, ir.Cast):
-      return _const_num(e.arg)
-    if isinstance(e, ir.Const) and isinstance(e.value, (int, float)) and not isinstance(e.value, bool):
-      return e.value
+
+def _is_lossless_order_preserving_cast(src_type: Any, dst_type: Any) -> bool:
+  """Return True iff casting ``src_type -> dst_type`` is strictly lossless and order-preserving
+  over the entire domain of ``src_type``."""
+  if not isinstance(src_type, ScalarType) or not isinstance(dst_type, ScalarType):
+    return False
+  s = src_type.strong
+  d = dst_type.strong
+  if s.name == d.name:
+    return True
+  if s.kind == "i" and d.kind == "i":
+    return d.bits >= s.bits
+  if s.kind == "u" and d.kind == "u":
+    return d.bits >= s.bits
+  if s.kind == "u" and d.kind == "i":
+    return d.bits > s.bits
+  if s.kind == "f" and d.kind == "f":
+    return (s.name, d.name) in _LOSSLESS_FLOAT_WIDEN
+  if s.kind in ("i", "u") and d.kind == "f":
+    sig_bits = _FLOAT_SIG_BITS.get(d.name)
+    if sig_bits is None:
+      return False
+    req_bits = s.bits if s.kind == "u" else (s.bits - 1)
+    return req_bits <= sig_bits
+  return False
+
+
+def _eval_const_num(e: ir.Expr) -> int | float | None:
+  """Evaluate a numeric IR constant expression preserving exact int/float value."""
+  if isinstance(e, ir.Const):
+    if isinstance(e.value, bool):
+      return None
+    if isinstance(e.value, int):
+      return int(e.value)
+    if isinstance(e.value, float):
+      return None if math.isnan(e.value) else float(e.value)
     return None
+  if isinstance(e, ir.Cast):
+    inner = _eval_const_num(e.arg)
+    if inner is None:
+      return None
+    if not isinstance(e.type, ScalarType):
+      return None
+    dst = e.type.strong
+    if _is_lossless_order_preserving_cast(e.arg.type, dst):
+      return float(inner) if dst.kind == "f" else int(inner)
+    # Narrowing/cross-kind cast on a constant: evaluate exact cast value if representable without wrap.
+    try:
+      if dst.kind == "f":
+        val = float(np.dtype(dst.name).type(inner))
+        return None if math.isnan(val) else val
+      if dst.kind in ("i", "u") and isinstance(inner, int):
+        info = np.iinfo(np.dtype(dst.name))
+        if int(info.min) <= inner <= int(info.max):
+          return int(inner)
+    except Exception:  # noqa: BLE001
+      return None
+    return None
+  return None
 
-  def _col_load(e: ir.Expr, env: dict[int, ir.Expr]) -> str | None:
+
+def _meet_guards(
+  a: frozenset[PredicateClause] | None,
+  b: frozenset[PredicateClause] | None,
+) -> frozenset[PredicateClause] | None:
+  """Lattice meet over row-group guards (``None`` = independent of stream; ``frozenset`` = required clauses)."""
+  if a is None:
+    return b
+  if b is None:
+    return a
+  return a & b
+
+
+def _extract_predicate_clauses(
+  fn: ir.Function,
+  buf_to_col: dict[int, str],
+  streamed_buf_uids: set[int] | None = None,
+) -> tuple[PredicateClause, ...]:
+  """Extract conservative ``col <cmp> const`` clauses proven necessary for EVERY observable output and effect.
+
+  Never extracts clauses from conditional value expressions (``IndexMap`` ``select`` /
+  ``np.where``), only propagates comparisons across strictly lossless order-preserving
+  casts, and intersects the guard sets across every observable output and effect.
+  """
+  if streamed_buf_uids is None:
+    streamed_buf_uids = set(buf_to_col.keys())
+
+  streamed_len_uids: set[int] = set()
+  streamed_off_uids: set[int] = set()
+  param_buf_uids: set[int] = set()
+  for p in fn.params:
+    if isinstance(p, ir.ArrayParam):
+      param_buf_uids.add(p.buf.uid)
+      if p.buf.uid in streamed_buf_uids:
+        if isinstance(p.offset, ir.Var):
+          streamed_off_uids.add(p.offset.uid)
+        if p.shape and isinstance(p.shape[0], ir.Var):
+          streamed_len_uids.add(p.shape[0].uid)
+
+  # Map each Var/buffer UID -> guard lattice value:
+  #   None: does not depend on streamed rows
+  #   frozenset[PredicateClause]: depends only on streamed rows satisfying ALL clauses in the set
+  #   frozenset(): depends on unguarded streamed rows
+  var_guard: dict[int, frozenset[PredicateClause] | None] = {}
+  for uid in streamed_buf_uids:
+    var_guard[uid] = frozenset()
+  for uid in streamed_len_uids:
+    var_guard[uid] = frozenset()
+
+  # Track IndexFilter outputs: idx_buf_uid -> (count_uid, filter_clauses)
+  filter_info: dict[int, tuple[int, frozenset[PredicateClause]]] = {}
+  # Track 1D elementwise bool map expressions so unfused mask arrays still resolve cleanly
+  buf_elem_expr: dict[int, tuple[ir.Var, ir.Expr, dict[int, ir.Expr]]] = {}
+  # Preserve deterministic first-seen order of clauses
+  clause_order: list[PredicateClause] = []
+  clause_seen: set[PredicateClause] = set()
+
+  def _record_clause(cl: PredicateClause) -> PredicateClause:
+    if cl not in clause_seen:
+      clause_seen.add(cl)
+      clause_order.append(cl)
+    return cl
+
+  def _col_load_at(e: ir.Expr, env: dict[int, ir.Expr], target_idx_uid: int | None) -> str | None:
     if isinstance(e, ir.Cast):
-      return _col_load(e.arg, env)
+      if not _is_lossless_order_preserving_cast(e.arg.type, e.type):
+        return None
+      return _col_load_at(e.arg, env, target_idx_uid)
     if isinstance(e, ir.Var) and e.uid in env:
-      return _col_load(env[e.uid], env)
+      return _col_load_at(env[e.uid], env, target_idx_uid)
     if isinstance(e, ir.Load) and isinstance(e.buf, ir.Var) and e.buf.uid in buf_to_col:
+      if target_idx_uid is not None:
+        # Verify the load reads the current row index directly (not a constant/shifted row)
+        if not _expr_uses_var(e.index, target_idx_uid, env):
+          return None
       return buf_to_col[e.buf.uid]
     return None
 
-  def _visit_cond(cond: ir.Expr, env: dict[int, ir.Expr]) -> None:
+  def _expr_uses_var(e: ir.Expr, target_uid: int, env: dict[int, ir.Expr], _seen: frozenset[int] = frozenset()) -> bool:
+    if isinstance(e, ir.Var):
+      if e.uid == target_uid:
+        return True
+      if e.uid in env and e.uid not in _seen:
+        return _expr_uses_var(env[e.uid], target_uid, env, _seen | {e.uid})
+      return False
+    if isinstance(e, ir.Cast):
+      return _expr_uses_var(e.arg, target_uid, env, _seen)
+    if isinstance(e, ir.Prim):
+      return any(_expr_uses_var(a, target_uid, env, _seen) for a in e.args)
+    return False
+
+  def _extract_conjuncts(
+    cond: ir.Expr, env: dict[int, ir.Expr], target_idx_uid: int | None, _depth: int = 0
+  ) -> frozenset[PredicateClause]:
+    if _depth > 16:
+      return frozenset()
     if isinstance(cond, ir.Var) and cond.uid in env:
-      _visit_cond(env[cond.uid], env)
-      return
+      return _extract_conjuncts(env[cond.uid], env, target_idx_uid, _depth + 1)
+    if isinstance(cond, ir.Load) and isinstance(cond.buf, ir.Var) and cond.buf.uid in buf_elem_expr:
+      m_idx, m_expr, m_env = buf_elem_expr[cond.buf.uid]
+      if target_idx_uid is None or _expr_uses_var(cond.index, target_idx_uid, env):
+        return _extract_conjuncts(m_expr, m_env, m_idx.uid, _depth + 1)
+      return frozenset()
     if isinstance(cond, ir.Prim):
       if cond.op in ("and", "bitand") and len(cond.args) == 2:
-        _visit_cond(cond.args[0], env)
-        _visit_cond(cond.args[1], env)
-        return
+        return _extract_conjuncts(cond.args[0], env, target_idx_uid, _depth + 1) | _extract_conjuncts(
+          cond.args[1], env, target_idx_uid, _depth + 1
+        )
       if cond.op in _FLIP_CMP and len(cond.args) == 2:
         lhs, rhs = cond.args
-        c_lhs = _col_load(lhs, env)
-        v_rhs = _const_num(rhs)
+        c_lhs = _col_load_at(lhs, env, target_idx_uid)
+        v_rhs = _eval_const_num(rhs)
         if c_lhs is not None and v_rhs is not None:
-          cl = PredicateClause(c_lhs, cond.op, v_rhs)  # type: ignore[arg-type]
-          if cl not in seen:
-            seen.add(cl)
-            clauses.append(cl)
-          return
-        c_rhs = _col_load(rhs, env)
-        v_lhs = _const_num(lhs)
+          return frozenset({_record_clause(PredicateClause(c_lhs, cond.op, v_rhs))})  # type: ignore[arg-type]
+        c_rhs = _col_load_at(rhs, env, target_idx_uid)
+        v_lhs = _eval_const_num(lhs)
         if c_rhs is not None and v_lhs is not None:
-          cl = PredicateClause(c_rhs, _FLIP_CMP[cond.op], v_lhs)
-          if cl not in seen:
-            seen.add(cl)
-            clauses.append(cl)
+          return frozenset({_record_clause(PredicateClause(c_rhs, _FLIP_CMP[cond.op], v_lhs))})
+    return frozenset()
 
-  for st in ir.walk_stmts(fn.body):
-    local_env: dict[int, ir.Expr] = {}
-    if isinstance(st, ir.IndexFilter):
-      for b in st.body:
-        if isinstance(b, ir.Assign):
-          local_env[b.var.uid] = b.value
-      _visit_cond(st.keep, local_env)
-    elif isinstance(st, ir.IndexReduce) and st.where is not None:
-      for b in st.body:
-        if isinstance(b, ir.Assign):
-          local_env[b.var.uid] = b.value
-      _visit_cond(st.where, local_env)
-    elif isinstance(st, ir.IndexMap):
-      for b in st.body:
-        if isinstance(b, ir.Assign):
-          local_env[b.var.uid] = b.value
-        elif (
-          isinstance(b, ir.Store) and isinstance(b.value, ir.Prim) and b.value.op == "select" and len(b.value.args) == 3
-        ):
-          _visit_cond(b.value.args[0], local_env)
-  return tuple(clauses)
+  def _is_filter_indexed(
+    index_expr: ir.Expr,
+    local_env: dict[int, ir.Expr],
+    loop_idx_uids: set[int],
+    matching_filter_uids: dict[int, frozenset[PredicateClause]],
+  ) -> frozenset[PredicateClause] | None:
+    """If ``index_expr`` addresses axis 0 through a matching ``IndexFilter`` index buffer,
+    return that filter's guard clauses; otherwise ``None``."""
+    found: list[frozenset[PredicateClause]] = []
+
+    def _walk(e: ir.Expr, seen: frozenset[int]) -> None:
+      if isinstance(e, ir.Var):
+        if e.uid in local_env and e.uid not in seen:
+          _walk(local_env[e.uid], seen | {e.uid})
+        return
+      if isinstance(e, ir.Cast):
+        _walk(e.arg, seen)
+        return
+      if isinstance(e, ir.Load) and isinstance(e.buf, ir.Var) and e.buf.uid in matching_filter_uids:
+        if any(_expr_uses_var(e.index, lu, local_env) for lu in loop_idx_uids):
+          found.append(matching_filter_uids[e.buf.uid])
+        return
+      if isinstance(e, ir.Prim):
+        for a in e.args:
+          _walk(a, seen)
+
+    _walk(index_expr, frozenset())
+    if not found:
+      return None
+    acc: frozenset[PredicateClause] | None = None
+    for g in found:
+      acc = _meet_guards(acc, g)
+    return acc
+
+  def _expr_guard(
+    expr: ir.Expr,
+    local_env: dict[int, ir.Expr],
+    loop_idx_uids: set[int],
+    matching_filter_uids: dict[int, frozenset[PredicateClause]],
+    *,
+    where_guard: frozenset[PredicateClause] | None = None,
+  ) -> frozenset[PredicateClause] | None:
+    g: frozenset[PredicateClause] | None = None
+    for node in ir.walk_expr(expr):
+      if isinstance(node, ir.Load) and isinstance(node.buf, ir.Var):
+        buid = node.buf.uid
+        if buid in streamed_buf_uids:
+          fg = _is_filter_indexed(node.index, local_env, loop_idx_uids, matching_filter_uids)
+          if fg is not None:
+            g = _meet_guards(g, fg)
+          elif where_guard is not None:
+            g = _meet_guards(g, where_guard)
+          else:
+            g = _meet_guards(g, frozenset())
+        elif buid in filter_info:
+          g = _meet_guards(g, filter_info[buid][1])
+        else:
+          g = _meet_guards(g, var_guard.get(buid))
+      elif isinstance(node, ir.Var):
+        if node.uid in streamed_off_uids or node.uid in streamed_buf_uids or node.uid in loop_idx_uids:
+          continue
+        if node.uid in var_guard:
+          g = _meet_guards(g, var_guard[node.uid])
+    return g
+
+  def _matching_filters_for_shape(shape_exprs: Sequence[ir.Expr]) -> dict[int, frozenset[PredicateClause]]:
+    shape_uids = {d.uid for d in shape_exprs if isinstance(d, ir.Var)}
+    return {f_buf_uid: f_clauses for f_buf_uid, (cnt_uid, f_clauses) in filter_info.items() if cnt_uid in shape_uids}
+
+  observable_guards: list[frozenset[PredicateClause] | None] = []
+
+  def _process_stmts(stmts: Sequence[ir.Stmt]) -> None:
+    for st in stmts:
+      if isinstance(st, ir.Assign):
+        if isinstance(st.value, ir.RtCall) and not st.value.pure:
+          observable_guards.append(frozenset())
+        g = _expr_guard(st.value, {}, set(), {})
+        var_guard[st.var.uid] = g
+        continue
+
+      if isinstance(st, ir.IndexFilter):
+        local_env: dict[int, ir.Expr] = {}
+        for b in st.body:
+          if isinstance(b, ir.Assign):
+            local_env[b.var.uid] = b.value
+        base_g = var_guard.get(st.n.uid) if isinstance(st.n, ir.Var) else None
+        clauses = _extract_conjuncts(st.keep, local_env, st.index.uid)
+        combined = (base_g if base_g is not None else frozenset()) | clauses
+        if isinstance(st.out, ir.Var):
+          filter_info[st.out.uid] = (st.count.uid, combined)
+          var_guard[st.out.uid] = combined
+        var_guard[st.count.uid] = combined
+        continue
+
+      if isinstance(st, ir.IndexReduce):
+        local_env = {b.var.uid: b.value for b in st.body if isinstance(b, ir.Assign)}
+        loop_uids = {v.uid for v in st.index}
+        mf = _matching_filters_for_shape(st.shape)
+        wg: frozenset[PredicateClause] | None = None
+        if st.where is not None and len(st.index) == 1:
+          wc = _extract_conjuncts(st.where, local_env, st.index[0].uid)
+          if wc:
+            wg = wc
+        # Shape guard: if reducing over filtered nnz, inherits filter guard; if over unguarded n0 without where, unguarded
+        g: frozenset[PredicateClause] | None = None
+        for d in st.shape:
+          if isinstance(d, ir.Var) and d.uid in var_guard:
+            if d.uid in streamed_len_uids and wg is not None:
+              g = _meet_guards(g, wg)
+            else:
+              g = _meet_guards(g, var_guard[d.uid])
+        for b in ir.walk_stmts(st.body):
+          for ex in ir.stmt_exprs(b):
+            g = _meet_guards(g, _expr_guard(ex, local_env, loop_uids, mf, where_guard=wg))
+        for f in st.folds:
+          g = _meet_guards(g, _expr_guard(f.value, local_env, loop_uids, mf, where_guard=wg))
+          var_guard[f.result.uid] = g
+          for c in f.carries:
+            g = _meet_guards(g, _expr_guard(c.value, local_env, loop_uids, mf, where_guard=wg))
+            var_guard[c.result.uid] = g
+        continue
+
+      if isinstance(st, ir.IndexMap):
+        local_env = {b.var.uid: b.value for b in st.body if isinstance(b, ir.Assign)}
+        loop_uids = {v.uid for v in st.index}
+        mf = _matching_filters_for_shape(st.shape)
+        # First handle nested IndexReduce or IndexScan inside IndexMap
+        stmt_g: frozenset[PredicateClause] | None = None
+        for d in st.shape:
+          if isinstance(d, ir.Var) and d.uid in var_guard:
+            stmt_g = _meet_guards(stmt_g, var_guard[d.uid])
+        for b in st.body:
+          if isinstance(b, ir.IndexReduce):
+            r_env = {**local_env, **{rb.var.uid: rb.value for rb in b.body if isinstance(rb, ir.Assign)}}
+            r_loops = loop_uids | {v.uid for v in b.index}
+            r_mf = {**mf, **_matching_filters_for_shape(b.shape)}
+            r_wg: frozenset[PredicateClause] | None = None
+            if b.where is not None and len(b.index) == 1:
+              wc = _extract_conjuncts(b.where, r_env, b.index[0].uid)
+              if wc:
+                r_wg = wc
+            rg = stmt_g
+            for rb in ir.walk_stmts(b.body):
+              for ex in ir.stmt_exprs(rb):
+                rg = _meet_guards(rg, _expr_guard(ex, r_env, r_loops, r_mf, where_guard=r_wg))
+            for f in b.folds:
+              rg = _meet_guards(rg, _expr_guard(f.value, r_env, r_loops, r_mf, where_guard=r_wg))
+              var_guard[f.result.uid] = rg
+              for c in f.carries:
+                var_guard[c.result.uid] = rg
+          elif isinstance(b, ir.IndexScan):
+            s_env = {**local_env, **{sb.var.uid: sb.value for sb in b.body if isinstance(sb, ir.Assign)}}
+            s_loops = loop_uids | {b.index.uid}
+            sg = stmt_g
+            for sb in ir.walk_stmts([*b.body, *b.emit]):
+              for ex in ir.stmt_exprs(sb):
+                sg = _meet_guards(sg, _expr_guard(ex, s_env, s_loops, mf))
+            for em in b.emit:
+              if isinstance(em, ir.Store) and isinstance(em.buf, ir.Var):
+                var_guard[em.buf.uid] = _meet_guards(var_guard.get(em.buf.uid), sg)
+                if em.buf.uid in param_buf_uids:
+                  observable_guards.append(sg)
+          elif isinstance(b, ir.Store) and isinstance(b.buf, ir.Var):
+            sg = _meet_guards(stmt_g, _expr_guard(b.value, local_env, loop_uids, mf))
+            sg = _meet_guards(sg, _expr_guard(b.index, local_env, loop_uids, mf))
+            for assign_b in st.body:
+              if isinstance(assign_b, ir.Assign):
+                sg = _meet_guards(sg, _expr_guard(assign_b.value, local_env, loop_uids, mf))
+            var_guard[b.buf.uid] = _meet_guards(var_guard.get(b.buf.uid), sg)
+            if b.buf.uid in param_buf_uids:
+              observable_guards.append(sg)
+            if len(st.index) == 1 and isinstance(b.index, ir.Var) and b.index.uid == st.index[0].uid:
+              buf_elem_expr[b.buf.uid] = (st.index[0], b.value, local_env)
+        continue
+
+      if isinstance(st, ir.IndexScan):
+        local_env = {b.var.uid: b.value for b in st.body if isinstance(b, ir.Assign)}
+        loop_uids = {st.index.uid}
+        mf = _matching_filters_for_shape((st.n,))
+        sg = var_guard.get(st.n.uid) if isinstance(st.n, ir.Var) else None
+        for sub in ir.walk_stmts([*st.body, *st.emit]):
+          for ex in ir.stmt_exprs(sub):
+            sg = _meet_guards(sg, _expr_guard(ex, local_env, loop_uids, mf))
+        for em in st.emit:
+          if isinstance(em, ir.Store) and isinstance(em.buf, ir.Var):
+            var_guard[em.buf.uid] = _meet_guards(var_guard.get(em.buf.uid), sg)
+            if em.buf.uid in param_buf_uids:
+              observable_guards.append(sg)
+        continue
+
+      if isinstance(st, ir.IndexScatter):
+        local_env = {b.var.uid: b.value for b in st.body if isinstance(b, ir.Assign)}
+        loop_uids = {v.uid for v in st.index}
+        mf = _matching_filters_for_shape(st.shape)
+        wg = None
+        if st.where is not None and len(st.index) == 1:
+          wc = _extract_conjuncts(st.where, local_env, st.index[0].uid)
+          if wc:
+            wg = wc
+        sg: frozenset[PredicateClause] | None = None
+        for d in st.shape:
+          if isinstance(d, ir.Var) and d.uid in var_guard:
+            sg = _meet_guards(sg, wg if (d.uid in streamed_len_uids and wg is not None) else var_guard[d.uid])
+        for sub in ir.walk_stmts([st]):
+          for ex in ir.stmt_exprs(sub):
+            sg = _meet_guards(sg, _expr_guard(ex, local_env, loop_uids, mf, where_guard=wg))
+        for u in st.updates:
+          if isinstance(u.buf, ir.Var):
+            var_guard[u.buf.uid] = _meet_guards(var_guard.get(u.buf.uid), sg)
+            if u.buf.uid in param_buf_uids:
+              observable_guards.append(sg)
+        continue
+
+      if isinstance(st, ir.IndexExpand):
+        mf = _matching_filters_for_shape((st.n,))
+        eg = var_guard.get(st.n.uid) if isinstance(st.n, ir.Var) else None
+        for sub in ir.walk_stmts([st]):
+          for ex in ir.stmt_exprs(sub):
+            eg = _meet_guards(eg, _expr_guard(ex, {}, {st.index.uid}, mf))
+        for buf, _ in st.values:
+          var_guard[buf.uid] = _meet_guards(var_guard.get(buf.uid), eg)
+        var_guard[st.offsets.uid] = _meet_guards(var_guard.get(st.offsets.uid), eg)
+        continue
+
+      if isinstance(st, ir.CallSub):
+        cg: frozenset[PredicateClause] | None = None
+        for a in st.args:
+          if isinstance(a, ir.Var) and a.uid in streamed_buf_uids:
+            cg = _meet_guards(cg, frozenset())
+          else:
+            cg = _meet_guards(cg, _expr_guard(a, {}, set(), {}))
+        for out_v in st.outs:
+          var_guard[out_v.uid] = cg
+        continue
+
+      if isinstance(st, ir.Store) and isinstance(st.buf, ir.Var):
+        sg = _meet_guards(_expr_guard(st.value, {}, set(), {}), _expr_guard(st.index, {}, set(), {}))
+        var_guard[st.buf.uid] = _meet_guards(var_guard.get(st.buf.uid), sg)
+        if st.buf.uid in param_buf_uids:
+          observable_guards.append(sg)
+        continue
+
+      if isinstance(st, ir.If):
+        _process_stmts(st.then)
+        _process_stmts(st.orelse)
+        continue
+
+      if isinstance(st, (ir.ForRange, ir.While)):
+        _process_stmts(st.body)
+        continue
+
+  _process_stmts(fn.body)
+
+  for r in fn.results:
+    if isinstance(r, ir.ArrayResult):
+      rg: frozenset[PredicateClause] | None = var_guard.get(r.buf.uid) if isinstance(r.buf, ir.Var) else None
+      for d in r.shape:
+        if isinstance(d, ir.Var) and d.uid in var_guard:
+          rg = _meet_guards(rg, var_guard[d.uid])
+      observable_guards.append(rg)
+    elif isinstance(r, ir.Var):
+      observable_guards.append(var_guard.get(r.uid))
+
+  final_guard: frozenset[PredicateClause] | None = None
+  for g in observable_guards:
+    final_guard = _meet_guards(final_guard, g)
+
+  if not final_guard:
+    return ()
+  return tuple(cl for cl in clause_order if cl in final_guard)
 
 
 def _index_stmt_combiner_laws(fn: ir.Function) -> dict[str, list[CoupledGroupLaw | None]]:
@@ -352,43 +738,635 @@ def _all_stmt_exprs(st: ir.Stmt) -> list[ir.Expr]:
   return out
 
 
-def _detect_cross_chunk_gather(fn: ir.Function, streamed_buf_uids: set[int]) -> list[str]:
-  """Detect indirect/random indexing into a streamed buffer (e.g. ``x[idx[i]]``).
+# ---------------------------------------------------------------------------
+# Exact Symbolic Polynomial Address Analysis for Stream Locality (#778, #803)
+# ---------------------------------------------------------------------------
 
-  Excludes monotone compacted index arrays produced by an in-function
-  :class:`~parakeet.syntax.ir.IndexFilter`, which are strictly chunk-local.
+_Poly = dict[tuple[tuple[Any, ...], ...], int]
+_POLY_ZERO: _Poly = {}
+_POLY_ONE: _Poly = {(): 1}
+
+
+def _poly_const(c: int) -> _Poly:
+  return {} if c == 0 else {(): int(c)}
+
+
+def _poly_atom(atom: tuple[Any, ...]) -> _Poly:
+  return {(atom,): 1}
+
+
+def _poly_add(a: _Poly, b: _Poly, sign: int = 1) -> _Poly:
+  out = dict(a)
+  for k, v in b.items():
+    nv = out.get(k, 0) + sign * v
+    if nv == 0:
+      out.pop(k, None)
+    else:
+      out[k] = nv
+  return out
+
+
+def _poly_mul(a: _Poly, b: _Poly) -> _Poly:
+  if not a or not b:
+    return {}
+  out: _Poly = {}
+  for ka, va in a.items():
+    for kb, vb in b.items():
+      k = tuple(sorted(ka + kb))
+      nv = out.get(k, 0) + va * vb
+      if nv == 0:
+        out.pop(k, None)
+      else:
+        out[k] = nv
+  return out
+
+
+def _poly_prod(polys: Sequence[_Poly]) -> _Poly:
+  acc = _POLY_ONE
+  for p in polys:
+    acc = _poly_mul(acc, p)
+  return acc
+
+
+def _expr_to_poly(
+  expr: ir.Expr,
+  defs: dict[int, ir.Expr],
+  stop_uids: set[int],
+  valid_filters: dict[int, tuple[int, _Poly]],
+  active_loops: dict[int, _Poly],
+  streamed_len_uids: set[int] | None = None,
+  _depth: int = 0,
+  _seen: frozenset[int] = frozenset(),
+) -> _Poly:
+  """Normalize an integer index expression into a canonical multivariate polynomial."""
+  if _depth > 24:
+    return _poly_atom(("opaque", id(expr)))
+  if isinstance(expr, ir.Const):
+    if isinstance(expr.value, bool):
+      return _poly_const(int(expr.value))
+    if isinstance(expr.value, int):
+      return _poly_const(int(expr.value))
+    return _poly_atom(("opaque_const", repr(expr.value)))
+  if isinstance(expr, ir.Cast):
+    if isinstance(expr.type, ScalarType) and expr.type.kind in "iu":
+      return _expr_to_poly(expr.arg, defs, stop_uids, valid_filters, active_loops, streamed_len_uids, _depth + 1, _seen)
+    return _poly_atom(("opaque_cast", id(expr)))
+  if isinstance(expr, ir.Var):
+    if streamed_len_uids and expr.uid in streamed_len_uids:
+      return _poly_atom(("stream_n0",))
+    if expr.uid not in stop_uids and expr.uid in defs and expr.uid not in _seen:
+      return _expr_to_poly(
+        defs[expr.uid], defs, stop_uids, valid_filters, active_loops, streamed_len_uids, _depth + 1, _seen | {expr.uid}
+      )
+    return _poly_atom(("v", expr.uid))
+  if isinstance(expr, ir.Load):
+    if isinstance(expr.buf, ir.Var) and expr.buf.uid in valid_filters:
+      nnz_uid, _src_ext = valid_filters[expr.buf.uid]
+      idx_p = _expr_to_poly(
+        expr.index, defs, stop_uids, valid_filters, active_loops, streamed_len_uids, _depth + 1, _seen
+      )
+      if len(idx_p) == 1:
+        (mon, coeff) = next(iter(idx_p.items()))
+        if coeff == 1 and len(mon) == 1 and mon[0][0] == "v":
+          lv_uid = mon[0][1]
+          lv_ext = active_loops.get(lv_uid)
+          if lv_ext is not None and lv_ext == _poly_atom(("v", nnz_uid)):
+            return _poly_atom(("filt", expr.buf.uid, lv_uid))
+    return _poly_atom(("opaque_load", id(expr)))
+  if isinstance(expr, ir.Prim):
+    if expr.op == "add" and len(expr.args) == 2:
+      return _poly_add(
+        _expr_to_poly(expr.args[0], defs, stop_uids, valid_filters, active_loops, streamed_len_uids, _depth + 1, _seen),
+        _expr_to_poly(expr.args[1], defs, stop_uids, valid_filters, active_loops, streamed_len_uids, _depth + 1, _seen),
+        1,
+      )
+    if expr.op == "sub" and len(expr.args) == 2:
+      return _poly_add(
+        _expr_to_poly(expr.args[0], defs, stop_uids, valid_filters, active_loops, streamed_len_uids, _depth + 1, _seen),
+        _expr_to_poly(expr.args[1], defs, stop_uids, valid_filters, active_loops, streamed_len_uids, _depth + 1, _seen),
+        -1,
+      )
+    if expr.op == "neg" and len(expr.args) == 1:
+      return _poly_add(
+        _POLY_ZERO,
+        _expr_to_poly(expr.args[0], defs, stop_uids, valid_filters, active_loops, streamed_len_uids, _depth + 1, _seen),
+        -1,
+      )
+    if expr.op == "mul" and len(expr.args) == 2:
+      return _poly_mul(
+        _expr_to_poly(expr.args[0], defs, stop_uids, valid_filters, active_loops, streamed_len_uids, _depth + 1, _seen),
+        _expr_to_poly(expr.args[1], defs, stop_uids, valid_filters, active_loops, streamed_len_uids, _depth + 1, _seen),
+      )
+    # Non-linear / clamping primitives (min, max, floordiv, select, mod, etc.) stay opaque
+    return _poly_atom(("opaque_prim", expr.op, id(expr)))
+  return _poly_atom(("opaque", id(expr)))
+
+
+def _expr_has_nonfilter_load(
+  expr: ir.Expr,
+  defs: dict[int, ir.Expr],
+  valid_filters: dict[int, tuple[int, _Poly]],
+  _seen: frozenset[int] = frozenset(),
+) -> bool:
+  """Return True if ``expr`` transitively depends on any array ``Load`` other than a valid ``IndexFilter`` index."""
+  if isinstance(expr, ir.Load):
+    if isinstance(expr.buf, ir.Var) and expr.buf.uid in valid_filters:
+      return _expr_has_nonfilter_load(expr.index, defs, valid_filters, _seen)
+    return True
+  if isinstance(expr, ir.Var):
+    if expr.uid in defs and expr.uid not in _seen:
+      return _expr_has_nonfilter_load(defs[expr.uid], defs, valid_filters, _seen | {expr.uid})
+    return False
+  if isinstance(expr, ir.Cast):
+    return _expr_has_nonfilter_load(expr.arg, defs, valid_filters, _seen)
+  if isinstance(expr, ir.Prim):
+    return any(_expr_has_nonfilter_load(a, defs, valid_filters, _seen) for a in expr.args)
+  return False
+
+
+@dataclass(frozen=True)
+class _StreamBufMeta:
+  """Symbolic axis-0 layout metadata for a streamed buffer inside an ``ir.Function``."""
+
+  buf_uid: int
+  name: str
+  base_offset: _Poly
+  axis0_extent: _Poly
+  axis0_stride: _Poly
+  rank: int
+
+
+def _poly_has_opaque_load(p: _Poly) -> bool:
+  return any(atom[0] == "opaque_load" for mon in p for atom in mon)
+
+
+def _check_streamed_load(
+  buf_name: str,
+  meta: _StreamBufMeta,
+  idx_poly: _Poly,
+  active_loops: dict[int, _Poly],
+  valid_filters: dict[int, tuple[int, _Poly]],
+) -> tuple[str | None, tuple[Any, ...] | None]:
+  """Verify a ``Load`` into streamed buffer ``meta`` accesses axis 0 locally with unit stride and zero shift.
+
+  Returns ``(error_msg_or_None, streamed_coord_atom_or_None)``.
   """
-  filter_out_uids: set[int] = set()
-  for st in ir.walk_stmts(fn.body):
-    if isinstance(st, ir.IndexFilter) and isinstance(st.out, ir.Var):
-      filter_out_uids.add(st.out.uid)
+  if _poly_has_opaque_load(idx_poly):
+    return f"cross_chunk_gather({buf_name})", None
 
-  def _is_nonfilter_load(e: ir.Expr) -> bool:
-    return isinstance(e, ir.Load) and not (isinstance(e.buf, ir.Var) and e.buf.uid in filter_out_uids)
+  # Identify which atoms in idx_poly correspond to active loop vars or valid filter loads
+  streamed_coords_found: set[tuple[Any, ...]] = set()
+  inner_loop_atoms: set[tuple[Any, ...]] = set()
+  for mon in idx_poly:
+    for atom in mon:
+      if atom[0] == "filt":
+        f_buf_uid = atom[1]
+        if f_buf_uid in valid_filters and valid_filters[f_buf_uid][1] == meta.axis0_extent:
+          streamed_coords_found.add(atom)
+        else:
+          return f"non_local_stream_access({buf_name})", None
+      elif atom[0] == "v" and atom[1] in active_loops:
+        lv_uid = atom[1]
+        lv_ext = active_loops[lv_uid]
+        if lv_ext == meta.axis0_extent:
+          streamed_coords_found.add(atom)
+        else:
+          inner_loop_atoms.add(atom)
 
+  if not streamed_coords_found:
+    if not active_loops:
+      return f"fixed_row_access({buf_name})", None
+    return f"non_local_stream_access({buf_name})", None
+
+  # Pick the streamed coordinate matching meta.axis0_stride (handles square matrices where inner dim != uid)
+  matched_coord: tuple[Any, ...] | None = None
+  for coord in sorted(streamed_coords_found):
+    coeff_poly: _Poly = {}
+    ok_linear = True
+    for mon, c in idx_poly.items():
+      cnt = mon.count(coord)
+      if cnt > 1:
+        ok_linear = False
+        break
+      if cnt == 1:
+        rem = list(mon)
+        rem.remove(coord)
+        rem_t = tuple(rem)
+        # Coefficient must not depend on any active loop variable
+        if any(a in streamed_coords_found or a in inner_loop_atoms for a in rem_t):
+          ok_linear = False
+          break
+        coeff_poly[rem_t] = coeff_poly.get(rem_t, 0) + c
+        if coeff_poly[rem_t] == 0:
+          del coeff_poly[rem_t]
+    if ok_linear and coeff_poly == meta.axis0_stride:
+      if matched_coord is not None:
+        return f"cross_chunk_cartesian({buf_name})", None
+      matched_coord = coord
+
+  if matched_coord is None:
+    return f"non_local_stream_stride_or_extent({buf_name})", None
+
+  # Remaining terms without matched_coord:
+  # - Terms involving inner_loop_atoms are allowed only when meta.rank > 1
+  # - Constant/base terms (no active loop atoms at all) must equal meta.base_offset exactly
+  base_poly: _Poly = {}
+  for mon, c in idx_poly.items():
+    if matched_coord in mon:
+      continue
+    if any(a in streamed_coords_found for a in mon):
+      return f"cross_chunk_cartesian({buf_name})", None
+    if any(a in inner_loop_atoms for a in mon):
+      if meta.rank <= 1:
+        return f"non_local_stream_access({buf_name})", None
+      continue
+    base_poly[mon] = base_poly.get(mon, 0) + c
+    if base_poly[mon] == 0:
+      del base_poly[mon]
+
+  if base_poly != meta.base_offset:
+    return f"non_local_stream_offset({buf_name})", None
+
+  return None, matched_coord
+
+
+def _extract_store_stream_meta(
+  buf: ir.Var,
+  store_idx_poly: _Poly,
+  active_loops: dict[int, _Poly],
+  valid_filters: dict[int, tuple[int, _Poly]],
+  streamed_extents: set[tuple[tuple[tuple[Any, ...], ...], int]],
+  streamed_loop_coords: set[tuple[Any, ...]],
+) -> _StreamBufMeta | None:
+  """Infer :class:`_StreamBufMeta` for a newly written intermediate buffer if it preserves a streamed axis."""
+  # Check which active loop var corresponds to a streamed coordinate (either original extent or filter nnz)
+  cand_coords: list[tuple[tuple[Any, ...], _Poly]] = []
+  filter_nnz_keys = {tuple(sorted(_poly_atom(("v", nnz_u)).items())) for nnz_u, _ in valid_filters.values()}
+  for lv_uid, lv_ext in active_loops.items():
+    atom = ("v", lv_uid)
+    lv_key = tuple(sorted(lv_ext.items()))
+    if atom in streamed_loop_coords or lv_key in streamed_extents or lv_key in filter_nnz_keys:
+      cand_coords.append((atom, lv_ext))
+  # Also handle stores indexed directly by a filter loop var
+  for atom in streamed_loop_coords:
+    if atom[0] == "filt":
+      lv_uid = atom[2]
+      if lv_uid in active_loops:
+        lv_atom = ("v", lv_uid)
+        if not any(c[0] == lv_atom for c in cand_coords):
+          cand_coords.append((lv_atom, active_loops[lv_uid]))
+
+  for coord, ext_poly in cand_coords:
+    coeff_poly: _Poly = {}
+    ok = True
+    for mon, c in store_idx_poly.items():
+      cnt = mon.count(coord)
+      if cnt > 1:
+        ok = False
+        break
+      if cnt == 1:
+        rem = list(mon)
+        rem.remove(coord)
+        rem_t = tuple(rem)
+        coeff_poly[rem_t] = coeff_poly.get(rem_t, 0) + c
+        if coeff_poly[rem_t] == 0:
+          del coeff_poly[rem_t]
+    if ok and coeff_poly:
+      rank = max(1, len(active_loops))
+      return _StreamBufMeta(
+        buf_uid=buf.uid,
+        name=buf.name,
+        base_offset=_POLY_ZERO,
+        axis0_extent=ext_poly,
+        axis0_stride=coeff_poly,
+        rank=rank,
+      )
+  return None
+
+
+def _build_initial_stream_buf_meta(
+  fn: ir.Function,
+  streamed_buf_uids: set[int],
+  callee_meta: dict[int, _StreamBufMeta] | None = None,
+) -> tuple[dict[int, _StreamBufMeta], set[int], set[int]]:
+  """Build initial ``(buf_uid -> _StreamBufMeta, stop_uids, streamed_len_uids)`` for ``fn.params``."""
+  meta: dict[int, _StreamBufMeta] = {}
+  stop_uids: set[int] = set()
+  streamed_len_uids: set[int] = set()
+  for p in fn.params:
+    if isinstance(p, ir.ArrayParam):
+      stop_uids.add(p.buf.uid)
+      if isinstance(p.offset, ir.Var):
+        stop_uids.add(p.offset.uid)
+      for d in p.shape:
+        if isinstance(d, ir.Var):
+          stop_uids.add(d.uid)
+      if p.strides is not None:
+        for st in p.strides:
+          if isinstance(st, ir.Var):
+            stop_uids.add(st.uid)
+      if p.buf.uid in streamed_buf_uids and len(p.shape) >= 1 and isinstance(p.shape[0], ir.Var):
+        streamed_len_uids.add(p.shape[0].uid)
+    elif isinstance(p, ir.Var):
+      stop_uids.add(p.uid)
+
+  for p in fn.params:
+    if isinstance(p, ir.ArrayParam) and p.buf.uid in streamed_buf_uids and len(p.shape) >= 1:
+      off_p = _expr_to_poly(p.offset, {}, stop_uids, {}, {}, streamed_len_uids)
+      ext_p = _expr_to_poly(p.shape[0], {}, stop_uids, {}, {}, streamed_len_uids)
+      if p.strides is not None and len(p.strides) >= 1:
+        str_p = _expr_to_poly(p.strides[0], {}, stop_uids, {}, {}, streamed_len_uids)
+      else:
+        tail_polys = [_expr_to_poly(d, {}, stop_uids, {}, {}, streamed_len_uids) for d in p.shape[1:]]
+        str_p = _poly_prod(tail_polys) if tail_polys else _POLY_ONE
+      meta[p.buf.uid] = _StreamBufMeta(
+        buf_uid=p.buf.uid,
+        name=p.buf.name,
+        base_offset=off_p,
+        axis0_extent=ext_p,
+        axis0_stride=str_p,
+        rank=len(p.shape),
+      )
+  if callee_meta:
+    for buid, m in callee_meta.items():
+      meta[buid] = m
+      stop_uids.add(buid)
+      # If callee extent is a single parameter var, also normalize it to the streamed extent
+      if len(m.axis0_extent) == 1:
+        (mon, c) = next(iter(m.axis0_extent.items()))
+        if c == 1 and len(mon) == 1 and mon[0][0] == "v":
+          streamed_len_uids.add(mon[0][1])
+  return meta, stop_uids, streamed_len_uids
+
+
+def _analyze_ir_stream_locality_and_axes(
+  fn: ir.Function,
+  initial_meta: dict[int, _StreamBufMeta],
+  stop_uids: set[int],
+  streamed_len_uids: set[int],
+) -> tuple[list[str], dict[int, bool], dict[int, bool], dict[int, _StreamBufMeta]]:
+  """Validate all streamed-buffer accesses & views (#778) and detect IR-level streamed-axis elimination/causality (#803).
+
+  Returns ``(blocking_ops, reduce_eliminates_stream, scan_causal_is_stream, final_buf_meta)``.
+  ``reduce_eliminates_stream`` maps ``id(IndexReduce)`` (and output buf/result UIDs) -> bool.
+  ``scan_causal_is_stream`` maps ``id(IndexScan/IndexWavefront)`` (and output buf/result UIDs) -> bool.
+  """
   blocking: list[str] = []
-  for st in ir.walk_stmts(fn.body):
-    if isinstance(st, ir.IndexMap):
-      # Transitively track variables derived from any non-filter array Load inside this map body
-      indirect_uids: set[int] = set()
-      for b in ir.walk_stmts(st.body):
-        if isinstance(b, ir.Assign):
-          has_load = any(_is_nonfilter_load(x) for x in ir.walk_expr(b.value))
-          uses_ind = any(isinstance(x, ir.Var) and x.uid in indirect_uids for x in ir.walk_expr(b.value))
-          if has_load or uses_ind:
-            indirect_uids.add(b.var.uid)
-      for ex in _all_stmt_exprs(st):
-        for node in ir.walk_expr(ex):
-          if isinstance(node, ir.Load) and isinstance(node.buf, ir.Var) and node.buf.uid in streamed_buf_uids:
-            if any(
-              _is_nonfilter_load(sub) or (isinstance(sub, ir.Var) and sub.uid in indirect_uids)
-              for sub in ir.walk_expr(node.index)
-            ):
-              blocking.append(f"cross_chunk_gather({node.buf.name})")
-  return blocking
+  # Normalize initial_meta extents with streamed_len_uids (for callee_meta flat-Var params too)
+  buf_meta: dict[int, _StreamBufMeta] = {}
+  for buid, m in initial_meta.items():
+    ext_p = m.axis0_extent
+    if len(ext_p) == 1:
+      (mon, c) = next(iter(ext_p.items()))
+      if c == 1 and len(mon) == 1 and mon[0][0] == "v" and mon[0][1] in streamed_len_uids:
+        ext_p = _poly_atom(("stream_n0",))
+    buf_meta[buid] = _StreamBufMeta(m.buf_uid, m.name, m.base_offset, ext_p, m.axis0_stride, m.rank)
+  defs: dict[int, ir.Expr] = {}
+  valid_filters: dict[int, tuple[int, _Poly]] = {}
+  reduce_elim_stream: dict[int, bool] = {}
+  scan_causal_stream: dict[int, bool] = {}
+
+  streamed_extents: set[tuple[tuple[tuple[Any, ...], ...], int]] = {
+    tuple(sorted(m.axis0_extent.items())) for m in buf_meta.values()
+  }
+
+  def _check_expr_loads(
+    expr: ir.Expr,
+    local_defs: dict[int, ir.Expr],
+    active_loops: dict[int, _Poly],
+    stmt_stream_coords: set[tuple[Any, ...]],
+  ) -> None:
+    for node in ir.walk_expr(expr):
+      if isinstance(node, ir.Load) and isinstance(node.buf, ir.Var) and node.buf.uid in buf_meta:
+        m = buf_meta[node.buf.uid]
+        if _expr_has_nonfilter_load(node.index, local_defs, valid_filters):
+          blocking.append(f"cross_chunk_gather({node.buf.name})")
+          continue
+        idx_p = _expr_to_poly(node.index, local_defs, stop_uids, valid_filters, active_loops, streamed_len_uids)
+        err, coord = _check_streamed_load(node.buf.name, m, idx_p, active_loops, valid_filters)
+        if err is not None:
+          blocking.append(err)
+        elif coord is not None:
+          stmt_stream_coords.add(coord)
+
+  def _walk_stmts(
+    stmts: Sequence[ir.Stmt],
+    cur_defs: dict[int, ir.Expr],
+    active_loops: dict[int, _Poly],
+    outer_stream_coords: set[tuple[Any, ...]] | None = None,
+  ) -> None:
+    for st in stmts:
+      if isinstance(st, ir.Assign):
+        cur_defs[st.var.uid] = st.value
+        # Record loads inside Assign (bare top-level Load(streamed_buf, const) gets flagged!)
+        sc = outer_stream_coords if outer_stream_coords is not None else set()
+        _check_expr_loads(st.value, cur_defs, active_loops, sc)
+        if isinstance(st.value, ir.Var) and st.value.uid in buf_meta and isinstance(st.var.type, BufType):
+          buf_meta[st.var.uid] = buf_meta[st.value.uid]
+        continue
+
+      if isinstance(st, ir.IndexFilter):
+        n_poly = _expr_to_poly(st.n, cur_defs, stop_uids, valid_filters, active_loops, streamed_len_uids)
+        n_key = tuple(sorted(n_poly.items()))
+        sub_loops = {**active_loops, st.index.uid: n_poly}
+        sub_defs = dict(cur_defs)
+        stmt_sc: set[tuple[Any, ...]] = set()
+        _walk_stmts(st.body, sub_defs, sub_loops, stmt_sc)
+        _check_expr_loads(st.keep, sub_defs, sub_loops, stmt_sc)
+        filter_nnz_keys = {tuple(sorted(_poly_atom(("v", nnz_u)).items())) for nnz_u, _ in valid_filters.values()}
+        if n_key in streamed_extents or n_key in filter_nnz_keys:
+          if isinstance(st.out, ir.Var):
+            valid_filters[st.out.uid] = (st.count.uid, n_poly)
+            stop_uids.add(st.count.uid)
+        continue
+
+      if isinstance(st, ir.IndexMap):
+        sub_loops = dict(active_loops)
+        for v, d in zip(st.index, st.shape):
+          sub_loops[v.uid] = _expr_to_poly(d, cur_defs, stop_uids, valid_filters, active_loops, streamed_len_uids)
+          stop_uids.add(v.uid)
+        sub_defs = dict(cur_defs)
+        stmt_sc: set[tuple[Any, ...]] = set()
+        _walk_stmts(st.body, sub_defs, sub_loops, stmt_sc)
+        # Reject Cartesian cross-chunk pairing: two distinct streamed loop variables in one statement
+        distinct_lv = {c[2] if c[0] == "filt" else c[1] for c in stmt_sc}
+        if len(distinct_lv) > 1:
+          blocking.append(f"cross_chunk_cartesian({fn.name})")
+        # Propagate streamed buffer layout metadata to outputs written by this IndexMap
+        for b in st.body:
+          if isinstance(b, ir.Store) and isinstance(b.buf, ir.Var):
+            if stmt_sc:
+              st_idx_p = _expr_to_poly(b.index, sub_defs, stop_uids, valid_filters, sub_loops, streamed_len_uids)
+              out_m = _extract_store_stream_meta(b.buf, st_idx_p, sub_loops, valid_filters, streamed_extents, stmt_sc)
+              if out_m is not None:
+                buf_meta[b.buf.uid] = out_m
+                streamed_extents.add(tuple(sorted(out_m.axis0_extent.items())))
+        continue
+
+      if isinstance(st, ir.IndexReduce):
+        red_loop_uids: set[int] = set()
+        sub_loops = dict(active_loops)
+        for v, d in zip(st.index, st.shape):
+          sub_loops[v.uid] = _expr_to_poly(d, cur_defs, stop_uids, valid_filters, active_loops, streamed_len_uids)
+          stop_uids.add(v.uid)
+          red_loop_uids.add(v.uid)
+        sub_defs = dict(cur_defs)
+        stmt_sc: set[tuple[Any, ...]] = set()
+        _walk_stmts(st.body, sub_defs, sub_loops, stmt_sc)
+        if st.where is not None:
+          _check_expr_loads(st.where, sub_defs, sub_loops, stmt_sc)
+        for f in st.folds:
+          _check_expr_loads(f.value, sub_defs, sub_loops, stmt_sc)
+          for cy in f.carries:
+            _check_expr_loads(cy.value, sub_defs, sub_loops, stmt_sc)
+        if outer_stream_coords is not None:
+          outer_stream_coords.update(stmt_sc)
+        distinct_lv = {c[2] if c[0] == "filt" else c[1] for c in stmt_sc}
+        if len(distinct_lv) > 1:
+          blocking.append(f"cross_chunk_cartesian({fn.name})")
+        # Determine whether any eliminated reduction loop var is a streamed coordinate!
+        elim_stream = any(lv in red_loop_uids for lv in distinct_lv)
+        reduce_elim_stream[id(st)] = elim_stream
+        for f in st.folds:
+          reduce_elim_stream[f.result.uid] = elim_stream
+          for cy in f.carries:
+            reduce_elim_stream[cy.result.uid] = elim_stream
+        continue
+
+      if isinstance(st, ir.IndexScan):
+        n_poly = _expr_to_poly(st.n, cur_defs, stop_uids, valid_filters, active_loops, streamed_len_uids)
+        sub_loops = {**active_loops, st.index.uid: n_poly}
+        stop_uids.add(st.index.uid)
+        sub_defs = dict(cur_defs)
+        stmt_sc: set[tuple[Any, ...]] = set()
+        _walk_stmts(st.body, sub_defs, sub_loops, stmt_sc)
+        _check_expr_loads(st.fold.value, sub_defs, sub_loops, stmt_sc)
+        for cy in st.fold.carries:
+          _check_expr_loads(cy.value, sub_defs, sub_loops, stmt_sc)
+        for em in st.emit:
+          for ex in ir.stmt_exprs(em):
+            _check_expr_loads(ex, sub_defs, sub_loops, stmt_sc)
+        if outer_stream_coords is not None:
+          outer_stream_coords.update(stmt_sc)
+        distinct_lv = {c[2] if c[0] == "filt" else c[1] for c in stmt_sc}
+        if len(distinct_lv) > 1:
+          blocking.append(f"cross_chunk_cartesian({fn.name})")
+        causal_stream = st.index.uid in distinct_lv
+        scan_causal_stream[id(st)] = causal_stream
+        scan_causal_stream[st.fold.result.uid] = causal_stream
+        for em in st.emit:
+          if isinstance(em, ir.Store) and isinstance(em.buf, ir.Var):
+            scan_causal_stream[em.buf.uid] = causal_stream
+            if stmt_sc:
+              st_idx_p = _expr_to_poly(em.index, sub_defs, stop_uids, valid_filters, sub_loops, streamed_len_uids)
+              out_m = _extract_store_stream_meta(em.buf, st_idx_p, sub_loops, valid_filters, streamed_extents, stmt_sc)
+              if out_m is not None:
+                buf_meta[em.buf.uid] = out_m
+                streamed_extents.add(tuple(sorted(out_m.axis0_extent.items())))
+        continue
+
+      if isinstance(st, ir.IndexWavefront):
+        sub_loops = dict(active_loops)
+        wf_loop_uids: set[int] = set()
+        for v, d in zip(st.coords, st.shape):
+          sub_loops[v.uid] = _expr_to_poly(d, cur_defs, stop_uids, valid_filters, active_loops, streamed_len_uids)
+          stop_uids.add(v.uid)
+          wf_loop_uids.add(v.uid)
+        sub_defs = dict(cur_defs)
+        stmt_sc = set()
+        _walk_stmts(st.body, sub_defs, sub_loops, stmt_sc)
+        distinct_lv = {c[2] if c[0] == "filt" else c[1] for c in stmt_sc}
+        causal_stream = any(lv in wf_loop_uids for lv in distinct_lv)
+        scan_causal_stream[id(st)] = causal_stream
+        for r in st.results:
+          scan_causal_stream[r.uid] = causal_stream
+        continue
+
+      if isinstance(st, ir.IndexScatter):
+        sub_loops = dict(active_loops)
+        for v, d in zip(st.index, st.shape):
+          sub_loops[v.uid] = _expr_to_poly(d, cur_defs, stop_uids, valid_filters, active_loops, streamed_len_uids)
+          stop_uids.add(v.uid)
+        sub_defs = dict(cur_defs)
+        stmt_sc = set()
+        _walk_stmts(st.body, sub_defs, sub_loops, stmt_sc)
+        _check_expr_loads(st.target, sub_defs, sub_loops, stmt_sc)
+        if st.where is not None:
+          _check_expr_loads(st.where, sub_defs, sub_loops, stmt_sc)
+        for u in st.updates:
+          _check_expr_loads(u.value, sub_defs, sub_loops, stmt_sc)
+          if u.target is not None:
+            _check_expr_loads(u.target, sub_defs, sub_loops, stmt_sc)
+        distinct_lv = {c[2] if c[0] == "filt" else c[1] for c in stmt_sc}
+        if len(distinct_lv) > 1:
+          blocking.append(f"cross_chunk_cartesian({fn.name})")
+        continue
+
+      if isinstance(st, ir.IndexExpand):
+        n_poly = _expr_to_poly(st.n, cur_defs, stop_uids, valid_filters, active_loops, streamed_len_uids)
+        sub_loops = {**active_loops, st.index.uid: n_poly}
+        stop_uids.add(st.index.uid)
+        sub_defs = dict(cur_defs)
+        stmt_sc = set()
+        _walk_stmts(st.count_body, sub_defs, sub_loops, stmt_sc)
+        _walk_stmts(st.emit_body, sub_defs, sub_loops, stmt_sc)
+        continue
+
+      if isinstance(st, ir.Store):
+        sc = outer_stream_coords if outer_stream_coords is not None else set()
+        _check_expr_loads(st.index, cur_defs, active_loops, sc)
+        _check_expr_loads(st.value, cur_defs, active_loops, sc)
+        continue
+
+      if isinstance(st, ir.If):
+        sc = outer_stream_coords if outer_stream_coords is not None else set()
+        _check_expr_loads(st.cond, cur_defs, active_loops, sc)
+        _walk_stmts(st.then, dict(cur_defs), active_loops, outer_stream_coords)
+        _walk_stmts(st.orelse, dict(cur_defs), active_loops, outer_stream_coords)
+        continue
+
+      if isinstance(st, ir.ForRange):
+        sc = outer_stream_coords if outer_stream_coords is not None else set()
+        _check_expr_loads(st.start, cur_defs, active_loops, sc)
+        _check_expr_loads(st.stop, cur_defs, active_loops, sc)
+        _check_expr_loads(st.step, cur_defs, active_loops, sc)
+        _walk_stmts(st.body, dict(cur_defs), active_loops, outer_stream_coords)
+        continue
+
+      if isinstance(st, ir.While):
+        sc = outer_stream_coords if outer_stream_coords is not None else set()
+        _check_expr_loads(st.cond, cur_defs, active_loops, sc)
+        _walk_stmts(st.body, dict(cur_defs), active_loops, outer_stream_coords)
+        continue
+
+      # Any remaining statement expressions (Check, Return, etc.)
+      sc = outer_stream_coords if outer_stream_coords is not None else set()
+      for ex in ir.stmt_exprs(st):
+        _check_expr_loads(ex, cur_defs, active_loops, sc)
+
+  _walk_stmts(fn.body, defs, {})
+
+  # Verify every direct ArrayResult view of a streamed buffer preserves exact axis-0 offset, extent, and stride (#778)
+  for r in fn.results:
+    if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var) and r.buf.uid in buf_meta:
+      m = buf_meta[r.buf.uid]
+      if len(r.shape) < 1 or len(r.strides) < 1:
+        blocking.append(f"non_local_stream_view({r.buf.name}: rank0)")
+        continue
+      r_off = _expr_to_poly(r.offset, defs, stop_uids, valid_filters, {}, streamed_len_uids)
+      r_ext = _expr_to_poly(r.shape[0], defs, stop_uids, valid_filters, {}, streamed_len_uids)
+      r_str = _expr_to_poly(r.strides[0], defs, stop_uids, valid_filters, {}, streamed_len_uids)
+      if r_off != m.base_offset or r_ext != m.axis0_extent or r_str != m.axis0_stride:
+        blocking.append(f"non_local_stream_view({r.buf.name})")
+
+  return blocking, reduce_elim_stream, scan_causal_stream, buf_meta
 
 
-def _detect_two_pass_deps(fn: ir.Function, streamed_buf_uids: set[int]) -> list[str]:
+def _detect_two_pass_deps(
+  fn: ir.Function,
+  streamed_buf_uids: set[int],
+  reduce_elim_stream: dict[int, bool] | None = None,
+) -> list[str]:
   """Detect operators that read both a streamed input buffer and a scalar derived from an earlier streamed reduction."""
   reduced_uids: dict[int, str] = {}
   pass1_sources: list[str] = []
@@ -416,10 +1394,11 @@ def _detect_two_pass_deps(fn: ir.Function, streamed_buf_uids: set[int]) -> list[
     elif isinstance(st, ir.IndexReduce):
       all_exprs = _all_stmt_exprs(st)
       reads_stream = _expr_uses_bufs(all_exprs, streamed_buf_uids)
+      elim_stream = reduce_elim_stream.get(id(st), True) if reduce_elim_stream is not None else True
       deps = _expr_reduced_deps(all_exprs)
       if reads_stream and deps:
         pass1_sources.extend(deps)
-      if reads_stream:
+      if reads_stream and elim_stream:
         for f in st.folds:
           reduced_uids[f.result.uid] = f.result.name
           for c in f.carries:
@@ -481,87 +1460,280 @@ def _lift_function_graph(fn: ir.Function, column_names: Sequence[str] | None = N
   return lift_algebraic_graph(fn, input_leaves, out_paths_by_uid)
 
 
-def analyze_stream_plan(
-  fn: ir.Function | Any,
+def _map_poly_uids(poly: _Poly, uid_map: dict[int, _Poly]) -> _Poly | None:
+  """Translate a caller polynomial into callee parameter UIDs via ``uid_map``."""
+  out: _Poly = {}
+  for mon, coeff in poly.items():
+    term_p = _poly_const(coeff)
+    for atom in mon:
+      if atom[0] == "v":
+        mapped = uid_map.get(atom[1])
+        if mapped is None:
+          return None
+        term_p = _poly_mul(term_p, mapped)
+      else:
+        return None
+    out = _poly_add(out, term_p, 1)
+  return out
+
+
+def _build_callee_stream_meta(
+  call_stmt: ir.CallSub,
+  sub_fn: ir.Function,
+  caller_buf_meta: dict[int, _StreamBufMeta],
+  caller_defs: dict[int, ir.Expr],
+  caller_stop_uids: set[int],
+  caller_streamed_len_uids: set[int],
+) -> tuple[dict[int, _StreamBufMeta], list[str]]:
+  """Map caller streamed buffers passed through ``call_stmt.args`` to ``sub_fn.params``."""
+  callee_meta: dict[int, _StreamBufMeta] = {}
+  violations: list[str] = []
+
+  # Handle both flat-Var CallSub ABI (modular subfunctions) and ArrayParam CallSub ABI
+  if len(call_stmt.args) == len(sub_fn.params):
+    caller_poly_to_callee: dict[tuple[tuple[tuple[Any, ...], ...], int], _Poly] = {}
+    uid_to_callee: dict[int, _Poly] = {}
+    for arg, sp in zip(call_stmt.args, sub_fn.params):
+      if isinstance(sp, ir.Var) and not isinstance(sp.type, BufType):
+        arg_p = _expr_to_poly(arg, caller_defs, caller_stop_uids, {}, {}, caller_streamed_len_uids)
+        callee_p = _poly_atom(("v", sp.uid))
+        caller_poly_to_callee[tuple(sorted(arg_p.items()))] = callee_p
+        if isinstance(arg, ir.Var):
+          uid_to_callee[arg.uid] = callee_p
+
+    for arg, sp in zip(call_stmt.args, sub_fn.params):
+      if isinstance(arg, ir.Var) and arg.uid in caller_buf_meta:
+        cm = caller_buf_meta[arg.uid]
+        if isinstance(sp, ir.ArrayParam):
+          sp_stops = {sp.buf.uid}
+          if isinstance(sp.offset, ir.Var):
+            sp_stops.add(sp.offset.uid)
+          for d in sp.shape:
+            if isinstance(d, ir.Var):
+              sp_stops.add(d.uid)
+          if sp.strides is not None:
+            for st in sp.strides:
+              if isinstance(st, ir.Var):
+                sp_stops.add(st.uid)
+          off_p = _expr_to_poly(sp.offset, {}, sp_stops, {}, {})
+          ext_p = _expr_to_poly(sp.shape[0], {}, sp_stops, {}, {}) if sp.shape else _POLY_ONE
+          str_p = (
+            _expr_to_poly(sp.strides[0], {}, sp_stops, {}, {})
+            if sp.strides
+            else (
+              _poly_prod([_expr_to_poly(d, {}, sp_stops, {}, {}) for d in sp.shape[1:]])
+              if len(sp.shape) > 1
+              else _POLY_ONE
+            )
+          )
+          callee_meta[sp.buf.uid] = _StreamBufMeta(sp.buf.uid, sp.buf.name, off_p, ext_p, str_p, len(sp.shape))
+        elif isinstance(sp, ir.Var) and isinstance(sp.type, BufType):
+          off_k = tuple(sorted(cm.base_offset.items()))
+          ext_k = tuple(sorted(cm.axis0_extent.items()))
+          str_k = tuple(sorted(cm.axis0_stride.items()))
+          off_c = caller_poly_to_callee.get(off_k) or _map_poly_uids(cm.base_offset, uid_to_callee)
+          ext_c = caller_poly_to_callee.get(ext_k) or _map_poly_uids(cm.axis0_extent, uid_to_callee)
+          str_c = caller_poly_to_callee.get(str_k) or _map_poly_uids(cm.axis0_stride, uid_to_callee)
+          if off_c is None or ext_c is None or str_c is None:
+            violations.append(f"non_local_stream_call_arg({sub_fn.name}, {cm.name})")
+          else:
+            callee_meta[sp.uid] = _StreamBufMeta(sp.uid, sp.name, off_c, ext_c, str_c, cm.rank)
+  else:
+    # Packed ArrayParam CallSub ABI
+    pos = 0
+    for sp in sub_fn.params:
+      if pos >= len(call_stmt.args):
+        break
+      if isinstance(sp, ir.ArrayParam):
+        buf_a = call_stmt.args[pos]
+        pos += 1
+        n_meta = 1 + len(sp.shape) + (len(sp.strides) if sp.strides is not None else 0)
+        meta_args = call_stmt.args[pos : pos + n_meta]
+        pos += n_meta
+        if isinstance(buf_a, ir.Var) and buf_a.uid in caller_buf_meta:
+          cm = caller_buf_meta[buf_a.uid]
+          if len(meta_args) >= 2:
+            a_off = _expr_to_poly(meta_args[0], caller_defs, caller_stop_uids, {}, {}, caller_streamed_len_uids)
+            a_ext = _expr_to_poly(meta_args[1], caller_defs, caller_stop_uids, {}, {}, caller_streamed_len_uids)
+            if a_off != cm.base_offset or a_ext != cm.axis0_extent:
+              violations.append(f"non_local_stream_call_arg({sub_fn.name}, {cm.name})")
+              continue
+          sp_stops = {sp.buf.uid}
+          if isinstance(sp.offset, ir.Var):
+            sp_stops.add(sp.offset.uid)
+          for d in sp.shape:
+            if isinstance(d, ir.Var):
+              sp_stops.add(d.uid)
+          if sp.strides is not None:
+            for st in sp.strides:
+              if isinstance(st, ir.Var):
+                sp_stops.add(st.uid)
+          off_p = _expr_to_poly(sp.offset, {}, sp_stops, {}, {})
+          ext_p = _expr_to_poly(sp.shape[0], {}, sp_stops, {}, {}) if sp.shape else _POLY_ONE
+          str_p = (
+            _expr_to_poly(sp.strides[0], {}, sp_stops, {}, {})
+            if sp.strides
+            else (
+              _poly_prod([_expr_to_poly(d, {}, sp_stops, {}, {}) for d in sp.shape[1:]])
+              if len(sp.shape) > 1
+              else _POLY_ONE
+            )
+          )
+          callee_meta[sp.buf.uid] = _StreamBufMeta(sp.buf.uid, sp.buf.name, off_p, ext_p, str_p, len(sp.shape))
+      else:
+        pos += 1
+  return callee_meta, violations
+
+
+def _build_ir_stmt_maps(
+  fn: ir.Function,
+) -> tuple[
+  list[ir.IndexReduce],
+  list[ir.IndexScan | ir.IndexWavefront],
+  list[ir.CallSub],
+  dict[int, ir.Expr],
+]:
+  """Collect ordered IR reductions, recurrences, CallSubs, and top-level SSA Assign defs."""
+  reduces: list[ir.IndexReduce] = []
+  scans: list[ir.IndexScan | ir.IndexWavefront] = []
+  calls: list[ir.CallSub] = []
+  top_defs: dict[int, ir.Expr] = {}
+  for st in fn.body:
+    if isinstance(st, ir.Assign):
+      top_defs[st.var.uid] = st.value
+    elif isinstance(st, ir.IndexReduce):
+      reduces.append(st)
+    elif isinstance(st, ir.IndexMap):
+      reds = [b for b in st.body if isinstance(b, ir.IndexReduce)]
+      scs = [b for b in st.body if isinstance(b, ir.IndexScan)]
+      if len(reds) == 1:
+        reduces.append(reds[0])
+      elif len(scs) == 1:
+        scans.append(scs[0])
+    elif isinstance(st, (ir.IndexScan, ir.IndexWavefront)):
+      scans.append(st)
+    elif isinstance(st, ir.CallSub):
+      calls.append(st)
+  return reduces, scans, calls, top_defs
+
+
+def _analyze_fn_stream_plan(
+  fn: ir.Function,
   *,
   streamed_param_names: Sequence[str] | None = None,
   column_names: Sequence[str] | None = None,
   rewindable: bool = True,
   allow_external_spill: bool = False,
   raise_on_error: bool = True,
-) -> StreamPlan:
-  """Classify ``fn`` over a :class:`StreamedAxis` into an algebraic :class:`StreamPlan`.
-
-  Infers associativity, commutativity, idempotence, rescaled monoids, witnessed
-  ``argmax``/``argmin``, and semirings strictly from :class:`AlgebraicGraph` and
-  :func:`analyze_combiner_ir` (never a hardcoded operator allowlist).
-  """
-  fn = _resolve_operator_ir(fn)
+  _callee_streamed_meta: dict[int, _StreamBufMeta] | None = None,
+  _active_sub_ids: frozenset[int] = frozenset(),
+) -> tuple[StreamPlan, tuple[str, ...]]:
+  """Internal stream-plan analyzer returning ``(plan, result_roles)`` where each result role is
+  ``'row_streamed'``, ``'reduced'``, or ``'independent'``."""
   graph = _lift_function_graph(fn, column_names=column_names)
   buf_to_col = _extract_param_buf_names(fn, column_names=column_names)
   live_cols = _compute_live_columns(fn, buf_to_col)
-  pred_clauses = _extract_predicate_clauses(fn, buf_to_col)
   stream_axis = StreamedAxis(chunk_extent="n_c", rewindable=rewindable)
 
-  # Identify streamed InputNodes
+  # Identify streamed InputNodes and streamed buffer UIDs
   input_nodes = [n for n in graph.nodes.values() if isinstance(n, InputNode)]
-  if streamed_param_names is not None:
-    wanted = set(streamed_param_names)
-    streamed_inputs = [
-      n for n in input_nodes if n.path in wanted or n.node_id in wanted or n.path.rsplit("_", 1)[0] in wanted
-    ]
-  else:
-    streamed_inputs = [n for n in input_nodes if len(n.axes) >= 1]
-  streamed_param_ids = tuple(n.path for n in streamed_inputs)
-
-  # Map streamed buffer UIDs for cross-chunk gather detection
   streamed_buf_uids: set[int] = set()
-  for p in fn.params:
-    if isinstance(p, ir.ArrayParam):
-      base_n = p.buf.name.rsplit("_", 1)[0] if "_" in p.buf.name else p.buf.name
-      if not streamed_param_names or p.buf.name in streamed_param_names or base_n in streamed_param_names:
-        streamed_buf_uids.add(p.buf.uid)
+  if _callee_streamed_meta is not None:
+    streamed_buf_uids = set(_callee_streamed_meta.keys())
+    # Match flat-Var or ArrayParam InputNodes corresponding to streamed callee buffers
+    param_idx_to_streamed: set[int] = set()
+    for idx, p in enumerate(fn.params):
+      puid = p.buf.uid if isinstance(p, ir.ArrayParam) else p.uid
+      if puid in streamed_buf_uids:
+        param_idx_to_streamed.add(idx)
+    streamed_inputs: list[InputNode] = []
+    for idx, p in enumerate(fn.params):
+      if idx not in param_idx_to_streamed:
+        continue
+      raw_n = p.buf.name if isinstance(p, ir.ArrayParam) else p.name
+      base_n = raw_n.rsplit("_", 1)[0] if "_" in raw_n else raw_n
+      for n in input_nodes:
+        if n.path == base_n or n.node_id == base_n or n.path == raw_n:
+          if n not in streamed_inputs:
+            streamed_inputs.append(n)
+  else:
+    if streamed_param_names is not None:
+      wanted = set(streamed_param_names)
+      streamed_inputs = [
+        n for n in input_nodes if n.path in wanted or n.node_id in wanted or n.path.rsplit("_", 1)[0] in wanted
+      ]
+    else:
+      streamed_inputs = [n for n in input_nodes if len(n.axes) >= 1]
+    for p in fn.params:
+      if isinstance(p, ir.ArrayParam):
+        base_n = p.buf.name.rsplit("_", 1)[0] if "_" in p.buf.name else p.buf.name
+        col_n = buf_to_col.get(p.buf.uid, base_n)
+        if (
+          not streamed_param_names
+          or p.buf.name in streamed_param_names
+          or base_n in streamed_param_names
+          or col_n in streamed_param_names
+        ):
+          streamed_buf_uids.add(p.buf.uid)
+
+  streamed_param_ids = tuple(n.path for n in streamed_inputs)
+  pred_clauses = _extract_predicate_clauses(fn, buf_to_col, streamed_buf_uids)
+
+  # Exact IR stream-locality check (#778) and IR reduction/scan axis mapping (#803)
+  init_meta, stop_uids, streamed_len_uids = _build_initial_stream_buf_meta(fn, streamed_buf_uids, _callee_streamed_meta)
+  locality_blocking, reduce_elim_stream, scan_causal_stream, buf_meta = _analyze_ir_stream_locality_and_axes(
+    fn, init_meta, stop_uids, streamed_len_uids
+  )
+  ir_reduces, ir_scans, ir_calls, top_defs = _build_ir_stmt_maps(fn)
 
   # Forward dataflow sets over graph.nodes:
   # - row_streamed: nodes still indexed by the StreamedAxis (per-row outputs)
+  # - node_streamed_axis: maps each row_streamed node_id -> which axis is the StreamedAxis (default 0)
   # - reduced_from_stream: compact scalar/state nodes produced by eliminating the StreamedAxis
   row_streamed: set[str] = {n.node_id for n in streamed_inputs}
+  node_streamed_axis: dict[str, int] = {n.node_id: 0 for n in streamed_inputs}
   reduced_from_stream: set[str] = set()
   stages: list[StreamStageSpec] = []
-  blocking_ops: list[str] = _detect_cross_chunk_gather(fn, streamed_buf_uids)
-  pass1_nodes: list[str] = _detect_two_pass_deps(fn, streamed_buf_uids)
+  blocking_ops: list[str] = list(locality_blocking)
+  pass1_nodes: list[str] = _detect_two_pass_deps(fn, streamed_buf_uids, reduce_elim_stream)
   needs_two_pass = bool(pass1_nodes)
   needs_spill = False
   has_scan = False
   has_reduce = False
 
-  # Inspect scatter / scan combiners directly via analyze_combiner_ir as backup witness source
   ir_laws = _index_stmt_combiner_laws(fn)
   scatter_law_idx = 0
   scan_law_idx = 0
+  reduce_ir_idx = 0
+  scan_ir_idx = 0
+  call_ir_idx = 0
 
   for nid, node in graph.nodes.items():
     if isinstance(node, InputNode):
       continue
 
     if isinstance(node, MapExpr):
-      srcs = set(node.sources)
-      uses_rows = bool(srcs & row_streamed)
-      uses_red = bool(srcs & reduced_from_stream)
+      direct = set(node.direct_sources) if node.direct_sources else set(node.sources)
+      all_srcs = set(node.sources) | direct
+      # Distinguish direct row-streamed vs reduced dependencies (a Map consuming ONLY a row-wise ReduceExpr stays row_streamed!)
+      uses_rows = bool((direct & row_streamed) or (not node.direct_sources and (all_srcs & row_streamed)))
+      uses_red = bool((direct & reduced_from_stream) or (all_srcs & reduced_from_stream))
       if uses_rows and uses_red:
         needs_two_pass = True
-        pass1_nodes.extend(sorted(srcs & reduced_from_stream))
+        pass1_nodes.extend(sorted((direct | all_srcs) & reduced_from_stream))
         row_streamed.add(nid)
+        node_streamed_axis[nid] = 0
         stages.append(StreamStageSpec(nid, "map", "ChunkLocal", state_kind="none"))
       elif uses_rows:
         row_streamed.add(nid)
+        node_streamed_axis[nid] = 0
         stages.append(StreamStageSpec(nid, "map", "ChunkLocal", state_kind="none"))
       elif uses_red:
         reduced_from_stream.add(nid)
       continue
 
     if isinstance(node, ExpandExpr):
-      srcs = set(node.count_sources) | set(node.emit_sources)
+      srcs = set(node.count_sources) | set(node.emit_sources) | set(node.direct_sources)
       uses_rows = bool(srcs & row_streamed)
       uses_red = bool(srcs & reduced_from_stream)
       if uses_rows and uses_red:
@@ -569,12 +1741,62 @@ def analyze_stream_plan(
         pass1_nodes.extend(sorted(srcs & reduced_from_stream))
       if uses_rows:
         row_streamed.add(nid)
+        node_streamed_axis[nid] = 0
         stages.append(StreamStageSpec(nid, "filter" if node.is_filter else "map", "ChunkLocal", state_kind="none"))
       continue
 
     if isinstance(node, ReduceExpr):
-      srcs = set(node.sources) | set(node.direct_sources)
-      if srcs & row_streamed:
+      ir_red = ir_reduces[reduce_ir_idx] if reduce_ir_idx < len(ir_reduces) else None
+      reduce_ir_idx += 1
+      direct = set(node.direct_sources) if node.direct_sources else set(node.sources)
+      all_srcs = set(node.sources) | direct
+      uses_rows = bool(all_srcs & row_streamed)
+      uses_red = bool(all_srcs & reduced_from_stream)
+      if uses_rows:
+        # Determine whether this ReduceExpr actually eliminates the streamed axis (#803)
+        eliminates_stream: bool | None = None
+        if node.eliminated_source_axes:
+          eliminates_stream = any(
+            src_id in row_streamed and node_streamed_axis.get(src_id, 0) in elim_axes
+            for src_id, elim_axes in node.eliminated_source_axes
+          )
+        if ir_red is not None and id(ir_red) in reduce_elim_stream:
+          ir_elim = reduce_elim_stream[id(ir_red)]
+          if eliminates_stream is None:
+            eliminates_stream = ir_elim
+          elif not node.eliminated_source_axes:
+            eliminates_stream = ir_elim
+        if eliminates_stream is None:
+          eliminates_stream = True
+
+        if not eliminates_stream:
+          # Row-wise / inner-axis reduction: completely chunk-local!
+          if uses_red:
+            needs_two_pass = True
+            pass1_nodes.extend(sorted(all_srcs & reduced_from_stream))
+          row_streamed.add(nid)
+          # Compute resulting streamed axis after eliminating non-streamed axes
+          new_ax = 0
+          for src_id, elim_axes in node.eliminated_source_axes:
+            if src_id in row_streamed:
+              sax = node_streamed_axis.get(src_id, 0)
+              new_ax = sax - sum(1 for a in elim_axes if a < sax)
+              break
+          node_streamed_axis[nid] = max(0, new_ax)
+          stages.append(
+            StreamStageSpec(
+              nid,
+              "reduce",
+              "ChunkLocal",
+              state_kind="none",
+              combiner_op=node.op,
+            )
+          )
+          continue
+
+        if uses_red:
+          needs_two_pass = True
+          pass1_nodes.extend(sorted(all_srcs & reduced_from_stream))
         witness, ok, uses_goff = _witness_label(node.law, semiring=node.semiring, fallback_op=node.op)
         if not ok:
           blocking_ops.append(f"non_associative_reduce({nid}, op={node.op})")
@@ -591,14 +1813,13 @@ def analyze_stream_plan(
               combiner_op=node.op,
             )
           )
-      elif srcs & reduced_from_stream:
+      elif uses_red:
         reduced_from_stream.add(nid)
       continue
 
     if isinstance(node, ScatterExpr):
       srcs = set(node.target_sources) | set(node.value_sources)
       if srcs & row_streamed:
-        # Infer scatter combiner associativity from IR (zero hardcoded allowlists)
         law = ir_laws["scatter"][scatter_law_idx] if scatter_law_idx < len(ir_laws["scatter"]) else None
         scatter_law_idx += 1
         witness, ok, uses_goff = _witness_label(law)
@@ -624,18 +1845,47 @@ def analyze_stream_plan(
       continue
 
     if isinstance(node, RecurrenceExpr):
-      srcs = set(node.sources)
+      ir_sc = ir_scans[scan_ir_idx] if scan_ir_idx < len(ir_scans) else None
+      scan_ir_idx += 1
+      srcs = set(node.sources) | set(node.direct_sources)
       if srcs & row_streamed:
         law = node.law
         if law is None and scan_law_idx < len(ir_laws["scan"]):
           law = ir_laws["scan"][scan_law_idx]
         scan_law_idx += 1
+
+        # Determine whether the causal axis of this RecurrenceExpr is the streamed axis (#803)
+        causal_is_stream: bool | None = None
+        if ir_sc is not None and id(ir_sc) in scan_causal_stream:
+          causal_is_stream = scan_causal_stream[id(ir_sc)]
+        if causal_is_stream is None:
+          causal_is_stream = True
+
+        if not causal_is_stream:
+          # Inner-axis (row-wise) scan: completely chunk-local!
+          if srcs & reduced_from_stream:
+            needs_two_pass = True
+            pass1_nodes.extend(sorted(srcs & reduced_from_stream))
+          row_streamed.add(nid)
+          node_streamed_axis[nid] = 0
+          stages.append(
+            StreamStageSpec(
+              nid,
+              "scan",
+              "ChunkLocal",
+              state_kind="none",
+              combiner_op=node.op,
+            )
+          )
+          continue
+
         witness, ok, _ = _witness_label(law)
         if not ok:
           blocking_ops.append(f"non_associative_recurrence({nid}, op={node.op})")
         else:
           has_scan = True
           row_streamed.add(nid)
+          node_streamed_axis[nid] = 0
           stages.append(
             StreamStageSpec(
               nid,
@@ -645,6 +1895,78 @@ def analyze_stream_plan(
               combiner_op=node.op,
             )
           )
+      continue
+
+    if isinstance(node, CallNode):
+      call_st = ir_calls[call_ir_idx] if call_ir_idx < len(ir_calls) else None
+      call_ir_idx += 1
+      srcs = set(node.sources) | set(node.direct_sources)
+      uses_rows = bool(srcs & row_streamed)
+      uses_red = bool(srcs & reduced_from_stream)
+      if not uses_rows:
+        if uses_red:
+          reduced_from_stream.add(nid)
+        continue
+      if uses_red:
+        needs_two_pass = True
+        pass1_nodes.extend(sorted(srcs & reduced_from_stream))
+      if not (0 <= node.sub_idx < len(fn.subfunctions)):
+        blocking_ops.append(f"opaque_call({nid}: {node.name})")
+        continue
+      sub_fn = fn.subfunctions[node.sub_idx]
+      if id(sub_fn) in _active_sub_ids:
+        blocking_ops.append(f"recursive_call({nid}: {node.name})")
+        continue
+      callee_meta: dict[int, _StreamBufMeta] = {}
+      call_viols: list[str] = []
+      if call_st is not None:
+        callee_meta, call_viols = _build_callee_stream_meta(
+          call_st, sub_fn, buf_meta, top_defs, stop_uids, streamed_len_uids
+        )
+      if call_viols:
+        blocking_ops.extend(call_viols)
+        continue
+      if not callee_meta:
+        blocking_ops.append(f"unmapped_stream_call({nid}: {node.name})")
+        continue
+      sub_plan, sub_roles = _analyze_fn_stream_plan(
+        sub_fn,
+        rewindable=rewindable,
+        allow_external_spill=allow_external_spill,
+        raise_on_error=False,
+        _callee_streamed_meta=callee_meta,
+        _active_sub_ids=_active_sub_ids | {id(fn), id(sub_fn)},
+      )
+      if sub_plan.blocking_ops:
+        blocking_ops.extend(f"{node.name}:{b}" for b in sub_plan.blocking_ops)
+      for st_spec in sub_plan.stages:
+        stages.append(
+          StreamStageSpec(
+            f"{nid}.{st_spec.node_id}",
+            st_spec.kind,
+            st_spec.witness,
+            uses_global_offset=st_spec.uses_global_offset,
+            dynamic_group_map=st_spec.dynamic_group_map,
+            state_kind=st_spec.state_kind,
+            combiner_op=st_spec.combiner_op,
+          )
+        )
+      if sub_plan.mode == "two_pass":
+        needs_two_pass = True
+        pass1_nodes.extend(f"{nid}.{p}" for p in sub_plan.pass1_nodes)
+      if sub_plan.mode == "external_spill":
+        needs_spill = True
+      if sub_plan.mode in ("monoid_reduce", "two_pass", "external_spill") or any(
+        s.kind in ("reduce", "scatter") and s.state_kind != "none" for s in sub_plan.stages
+      ):
+        has_reduce = True
+      if sub_plan.mode == "prefix_scan" or any(s.kind == "scan" and s.state_kind == "carry" for s in sub_plan.stages):
+        has_scan = True
+      if any(r == "row_streamed" for r in sub_roles):
+        row_streamed.add(nid)
+        node_streamed_axis[nid] = 0
+      elif any(r == "reduced" for r in sub_roles) or has_reduce:
+        reduced_from_stream.add(nid)
       continue
 
     if isinstance(node, OpaqueOp):
@@ -659,7 +1981,19 @@ def analyze_stream_plan(
       if any(tok in rname.lower() for tok in ("sort", "argsort", "median", "quantile", "partition")):
         blocking_ops.append(f"global_blocking_rtcall({rname})")
 
-  # Deduplicate blocking_ops preserving order
+  # Compute result roles for inter-procedural CallNode propagation
+  result_roles: list[str] = []
+  for idx, r in enumerate(fn.results):
+    out_id = f"out_{idx}"
+    if out_id in row_streamed:
+      result_roles.append("row_streamed")
+    elif out_id in reduced_from_stream:
+      result_roles.append("reduced")
+    elif isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var) and r.buf.uid in buf_meta:
+      result_roles.append("row_streamed")
+    else:
+      result_roles.append("independent")
+
   blocking_uniq = tuple(dict.fromkeys(blocking_ops))
   pass1_uniq = tuple(dict.fromkeys(pass1_nodes))
 
@@ -682,7 +2016,7 @@ def analyze_stream_plan(
         + ", ".join(blocking_uniq),
         blocking_ops=blocking_uniq,
       )
-    return plan
+    return plan, tuple(result_roles)
 
   if needs_two_pass:
     if not rewindable and raise_on_error:
@@ -708,7 +2042,7 @@ def analyze_stream_plan(
     mode = "chunk_local"
     num_passes = 1
 
-  return StreamPlan(
+  plan = StreamPlan(
     mode=mode,
     num_passes=num_passes,
     stream_axis=stream_axis,
@@ -720,10 +2054,38 @@ def analyze_stream_plan(
     pass1_nodes=pass1_uniq,
     graph=graph,
   )
+  return plan, tuple(result_roles)
+
+
+def analyze_stream_plan(
+  fn: ir.Function | Any,
+  *,
+  streamed_param_names: Sequence[str] | None = None,
+  column_names: Sequence[str] | None = None,
+  rewindable: bool = True,
+  allow_external_spill: bool = False,
+  raise_on_error: bool = True,
+) -> StreamPlan:
+  """Classify ``fn`` over a :class:`StreamedAxis` into a data-parallel :class:`StreamPlan`.
+
+  Infers associativity, commutativity, idempotence, rescaled monoids, witnessed
+  ``argmax``/``argmin``, and semirings strictly from :class:`AlgebraicGraph` and
+  :func:`analyze_combiner_ir` (never a hardcoded operator allowlist).
+  """
+  ir_fn = _resolve_operator_ir(fn)
+  plan, _roles = _analyze_fn_stream_plan(
+    ir_fn,
+    streamed_param_names=streamed_param_names,
+    column_names=column_names,
+    rewindable=rewindable,
+    allow_external_spill=allow_external_spill,
+    raise_on_error=raise_on_error,
+  )
+  return plan
 
 
 # ---------------------------------------------------------------------------
-# General Algebraic (init, update_chunk, merge_states, finalize) Combiners
+# General Data-Parallel (init, update_chunk, merge_states, finalize) Combiners
 # ---------------------------------------------------------------------------
 
 
@@ -773,7 +2135,11 @@ def welford_combiner(col: str | None = None) -> StreamingCombiner:
 
 
 def logsumexp_combiner(col: str | None = None) -> StreamingCombiner:
-  """Rescaled-monoid streaming ``logsumexp`` combiner ``(max_val, scaled_sum)``."""
+  """Rescaled-monoid streaming ``logsumexp`` combiner ``(max_val, scaled_sum)``.
+
+  Exact across arbitrary chunk splits for finite values, ``-inf``, ``+inf``,
+  ``NaN``, and empty chunks (matching ``np.logaddexp.reduce``).
+  """
 
   def _init() -> tuple[float, float]:
     return (-np.inf, 0.0)
@@ -781,81 +2147,210 @@ def logsumexp_combiner(col: str | None = None) -> StreamingCombiner:
   def _merge(a: tuple[float, float], b: tuple[float, float]) -> tuple[float, float]:
     ma, sa = a
     mb, sb = b
+    if math.isnan(ma) or math.isnan(sa) or math.isnan(mb) or math.isnan(sb):
+      return (float("nan"), float("nan"))
+    if ma == np.inf or mb == np.inf:
+      return (float("inf"), 1.0)
     if sa == 0.0:
       return b
     if sb == 0.0:
       return a
-    m = ma if ma >= mb else mb
-    return (m, sa * float(np.exp(ma - m)) + sb * float(np.exp(mb - m)))
+    if ma >= mb:
+      return (ma, sa + sb * math.exp(mb - ma))
+    return (mb, sb + sa * math.exp(ma - mb))
 
   def _update(state: tuple[float, float], chunk: Any, _global_off: int) -> tuple[float, float]:
     arr = np.asarray(chunk[col] if col is not None else chunk, dtype=np.float64)
     if arr.size == 0:
       return state
+    if bool(np.any(np.isnan(arr))):
+      return (float("nan"), float("nan"))
     cm = float(np.max(arr))
+    if cm == -np.inf:
+      return state
+    if cm == np.inf:
+      return _merge(state, (float("inf"), 1.0))
     cs = float(np.sum(np.exp(arr - cm)))
     return _merge(state, (cm, cs))
 
   def _finalize(state: tuple[float, float]) -> float:
     m, s = state
-    return float(m + np.log(s)) if s > 0.0 else float(-np.inf)
+    if math.isnan(m) or math.isnan(s):
+      return float("nan")
+    if m == np.inf:
+      return float("inf")
+    if s <= 0.0 or m == -np.inf:
+      return float("-inf")
+    return float(m + math.log(s))
 
   return StreamingCombiner(_init, _update, _merge, _finalize)
 
 
-def global_argmax_combiner(col: str | None = None) -> StreamingCombiner:
-  """Exact global ``argmax`` witnessed monoid tracking ``(best_val, global_row_offset + local_idx)``."""
+def _is_scalar_nan(val: Any) -> bool:
+  return isinstance(val, (float, np.floating)) and math.isnan(float(val))
 
-  def _init() -> tuple[float, int]:
+
+def _native_scalar(arr: np.ndarray, idx: int) -> Any:
+  if arr.dtype.kind in "iu":
+    return int(arr[idx])
+  if arr.dtype.kind == "f":
+    return float(arr[idx])
+  if arr.dtype.kind == "b":
+    return bool(arr[idx])
+  return arr[idx].item()
+
+
+def global_argmax_combiner(col: str | None = None) -> StreamingCombiner:
+  """Exact global ``argmax`` witnessed monoid tracking ``(best_val, global_row_offset + local_idx)``.
+
+  Preserves exact native integer precision (including 64-bit ``int64`` / ``uint64``)
+  and matches ``np.argmax`` NaN and lowest-index tie-breaking semantics across all splits.
+  """
+
+  def _init() -> tuple[Any, int]:
     return (-np.inf, -1)
 
-  def _merge(a: tuple[float, int], b: tuple[float, int]) -> tuple[float, int]:
+  def _merge(a: tuple[Any, int], b: tuple[Any, int]) -> tuple[Any, int]:
     if a[1] < 0:
       return b
     if b[1] < 0:
+      return a
+    a_nan = _is_scalar_nan(a[0])
+    b_nan = _is_scalar_nan(b[0])
+    if a_nan and b_nan:
+      return b if b[1] < a[1] else a
+    if b_nan:
+      return b
+    if a_nan:
       return a
     if b[0] > a[0] or (b[0] == a[0] and b[1] < a[1]):
       return b
     return a
 
-  def _update(state: tuple[float, int], chunk: Any, global_off: int) -> tuple[float, int]:
-    arr = np.asarray(chunk[col] if col is not None else chunk, dtype=np.float64)
+  def _update(state: tuple[Any, int], chunk: Any, global_off: int) -> tuple[Any, int]:
+    arr = np.asarray(chunk[col] if col is not None else chunk)
     if arr.size == 0:
       return state
-    local_i = int(np.argmax(arr))
-    return _merge(state, (float(arr[local_i]), int(global_off) + local_i))
+    flat = arr.ravel()
+    local_i = int(np.argmax(flat))
+    return _merge(state, (_native_scalar(flat, local_i), int(global_off) + local_i))
 
   return StreamingCombiner(_init, _update, _merge, lambda s: s)
+
+
+def _descending_order_key(vals: np.ndarray) -> np.ndarray:
+  """Map non-NaN numeric values to a strictly order-reversing sort key with zero integer overflow."""
+  kind = vals.dtype.kind
+  if kind == "f":
+    return -vals
+  if kind == "u":
+    return ~vals
+  if kind == "i":
+    udt = np.dtype(f"u{vals.dtype.itemsize}")
+    sign_bit = udt.type(1 << (vals.dtype.itemsize * 8 - 1))
+    return ~(vals.view(udt) ^ sign_bit)
+  if kind == "b":
+    return ~vals
+  return -vals
+
+
+def _select_topk_exact(vals: np.ndarray, idxs: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
+  """Select up to ``k`` largest ``(val, idx)`` entries breaking ties by smallest ``idx`` (NaNs last)."""
+  n = vals.size
+  if k <= 0 or n == 0:
+    return (np.empty(0, dtype=vals.dtype), np.empty(0, dtype=np.int64))
+
+  if vals.dtype.kind == "f":
+    nan_mask = np.isnan(vals)
+    if bool(np.any(nan_mask)):
+      fin_vals = vals[~nan_mask]
+      fin_idxs = idxs[~nan_mask]
+      nan_vals = vals[nan_mask]
+      nan_idxs = idxs[nan_mask]
+      out_vals, out_idxs = _select_topk_exact(fin_vals, fin_idxs, k)
+      rem = k - out_vals.size
+      if rem > 0 and nan_vals.size > 0:
+        n_ord = np.argsort(nan_idxs, kind="mergesort")[:rem]
+        out_vals = np.concatenate([out_vals, nan_vals[n_ord]])
+        out_idxs = np.concatenate([out_idxs, nan_idxs[n_ord]])
+      return (out_vals, out_idxs)
+
+  dkey = _descending_order_key(vals)
+  if n <= k:
+    order = np.lexsort((idxs, dkey))
+    return (vals[order], idxs[order])
+
+  # Partition by descending key, then break boundary ties deterministically by smallest global index
+  thresh = np.partition(dkey, k - 1)[k - 1]
+  strictly_better = dkey < thresh
+  n_better = int(np.sum(strictly_better))
+  if n_better >= k:
+    b_vals = vals[strictly_better]
+    b_idxs = idxs[strictly_better]
+    b_dkey = dkey[strictly_better]
+    order = np.lexsort((b_idxs, b_dkey))[:k]
+    return (b_vals[order], b_idxs[order])
+
+  need_ties = k - n_better
+  tie_mask = dkey == thresh
+  t_vals = vals[tie_mask]
+  t_idxs = idxs[tie_mask]
+  if t_idxs.size > need_ties:
+    t_ord = np.argsort(t_idxs, kind="mergesort")[:need_ties]
+    t_vals = t_vals[t_ord]
+    t_idxs = t_idxs[t_ord]
+  if n_better == 0:
+    t_ord = np.argsort(t_idxs, kind="mergesort")
+    return (t_vals[t_ord], t_idxs[t_ord])
+  comb_vals = np.concatenate([vals[strictly_better], t_vals])
+  comb_idxs = np.concatenate([idxs[strictly_better], t_idxs])
+  comb_dkey = _descending_order_key(comb_vals)
+  order = np.lexsort((comb_idxs, comb_dkey))
+  return (comb_vals[order], comb_idxs[order])
 
 
 def topk_combiner(k: int, col: str | None = None) -> StreamingCombiner:
-  """Bounded Top-K associative combiner keeping at most ``k`` largest ``(val, global_idx)`` entries."""
+  """Bounded Top-K associative combiner keeping at most ``k`` largest ``(val, global_idx)`` entries.
 
-  def _init() -> tuple[np.ndarray, np.ndarray]:
-    return (np.empty(0, dtype=np.float64), np.empty(0, dtype=np.int64))
+  Preserves exact native integer precision (including ``int64``, ``int64.min``, and
+  ``uint64``) and produces split-invariant results with deterministic lowest-index
+  tie breaking for finite values, ``±inf``, ``NaN``, and empty chunks.
+  """
+  k_int = max(0, int(k))
 
-  def _merge(a: tuple[np.ndarray, np.ndarray], b: tuple[np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+  def _init() -> tuple[np.ndarray | None, np.ndarray]:
+    return (None, np.empty(0, dtype=np.int64))
+
+  def _merge(
+    a: tuple[np.ndarray | None, np.ndarray], b: tuple[np.ndarray | None, np.ndarray]
+  ) -> tuple[np.ndarray | None, np.ndarray]:
+    if a[0] is None:
+      return b
+    if b[0] is None:
+      return a
     vals = np.concatenate([a[0], b[0]])
     idxs = np.concatenate([a[1], b[1]])
-    if vals.size <= k:
-      order = np.lexsort((idxs, -vals))
-      return (vals[order], idxs[order])
-    order = np.lexsort((idxs, -vals))[:k]
-    return (vals[order], idxs[order])
+    return _select_topk_exact(vals, idxs, k_int)
 
-  def _update(state: tuple[np.ndarray, np.ndarray], chunk: Any, global_off: int) -> tuple[np.ndarray, np.ndarray]:
-    arr = np.asarray(chunk[col] if col is not None else chunk, dtype=np.float64)
+  def _update(
+    state: tuple[np.ndarray | None, np.ndarray], chunk: Any, global_off: int
+  ) -> tuple[np.ndarray | None, np.ndarray]:
+    arr = np.asarray(chunk[col] if col is not None else chunk).ravel()
     n = arr.size
     if n == 0:
+      if state[0] is None:
+        return (np.empty(0, dtype=arr.dtype), np.empty(0, dtype=np.int64))
       return state
     idxs = np.arange(global_off, global_off + n, dtype=np.int64)
-    if n > k:
-      part = np.argpartition(-arr, k - 1)[:k]
-      arr = arr[part]
-      idxs = idxs[part]
-    return _merge(state, (arr, idxs))
+    local_top = _select_topk_exact(arr, idxs, k_int)
+    return _merge(state, local_top)
 
-  return StreamingCombiner(_init, _update, _merge, lambda s: s)
+  def _finalize(state: tuple[np.ndarray | None, np.ndarray]) -> tuple[np.ndarray, np.ndarray]:
+    if state[0] is None:
+      return (np.empty(0, dtype=np.float64), np.empty(0, dtype=np.int64))
+    return (state[0], state[1])
+
+  return StreamingCombiner(_init, _update, _merge, _finalize)
 
 
 def gram_matrix_combiner(x_cols: Sequence[str] | None = None, y_col: str | None = None) -> StreamingCombiner:
