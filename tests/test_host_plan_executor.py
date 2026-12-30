@@ -721,9 +721,9 @@ def test_host_plan_jit_automatic_cpu_dispatch_and_fallback(tmp_path, monkeypatch
 
   isolated_cache = tmp_path / "jit_cache"
   with par.options(cache_dir=str(isolated_cache)):
-    # Warm the single core executor binary and default CPU backend once
+    # Warm the single core executor binary and default CPU backend runtime once
     hpe.load_host_plan_executor()
-    get_backend("auto")
+    get_backend("auto").runtime()
 
     # After warming core/, eligible loop-free @par.jit CPU specializations must do 0 gcc builds
     def _forbid_gcc(*_args, **_kwargs):
