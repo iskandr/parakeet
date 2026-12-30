@@ -1110,3 +1110,1446 @@ def pileup_codes(batch, chrom, position, min_mapq=0):
     return -1
 
   return imap(read, (len(batch),))
+
+
+# ---------------------------------------------------------------------------
+# Compiled BAM v1 binary auxiliary tag extractors (#868 PR 2)
+# ---------------------------------------------------------------------------
+
+_CODE_TO_ASCII = np.frombuffer(b"=ACMGRSVTWYHKDBN", dtype=np.uint8).copy()
+_CODE_TO_ASCII.setflags(write=False)
+
+
+def _resolve_aux_ragged(aux_or_batch: RaggedArray | AlignmentBatch) -> RaggedArray:
+  if isinstance(aux_or_batch, AlignmentBatch):
+    if aux_or_batch.aux is None:
+      raise ValueError("AlignmentBatch.aux is None; pass include_aux=True when reading records")
+    return aux_or_batch.aux
+  if isinstance(aux_or_batch, RaggedArray):
+    if aux_or_batch.values.dtype != np.uint8 or aux_or_batch.values.ndim != 1:
+      raise ValueError("aux RaggedArray must have 1D uint8 values")
+    return aux_or_batch
+  raise TypeError(f"expected RaggedArray or AlignmentBatch, got {type(aux_or_batch).__name__}")
+
+
+def _encode_tag_name(tag: str) -> tuple[np.int64, np.int64]:
+  if not isinstance(tag, str) or len(tag) != 2:
+    raise ValueError(f"BAM auxiliary tag name must be a 2-character ASCII string, got {tag!r}")
+  b0 = ord(tag[0])
+  b1 = ord(tag[1])
+  if b0 > 127 or b1 > 127:
+    raise ValueError(f"BAM auxiliary tag name must be ASCII, got {tag!r}")
+  return np.int64(b0), np.int64(b1)
+
+
+def _aux_scan_integer_impl(aux_vals, aux_offs, t0, t1):
+  n = len(aux_offs) - 1
+  out = np.empty(n, dtype=np.int64)
+  valid = np.empty(n, dtype=np.bool_)
+
+  def row_fn(row):
+    out[row] = np.int64(0)
+    valid[row] = False
+    p = aux_offs[row]
+    end = aux_offs[row + 1]
+    while p + 3 <= end:
+      b0 = np.int64(aux_vals[p])
+      b1 = np.int64(aux_vals[p + 1])
+      vt = np.int64(aux_vals[p + 2])
+      p += 3
+      sz = np.int64(0)
+      if vt == 65 or vt == 99 or vt == 67:
+        sz = np.int64(1)
+      elif vt == 115 or vt == 83:
+        sz = np.int64(2)
+      elif vt == 105 or vt == 73 or vt == 102:
+        sz = np.int64(4)
+      elif vt == 100:
+        sz = np.int64(8)
+      elif vt == 90 or vt == 72:
+        q = p
+        while q < end and np.int64(aux_vals[q]) != 0:
+          q += 1
+        if q >= end:
+          break
+        sz = (q - p) + 1
+      elif vt == 66:
+        if p + 5 > end:
+          break
+        sub = np.int64(aux_vals[p])
+        cnt = (
+          np.int64(aux_vals[p + 1])
+          | (np.int64(aux_vals[p + 2]) << 8)
+          | (np.int64(aux_vals[p + 3]) << 16)
+          | (np.int64(aux_vals[p + 4]) << 24)
+        )
+        esz = np.int64(0)
+        if sub == 99 or sub == 67:
+          esz = np.int64(1)
+        elif sub == 115 or sub == 83:
+          esz = np.int64(2)
+        elif sub == 105 or sub == 73 or sub == 102:
+          esz = np.int64(4)
+        else:
+          break
+        sz = 5 + cnt * esz
+      else:
+        break
+      if p + sz > end:
+        break
+      if b0 == t0 and b1 == t1:
+        if vt == 99:  # 'c' int8
+          v = np.int64(aux_vals[p])
+          out[row] = v - 256 if v >= 128 else v
+          valid[row] = True
+        elif vt == 67:  # 'C' uint8
+          out[row] = np.int64(aux_vals[p])
+          valid[row] = True
+        elif vt == 115:  # 's' int16
+          v = np.int64(aux_vals[p]) | (np.int64(aux_vals[p + 1]) << 8)
+          out[row] = v - 65536 if v >= 32768 else v
+          valid[row] = True
+        elif vt == 83:  # 'S' uint16
+          out[row] = np.int64(aux_vals[p]) | (np.int64(aux_vals[p + 1]) << 8)
+          valid[row] = True
+        elif vt == 105:  # 'i' int32
+          v = (
+            np.int64(aux_vals[p])
+            | (np.int64(aux_vals[p + 1]) << 8)
+            | (np.int64(aux_vals[p + 2]) << 16)
+            | (np.int64(aux_vals[p + 3]) << 24)
+          )
+          out[row] = v - 4294967296 if v >= 2147483648 else v
+          valid[row] = True
+        elif vt == 73:  # 'I' uint32 (lossless in int64)
+          out[row] = (
+            np.int64(aux_vals[p])
+            | (np.int64(aux_vals[p + 1]) << 8)
+            | (np.int64(aux_vals[p + 2]) << 16)
+            | (np.int64(aux_vals[p + 3]) << 24)
+          )
+          valid[row] = True
+        break
+      p += sz
+
+  parfor(row_fn, n)
+  return out, valid
+
+
+def _aux_scan_float_bits_impl(aux_vals, aux_offs, t0, t1):
+  n = len(aux_offs) - 1
+  bits32 = np.empty(n, dtype=np.uint32)
+  bits64 = np.empty(n, dtype=np.uint64)
+  is_f64 = np.empty(n, dtype=np.bool_)
+  valid = np.empty(n, dtype=np.bool_)
+
+  def row_fn(row):
+    bits32[row] = np.uint32(0)
+    bits64[row] = np.uint64(0)
+    is_f64[row] = False
+    valid[row] = False
+    p = aux_offs[row]
+    end = aux_offs[row + 1]
+    while p + 3 <= end:
+      b0 = np.int64(aux_vals[p])
+      b1 = np.int64(aux_vals[p + 1])
+      vt = np.int64(aux_vals[p + 2])
+      p += 3
+      sz = np.int64(0)
+      if vt == 65 or vt == 99 or vt == 67:
+        sz = np.int64(1)
+      elif vt == 115 or vt == 83:
+        sz = np.int64(2)
+      elif vt == 105 or vt == 73 or vt == 102:
+        sz = np.int64(4)
+      elif vt == 100:
+        sz = np.int64(8)
+      elif vt == 90 or vt == 72:
+        q = p
+        while q < end and np.int64(aux_vals[q]) != 0:
+          q += 1
+        if q >= end:
+          break
+        sz = (q - p) + 1
+      elif vt == 66:
+        if p + 5 > end:
+          break
+        sub = np.int64(aux_vals[p])
+        cnt = (
+          np.int64(aux_vals[p + 1])
+          | (np.int64(aux_vals[p + 2]) << 8)
+          | (np.int64(aux_vals[p + 3]) << 16)
+          | (np.int64(aux_vals[p + 4]) << 24)
+        )
+        esz = np.int64(0)
+        if sub == 99 or sub == 67:
+          esz = np.int64(1)
+        elif sub == 115 or sub == 83:
+          esz = np.int64(2)
+        elif sub == 105 or sub == 73 or sub == 102:
+          esz = np.int64(4)
+        else:
+          break
+        sz = 5 + cnt * esz
+      else:
+        break
+      if p + sz > end:
+        break
+      if b0 == t0 and b1 == t1:
+        if vt == 102:  # 'f' float32
+          bits32[row] = (
+            np.uint32(aux_vals[p])
+            | (np.uint32(aux_vals[p + 1]) << np.uint32(8))
+            | (np.uint32(aux_vals[p + 2]) << np.uint32(16))
+            | (np.uint32(aux_vals[p + 3]) << np.uint32(24))
+          )
+          valid[row] = True
+        elif vt == 100:  # 'd' float64
+          lo = (
+            np.uint64(aux_vals[p])
+            | (np.uint64(aux_vals[p + 1]) << np.uint64(8))
+            | (np.uint64(aux_vals[p + 2]) << np.uint64(16))
+            | (np.uint64(aux_vals[p + 3]) << np.uint64(24))
+          )
+          hi = (
+            np.uint64(aux_vals[p + 4])
+            | (np.uint64(aux_vals[p + 5]) << np.uint64(8))
+            | (np.uint64(aux_vals[p + 6]) << np.uint64(16))
+            | (np.uint64(aux_vals[p + 7]) << np.uint64(24))
+          )
+          bits64[row] = lo | (hi << np.uint64(32))
+          is_f64[row] = True
+          valid[row] = True
+        break
+      p += sz
+
+  parfor(row_fn, n)
+  return bits32, bits64, is_f64, valid
+
+
+def _aux_scan_char_impl(aux_vals, aux_offs, t0, t1):
+  n = len(aux_offs) - 1
+  out = np.empty(n, dtype=np.uint8)
+  valid = np.empty(n, dtype=np.bool_)
+
+  def row_fn(row):
+    out[row] = np.uint8(0)
+    valid[row] = False
+    p = aux_offs[row]
+    end = aux_offs[row + 1]
+    while p + 3 <= end:
+      b0 = np.int64(aux_vals[p])
+      b1 = np.int64(aux_vals[p + 1])
+      vt = np.int64(aux_vals[p + 2])
+      p += 3
+      sz = np.int64(0)
+      if vt == 65 or vt == 99 or vt == 67:
+        sz = np.int64(1)
+      elif vt == 115 or vt == 83:
+        sz = np.int64(2)
+      elif vt == 105 or vt == 73 or vt == 102:
+        sz = np.int64(4)
+      elif vt == 100:
+        sz = np.int64(8)
+      elif vt == 90 or vt == 72:
+        q = p
+        while q < end and np.int64(aux_vals[q]) != 0:
+          q += 1
+        if q >= end:
+          break
+        sz = (q - p) + 1
+      elif vt == 66:
+        if p + 5 > end:
+          break
+        sub = np.int64(aux_vals[p])
+        cnt = (
+          np.int64(aux_vals[p + 1])
+          | (np.int64(aux_vals[p + 2]) << 8)
+          | (np.int64(aux_vals[p + 3]) << 16)
+          | (np.int64(aux_vals[p + 4]) << 24)
+        )
+        esz = np.int64(0)
+        if sub == 99 or sub == 67:
+          esz = np.int64(1)
+        elif sub == 115 or sub == 83:
+          esz = np.int64(2)
+        elif sub == 105 or sub == 73 or sub == 102:
+          esz = np.int64(4)
+        else:
+          break
+        sz = 5 + cnt * esz
+      else:
+        break
+      if p + sz > end:
+        break
+      if b0 == t0 and b1 == t1:
+        if vt == 65:  # 'A' single ASCII char
+          out[row] = aux_vals[p]
+          valid[row] = True
+        break
+      p += sz
+
+  parfor(row_fn, n)
+  return out, valid
+
+
+def _aux_scan_varlen_bounds_impl(aux_vals, aux_offs, t0, t1, want_array):
+  n = len(aux_offs) - 1
+  starts = np.empty(n, dtype=np.int64)
+  lens = np.empty(n, dtype=np.int64)
+  subtypes = np.empty(n, dtype=np.uint8)
+  valid = np.empty(n, dtype=np.bool_)
+
+  def row_fn(row):
+    starts[row] = np.int64(0)
+    lens[row] = np.int64(0)
+    subtypes[row] = np.uint8(0)
+    valid[row] = False
+    p = aux_offs[row]
+    end = aux_offs[row + 1]
+    while p + 3 <= end:
+      b0 = np.int64(aux_vals[p])
+      b1 = np.int64(aux_vals[p + 1])
+      vt = np.int64(aux_vals[p + 2])
+      p += 3
+      sz = np.int64(0)
+      sub = np.int64(0)
+      if vt == 65 or vt == 99 or vt == 67:
+        sz = np.int64(1)
+      elif vt == 115 or vt == 83:
+        sz = np.int64(2)
+      elif vt == 105 or vt == 73 or vt == 102:
+        sz = np.int64(4)
+      elif vt == 100:
+        sz = np.int64(8)
+      elif vt == 90 or vt == 72:
+        q = p
+        while q < end and np.int64(aux_vals[q]) != 0:
+          q += 1
+        if q >= end:
+          break
+        sz = (q - p) + 1
+      elif vt == 66:
+        if p + 5 > end:
+          break
+        sub = np.int64(aux_vals[p])
+        cnt = (
+          np.int64(aux_vals[p + 1])
+          | (np.int64(aux_vals[p + 2]) << 8)
+          | (np.int64(aux_vals[p + 3]) << 16)
+          | (np.int64(aux_vals[p + 4]) << 24)
+        )
+        esz = np.int64(0)
+        if sub == 99 or sub == 67:
+          esz = np.int64(1)
+        elif sub == 115 or sub == 83:
+          esz = np.int64(2)
+        elif sub == 105 or sub == 73 or sub == 102:
+          esz = np.int64(4)
+        else:
+          break
+        sz = 5 + cnt * esz
+      else:
+        break
+      if p + sz > end:
+        break
+      if b0 == t0 and b1 == t1:
+        if want_array == 0 and (vt == 90 or vt == 72):
+          starts[row] = p
+          lens[row] = sz - 1  # exclude trailing NUL
+          subtypes[row] = np.uint8(vt)
+          valid[row] = True
+        elif want_array != 0 and vt == 66:
+          starts[row] = p + 5  # raw little-endian payload bytes
+          lens[row] = sz - 5
+          subtypes[row] = np.uint8(sub)
+          valid[row] = True
+        break
+      p += sz
+
+  parfor(row_fn, n)
+  return starts, lens, subtypes, valid
+
+
+def _copy_varlen_slices_impl(src_vals, starts, dst_offs):
+  n = len(starts)
+  total = dst_offs[n]
+  out = np.empty(total, dtype=np.uint8)
+
+  def row_fn(row):
+    d0 = dst_offs[row]
+    d1 = dst_offs[row + 1]
+    s0 = starts[row]
+    for j in range(d1 - d0):
+      out[d0 + j] = src_vals[s0 + j]
+
+  parfor(row_fn, n)
+  return out
+
+
+_AUX_KERNELS_CACHE: dict[str, Any] = {}
+
+
+def _get_compiled_alignment_kernel(name: str, fn: Any) -> Any:
+  k = _AUX_KERNELS_CACHE.get(name)
+  if k is None:
+    from .api import jit
+
+    k = jit(fn)
+    _AUX_KERNELS_CACHE[name] = k
+  return k
+
+
+def integer_tag(aux_or_batch: RaggedArray | AlignmentBatch, tag: str) -> tuple[np.ndarray, np.ndarray]:
+  """Extract a BAM integer auxiliary tag (types ``c/C/s/S/i/I``) via compiled scan over ragged ``aux`` bytes.
+
+  Returns ``(values, valid)`` with ``values`` of dtype ``int64`` (preserving full signed/unsigned
+  32-bit BAM range without truncation) and ``valid`` of dtype ``bool`` distinguishing missing tags
+  from valid zero values. Tag matching is strictly case-sensitive (``NM`` != ``nM``).
+  """
+  aux = _resolve_aux_ragged(aux_or_batch)
+  t0, t1 = _encode_tag_name(tag)
+  n = len(aux.offsets) - 1
+  if n == 0:
+    return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.bool_)
+  k = _get_compiled_alignment_kernel("aux_int", _aux_scan_integer_impl)
+  return k(aux.values, aux.offsets, t0, t1)
+
+
+def float_tag(aux_or_batch: RaggedArray | AlignmentBatch, tag: str) -> tuple[np.ndarray, np.ndarray]:
+  """Extract a BAM floating-point auxiliary tag (types ``f/d``) via compiled scan over ragged ``aux`` bytes.
+
+  Returns ``(values, valid)`` with ``values`` of dtype ``float64`` (bit-exact IEEE-754 decode of
+  BAM ``f`` float32 and ``d`` float64 payloads) and ``valid`` of dtype ``bool``.
+  """
+  aux = _resolve_aux_ragged(aux_or_batch)
+  t0, t1 = _encode_tag_name(tag)
+  n = len(aux.offsets) - 1
+  if n == 0:
+    return np.empty(0, dtype=np.float64), np.empty(0, dtype=np.bool_)
+  k = _get_compiled_alignment_kernel("aux_float", _aux_scan_float_bits_impl)
+  bits32, bits64, is_f64, valid = k(aux.values, aux.offsets, t0, t1)
+  vals = bits32.view(np.float32).astype(np.float64)
+  if np.any(is_f64):
+    vals = np.where(is_f64, bits64.view(np.float64), vals)
+  return vals, valid
+
+
+def char_tag(aux_or_batch: RaggedArray | AlignmentBatch, tag: str) -> tuple[np.ndarray, np.ndarray]:
+  """Extract a BAM single-character auxiliary tag (type ``A``) via compiled scan over ragged ``aux`` bytes.
+
+  Returns ``(codes, valid)`` where ``codes`` is ``uint8`` ASCII byte value and ``valid`` is ``bool``.
+  """
+  aux = _resolve_aux_ragged(aux_or_batch)
+  t0, t1 = _encode_tag_name(tag)
+  n = len(aux.offsets) - 1
+  if n == 0:
+    return np.empty(0, dtype=np.uint8), np.empty(0, dtype=np.bool_)
+  k = _get_compiled_alignment_kernel("aux_char", _aux_scan_char_impl)
+  return k(aux.values, aux.offsets, t0, t1)
+
+
+def string_tag(aux_or_batch: RaggedArray | AlignmentBatch, tag: str) -> tuple[RaggedArray, np.ndarray]:
+  """Extract a BAM string or hex-string auxiliary tag (types ``Z/H``) via compiled scan over ragged ``aux`` bytes.
+
+  Returns ``(strings, valid)`` where ``strings`` is a ``RaggedArray`` of ``uint8`` bytes (excluding
+  the trailing NUL terminator) and ``valid`` is ``bool`` distinguishing missing tags from empty strings.
+  """
+  aux = _resolve_aux_ragged(aux_or_batch)
+  t0, t1 = _encode_tag_name(tag)
+  n = len(aux.offsets) - 1
+  if n == 0:
+    return RaggedArray(np.empty(0, dtype=np.uint8), np.zeros(1, dtype=np.int64)), np.empty(0, dtype=np.bool_)
+  kb = _get_compiled_alignment_kernel("aux_varlen_bounds", _aux_scan_varlen_bounds_impl)
+  starts, lens, _subtypes, valid = kb(aux.values, aux.offsets, t0, t1, np.int64(0))
+  dst_offs = np.empty(n + 1, dtype=np.int64)
+  dst_offs[0] = 0
+  np.cumsum(lens, out=dst_offs[1:])
+  if int(dst_offs[n]) == 0:
+    return RaggedArray(np.empty(0, dtype=np.uint8), dst_offs), valid
+  kc = _get_compiled_alignment_kernel("aux_varlen_copy", _copy_varlen_slices_impl)
+  out_vals = kc(aux.values, starts, dst_offs)
+  return RaggedArray(out_vals, dst_offs), valid
+
+
+def array_tag(aux_or_batch: RaggedArray | AlignmentBatch, tag: str) -> tuple[RaggedArray, np.ndarray, np.ndarray]:
+  """Extract a BAM typed numeric array auxiliary tag (type ``B``) via compiled scan over ragged ``aux`` bytes.
+
+  Returns ``(payload, subtype, valid)`` where:
+    - ``payload`` is a ``RaggedArray`` of raw little-endian ``uint8`` payload bytes for each row;
+    - ``subtype`` is ``uint8[N]`` holding the exact BAM subtype ASCII code (``ord('c')``, ``ord('C')``,
+      ``ord('s')``, ``ord('S')``, ``ord('i')``, ``ord('I')``, or ``ord('f')``; ``0`` when absent);
+    - ``valid`` is ``bool[N]`` distinguishing missing tags from valid empty arrays.
+  """
+  aux = _resolve_aux_ragged(aux_or_batch)
+  t0, t1 = _encode_tag_name(tag)
+  n = len(aux.offsets) - 1
+  if n == 0:
+    return (
+      RaggedArray(np.empty(0, dtype=np.uint8), np.zeros(1, dtype=np.int64)),
+      np.empty(0, dtype=np.uint8),
+      np.empty(0, dtype=np.bool_),
+    )
+  kb = _get_compiled_alignment_kernel("aux_varlen_bounds", _aux_scan_varlen_bounds_impl)
+  starts, lens, subtypes, valid = kb(aux.values, aux.offsets, t0, t1, np.int64(1))
+  dst_offs = np.empty(n + 1, dtype=np.int64)
+  dst_offs[0] = 0
+  np.cumsum(lens, out=dst_offs[1:])
+  if int(dst_offs[n]) == 0:
+    return RaggedArray(np.empty(0, dtype=np.uint8), dst_offs), subtypes, valid
+  kc = _get_compiled_alignment_kernel("aux_varlen_copy", _copy_varlen_slices_impl)
+  out_vals = kc(aux.values, starts, dst_offs)
+  return RaggedArray(out_vals, dst_offs), subtypes, valid
+
+
+# ---------------------------------------------------------------------------
+# Composable compiled CIGAR geometry, multi-locus projection & base decoding
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, eq=False)
+class CigarGeometry:
+  """Precomputed gapless blocks, splice junctions, deletions, insertions, and clip bounds for a batch.
+
+  Enables multiple downstream locus projections (``project_loci``) or analyses over the same
+  fetched alignment window without re-walking CIGAR strings per variant locus.
+  """
+
+  __parakeet_record__ = True
+  chrom_id: Any
+  ref_start: Any
+  ref_end: Any
+  cigar_query_length: Any
+  aligned_query_start: Any
+  aligned_query_end: Any
+  left_soft_clip: Any
+  right_soft_clip: Any
+  left_hard_clip: Any
+  right_hard_clip: Any
+  block_offsets: Any
+  block_ref_start: Any
+  block_ref_end: Any
+  block_query_start: Any
+  block_query_end: Any
+  junction_offsets: Any
+  junction_ref_start: Any
+  junction_ref_end: Any
+  junction_query_pos: Any
+  deletion_offsets: Any
+  deletion_ref_start: Any
+  deletion_ref_end: Any
+  deletion_query_pos: Any
+  insertion_offsets: Any
+  insertion_ref_pos: Any
+  insertion_query_start: Any
+  insertion_query_end: Any
+
+  def __len__(self) -> int:
+    return len(self.ref_start)
+
+
+@dataclass(frozen=True, eq=False)
+class LocusProjection:
+  """Compact multi-locus projection results over a :class:`CigarGeometry` window.
+
+  Preserves anchor status, gapless query spans, deletions, splice junctions, and
+  explicit insertion boundaries without baking consumer acceptance/rescue policies.
+  """
+
+  __parakeet_record__ = True
+  read_hit_offsets: Any
+  locus_idx: Any
+  read_idx: Any
+  is_insertion_locus: Any
+  query_start: Any
+  query_end: Any
+  has_left_anchor: Any
+  has_right_anchor: Any
+  spans_deletion: Any
+  spans_splice: Any
+  overlaps_only_splice: Any
+  has_insertion: Any
+  ins_query_start: Any
+  ins_query_end: Any
+
+  def __len__(self) -> int:
+    return len(self.read_idx)
+
+
+def _soft_clip_bounds_impl(cigar_vals, cigar_offs):
+  n = len(cigar_offs) - 1
+  l_soft = np.empty(n, dtype=np.int64)
+  r_soft = np.empty(n, dtype=np.int64)
+  l_hard = np.empty(n, dtype=np.int64)
+  r_hard = np.empty(n, dtype=np.int64)
+
+  def row_fn(row):
+    l_soft[row] = np.int64(0)
+    r_soft[row] = np.int64(0)
+    l_hard[row] = np.int64(0)
+    r_hard[row] = np.int64(0)
+    s = cigar_offs[row]
+    e = cigar_offs[row + 1]
+    if s >= e:
+      return
+    k = s
+    w0 = cigar_vals[k]
+    op0 = np.int64(w0 & np.uint32(15))
+    if op0 == 5:
+      l_hard[row] = np.int64(w0 >> np.uint32(4))
+      k += 1
+    if k < e:
+      w1 = cigar_vals[k]
+      if np.int64(w1 & np.uint32(15)) == 4:
+        l_soft[row] = np.int64(w1 >> np.uint32(4))
+        k += 1
+    j = e - 1
+    if j >= k:
+      we = cigar_vals[j]
+      if np.int64(we & np.uint32(15)) == 5:
+        r_hard[row] = np.int64(we >> np.uint32(4))
+        j -= 1
+    if j >= k:
+      we2 = cigar_vals[j]
+      if np.int64(we2 & np.uint32(15)) == 4:
+        r_soft[row] = np.int64(we2 >> np.uint32(4))
+
+  parfor(row_fn, n)
+  return l_soft, r_soft, l_hard, r_hard
+
+
+def _cigar_geometry_pass1_impl(chrom_id, pos, flag, cigar_vals, cigar_offs):
+  n = len(pos)
+  ref_start = np.empty(n, dtype=np.int64)
+  ref_end = np.empty(n, dtype=np.int64)
+  cigar_qlen = np.empty(n, dtype=np.int64)
+  aln_q_start = np.empty(n, dtype=np.int64)
+  aln_q_end = np.empty(n, dtype=np.int64)
+  l_soft = np.empty(n, dtype=np.int64)
+  r_soft = np.empty(n, dtype=np.int64)
+  l_hard = np.empty(n, dtype=np.int64)
+  r_hard = np.empty(n, dtype=np.int64)
+  n_blk = np.empty(n, dtype=np.int64)
+  n_jnc = np.empty(n, dtype=np.int64)
+  n_del = np.empty(n, dtype=np.int64)
+  n_ins = np.empty(n, dtype=np.int64)
+
+  def row_fn(row):
+    ref_start[row] = np.int64(-1)
+    ref_end[row] = np.int64(-1)
+    cigar_qlen[row] = np.int64(0)
+    aln_q_start[row] = np.int64(0)
+    aln_q_end[row] = np.int64(0)
+    l_soft[row] = np.int64(0)
+    r_soft[row] = np.int64(0)
+    l_hard[row] = np.int64(0)
+    r_hard[row] = np.int64(0)
+    n_blk[row] = np.int64(0)
+    n_jnc[row] = np.int64(0)
+    n_del[row] = np.int64(0)
+    n_ins[row] = np.int64(0)
+    s = cigar_offs[row]
+    e = cigar_offs[row + 1]
+    if s >= e:
+      return
+    # Leading / trailing clip lengths (non-overlapping indices)
+    k = s
+    w0 = cigar_vals[k]
+    if np.int64(w0 & np.uint32(15)) == 5:
+      l_hard[row] = np.int64(w0 >> np.uint32(4))
+      k += 1
+    if k < e:
+      w1 = cigar_vals[k]
+      if np.int64(w1 & np.uint32(15)) == 4:
+        l_soft[row] = np.int64(w1 >> np.uint32(4))
+        k += 1
+    j = e - 1
+    if j >= k:
+      we = cigar_vals[j]
+      if np.int64(we & np.uint32(15)) == 5:
+        r_hard[row] = np.int64(we >> np.uint32(4))
+        j -= 1
+    if j >= k:
+      we2 = cigar_vals[j]
+      if np.int64(we2 & np.uint32(15)) == 4:
+        r_soft[row] = np.int64(we2 >> np.uint32(4))
+
+    mapped = (np.int64(flag[row]) & 4) == 0 and np.int64(chrom_id[row]) >= 0 and pos[row] >= 0
+    ref = pos[row]
+    q = np.int64(0)
+    first_aq = np.int64(-1)
+    last_aq = np.int64(0)
+    nb = np.int64(0)
+    nj = np.int64(0)
+    nd = np.int64(0)
+    ni = np.int64(0)
+    for idx in range(s, e):
+      word = cigar_vals[idx]
+      op = np.int64(word & np.uint32(15))
+      width = np.int64(word >> np.uint32(4))
+      if op == 0 or op == 7 or op == 8:
+        if first_aq < 0:
+          first_aq = q
+        q += width
+        last_aq = q
+        if mapped:
+          ref += width
+          nb += 1
+      elif op == 1:
+        if first_aq < 0:
+          first_aq = q
+        q += width
+        last_aq = q
+        if mapped:
+          ni += 1
+      elif op == 2:
+        if mapped:
+          ref += width
+          nd += 1
+      elif op == 3:
+        if mapped:
+          ref += width
+          nj += 1
+      elif op == 4:
+        q += width
+    cigar_qlen[row] = q
+    if first_aq >= 0:
+      aln_q_start[row] = first_aq
+      aln_q_end[row] = last_aq
+    if mapped and ref > pos[row]:
+      ref_start[row] = pos[row]
+      ref_end[row] = ref
+    elif mapped and (nb > 0 or ni > 0):
+      ref_start[row] = pos[row]
+      ref_end[row] = ref
+    n_blk[row] = nb
+    n_jnc[row] = nj
+    n_del[row] = nd
+    n_ins[row] = ni
+
+  parfor(row_fn, n)
+  return (
+    ref_start,
+    ref_end,
+    cigar_qlen,
+    aln_q_start,
+    aln_q_end,
+    l_soft,
+    r_soft,
+    l_hard,
+    r_hard,
+    n_blk,
+    n_jnc,
+    n_del,
+    n_ins,
+  )
+
+
+def _cigar_geometry_pass2_impl(
+  chrom_id,
+  pos,
+  flag,
+  cigar_vals,
+  cigar_offs,
+  blk_offs,
+  jnc_offs,
+  del_offs,
+  ins_offs,
+):
+  n = len(pos)
+  blk_rs = np.empty(blk_offs[n], dtype=np.int64)
+  blk_re = np.empty(blk_offs[n], dtype=np.int64)
+  blk_qs = np.empty(blk_offs[n], dtype=np.int64)
+  blk_qe = np.empty(blk_offs[n], dtype=np.int64)
+  jnc_rs = np.empty(jnc_offs[n], dtype=np.int64)
+  jnc_re = np.empty(jnc_offs[n], dtype=np.int64)
+  jnc_q = np.empty(jnc_offs[n], dtype=np.int64)
+  del_rs = np.empty(del_offs[n], dtype=np.int64)
+  del_re = np.empty(del_offs[n], dtype=np.int64)
+  del_q = np.empty(del_offs[n], dtype=np.int64)
+  ins_rp = np.empty(ins_offs[n], dtype=np.int64)
+  ins_qs = np.empty(ins_offs[n], dtype=np.int64)
+  ins_qe = np.empty(ins_offs[n], dtype=np.int64)
+
+  def row_fn(row):
+    if (np.int64(flag[row]) & 4) != 0 or np.int64(chrom_id[row]) < 0 or pos[row] < 0:
+      return
+    s = cigar_offs[row]
+    e = cigar_offs[row + 1]
+    ref = pos[row]
+    q = np.int64(0)
+    bp = blk_offs[row]
+    jp = jnc_offs[row]
+    dp = del_offs[row]
+    ip = ins_offs[row]
+    for idx in range(s, e):
+      word = cigar_vals[idx]
+      op = np.int64(word & np.uint32(15))
+      width = np.int64(word >> np.uint32(4))
+      if op == 0 or op == 7 or op == 8:
+        blk_rs[bp] = ref
+        blk_re[bp] = ref + width
+        blk_qs[bp] = q
+        blk_qe[bp] = q + width
+        bp += 1
+        ref += width
+        q += width
+      elif op == 1:
+        ins_rp[ip] = ref
+        ins_qs[ip] = q
+        ins_qe[ip] = q + width
+        ip += 1
+        q += width
+      elif op == 2:
+        del_rs[dp] = ref
+        del_re[dp] = ref + width
+        del_q[dp] = q
+        dp += 1
+        ref += width
+      elif op == 3:
+        jnc_rs[jp] = ref
+        jnc_re[jp] = ref + width
+        jnc_q[jp] = q
+        jp += 1
+        ref += width
+      elif op == 4:
+        q += width
+
+  parfor(row_fn, n)
+  return (
+    blk_rs,
+    blk_re,
+    blk_qs,
+    blk_qe,
+    jnc_rs,
+    jnc_re,
+    jnc_q,
+    del_rs,
+    del_re,
+    del_q,
+    ins_rp,
+    ins_qs,
+    ins_qe,
+  )
+
+
+def _project_loci_count_impl(chrom_id, ref_start, ref_end, loc_chrom, loc_start, loc_end):
+  n = len(ref_start)
+  nl = len(loc_start)
+  counts = np.empty(n, dtype=np.int64)
+
+  def row_fn(row):
+    counts[row] = np.int64(0)
+    rs = ref_start[row]
+    re = ref_end[row]
+    if rs < 0 or re < rs:
+      return
+    rc = np.int64(chrom_id[row])
+    c = np.int64(0)
+    for li in range(nl):
+      if np.int64(loc_chrom[li]) != rc:
+        continue
+      ls = loc_start[li]
+      le = loc_end[li]
+      if ls == le:
+        if rs <= ls and ls <= re:
+          c += 1
+      else:
+        if rs < le and re > ls:
+          c += 1
+    counts[row] = c
+
+  parfor(row_fn, n)
+  return counts
+
+
+def _project_loci_fill_impl(
+  chrom_id,
+  ref_start,
+  ref_end,
+  aln_q_start,
+  aln_q_end,
+  blk_offs,
+  blk_rs,
+  blk_re,
+  blk_qs,
+  blk_qe,
+  jnc_offs,
+  jnc_rs,
+  jnc_re,
+  jnc_q,
+  del_offs,
+  del_rs,
+  del_re,
+  del_q,
+  ins_offs,
+  ins_rp,
+  ins_qs,
+  ins_qe,
+  loc_chrom,
+  loc_start,
+  loc_end,
+  hit_offs,
+):
+  n = len(ref_start)
+  nl = len(loc_start)
+  total = hit_offs[n]
+  out_locus = np.empty(total, dtype=np.int64)
+  out_read = np.empty(total, dtype=np.int64)
+  out_is_ins = np.empty(total, dtype=np.bool_)
+  out_qs = np.empty(total, dtype=np.int64)
+  out_qe = np.empty(total, dtype=np.int64)
+  out_hla = np.empty(total, dtype=np.bool_)
+  out_hra = np.empty(total, dtype=np.bool_)
+  out_sdel = np.empty(total, dtype=np.bool_)
+  out_sjnc = np.empty(total, dtype=np.bool_)
+  out_only_jnc = np.empty(total, dtype=np.bool_)
+  out_hins = np.empty(total, dtype=np.bool_)
+  out_iqs = np.empty(total, dtype=np.int64)
+  out_iqe = np.empty(total, dtype=np.int64)
+
+  def row_fn(row):
+    h0 = hit_offs[row]
+    h1 = hit_offs[row + 1]
+    if h0 >= h1:
+      return
+    rs = ref_start[row]
+    re = ref_end[row]
+    rc = np.int64(chrom_id[row])
+    b0 = blk_offs[row]
+    b1 = blk_offs[row + 1]
+    j0 = jnc_offs[row]
+    j1 = jnc_offs[row + 1]
+    d0 = del_offs[row]
+    d1 = del_offs[row + 1]
+    i0 = ins_offs[row]
+    i1 = ins_offs[row + 1]
+    hp = h0
+    for li in range(nl):
+      if np.int64(loc_chrom[li]) != rc:
+        continue
+      ls = loc_start[li]
+      le = loc_end[li]
+      if ls == le:
+        if not (rs <= ls and ls <= re):
+          continue
+        # Zero-width insertion locus at reference boundary p = ls
+        out_locus[hp] = li
+        out_read[hp] = row
+        out_is_ins[hp] = True
+        hla = False
+        hra = False
+        q_pos = np.int64(-1)
+        blk_hit = False
+        for bi in range(b0, b1):
+          brs = blk_rs[bi]
+          bre = blk_re[bi]
+          if brs < ls:
+            hla = True
+          if bre > ls:
+            hra = True
+          if brs <= ls and ls <= bre:
+            q_pos = blk_qs[bi] + (ls - brs)
+            blk_hit = True
+        sdel = False
+        for di in range(d0, d1):
+          if del_rs[di] < ls and ls < del_re[di]:
+            sdel = True
+            if q_pos < 0:
+              q_pos = del_q[di]
+        sjnc = False
+        strictly_in_jnc = False
+        for ji in range(j0, j1):
+          if jnc_rs[ji] <= ls and ls <= jnc_re[ji]:
+            sjnc = True
+            if jnc_rs[ji] < ls and ls < jnc_re[ji]:
+              strictly_in_jnc = True
+              if q_pos < 0:
+                q_pos = jnc_q[ji]
+        hins = False
+        iqs = np.int64(-1)
+        iqe = np.int64(-1)
+        for ii in range(i0, i1):
+          if ins_rp[ii] == ls:
+            hins = True
+            iqs = ins_qs[ii]
+            iqe = ins_qe[ii]
+            break
+        out_hla[hp] = hla
+        out_hra[hp] = hra
+        out_sdel[hp] = sdel
+        out_sjnc[hp] = sjnc
+        out_only_jnc[hp] = strictly_in_jnc and (not blk_hit) and (not sdel) and (not hins)
+        out_hins[hp] = hins
+        out_iqs[hp] = iqs
+        out_iqe[hp] = iqe
+        if hins:
+          out_qs[hp] = iqs
+          out_qe[hp] = iqe
+        else:
+          out_qs[hp] = q_pos
+          out_qe[hp] = q_pos
+        hp += 1
+      else:
+        if not (rs < le and re > ls):
+          continue
+        # Nonempty half-open reference interval [ls, le)
+        out_locus[hp] = li
+        out_read[hp] = row
+        out_is_ins[hp] = False
+        hla = rs <= ls
+        hra = re >= le
+        qs = aln_q_start[row]
+        qe = aln_q_end[row]
+        found_s = False
+        found_e = False
+        any_blk_ov = False
+        for bi in range(b0, b1):
+          brs = blk_rs[bi]
+          bre = blk_re[bi]
+          if brs < le and bre > ls:
+            any_blk_ov = True
+          if brs <= ls and ls < bre:
+            qs = blk_qs[bi] + (ls - brs)
+            found_s = True
+          if brs < le and le <= bre:
+            qe = blk_qs[bi] + (le - brs)
+            found_e = True
+        sdel = False
+        for di in range(d0, d1):
+          drs = del_rs[di]
+          dre = del_re[di]
+          if drs < le and dre > ls:
+            sdel = True
+          if (not found_s) and drs <= ls and ls < dre:
+            qs = del_q[di]
+            found_s = True
+          if (not found_e) and drs < le and le <= dre:
+            qe = del_q[di]
+            found_e = True
+        sjnc = False
+        for ji in range(j0, j1):
+          jrs = jnc_rs[ji]
+          jre = jnc_re[ji]
+          if jrs < le and jre > ls:
+            sjnc = True
+          if (not found_s) and jrs <= ls and ls < jre:
+            qs = jnc_q[ji]
+            found_s = True
+          if (not found_e) and jrs < le and le <= jre:
+            qe = jnc_q[ji]
+            found_e = True
+        hins = False
+        iqs = np.int64(-1)
+        iqe = np.int64(-1)
+        for ii in range(i0, i1):
+          rp = ins_rp[ii]
+          if ls < rp and rp < le:
+            hins = True
+            iqs = ins_qs[ii]
+            iqe = ins_qe[ii]
+            break
+        out_hla[hp] = hla
+        out_hra[hp] = hra
+        out_qs[hp] = qs
+        out_qe[hp] = qe
+        out_sdel[hp] = sdel
+        out_sjnc[hp] = sjnc
+        out_only_jnc[hp] = sjnc and (not any_blk_ov) and (not sdel)
+        out_hins[hp] = hins
+        out_iqs[hp] = iqs
+        out_iqe[hp] = iqe
+        hp += 1
+
+  parfor(row_fn, n)
+  return (
+    out_locus,
+    out_read,
+    out_is_ins,
+    out_qs,
+    out_qe,
+    out_hla,
+    out_hra,
+    out_sdel,
+    out_sjnc,
+    out_only_jnc,
+    out_hins,
+    out_iqs,
+    out_iqe,
+  )
+
+
+def _decode_bases_lengths_impl(read_idx, q_start, q_end, lengths):
+  m = len(read_idx)
+  n_reads = len(lengths)
+  out_lens = np.empty(m, dtype=np.int64)
+
+  def row_fn(k):
+    out_lens[k] = np.int64(0)
+    ri = read_idx[k]
+    if ri < 0 or ri >= n_reads:
+      return
+    qs = q_start[k]
+    qe = q_end[k]
+    rlen = lengths[ri]
+    if qs < 0:
+      qs = np.int64(0)
+    if qe > rlen:
+      qe = rlen
+    if qe > qs:
+      out_lens[k] = qe - qs
+
+  parfor(row_fn, m)
+  return out_lens
+
+
+def _decode_bases_fill_impl(seq_vals, seq_offs, read_idx, q_start, dst_offs, as_codes, lut):
+  m = len(read_idx)
+  total = dst_offs[m]
+  out = np.empty(total, dtype=np.uint8)
+
+  def row_fn(k):
+    d0 = dst_offs[k]
+    d1 = dst_offs[k + 1]
+    if d0 >= d1:
+      return
+    ri = read_idx[k]
+    qs = q_start[k]
+    if qs < 0:
+      qs = np.int64(0)
+    s0 = seq_offs[ri]
+    for j in range(d1 - d0):
+      q = qs + j
+      word = seq_vals[s0 + (q >> 1)]
+      code = np.int64((word >> np.uint8(4)) & np.uint8(15)) if (q & 1) == 0 else np.int64(word & np.uint8(15))
+      if as_codes != 0:
+        out[d0 + j] = np.uint8(code)
+      else:
+        out[d0 + j] = lut[code]
+
+  parfor(row_fn, m)
+  return out
+
+
+def soft_clip_bounds(
+  batch_or_geom: AlignmentBatch | AlignmentGeometry | CigarGeometry,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+  """Return compiled per-read clip bounds ``(left_soft, right_soft, left_hard, right_hard)``."""
+  if isinstance(batch_or_geom, CigarGeometry):
+    return (
+      batch_or_geom.left_soft_clip,
+      batch_or_geom.right_soft_clip,
+      batch_or_geom.left_hard_clip,
+      batch_or_geom.right_hard_clip,
+    )
+  n = len(batch_or_geom)
+  if n == 0:
+    e = np.empty(0, dtype=np.int64)
+    return e, e.copy(), e.copy(), e.copy()
+  k = _get_compiled_alignment_kernel("soft_clip_bounds", _soft_clip_bounds_impl)
+  return k(batch_or_geom.cigar.values, batch_or_geom.cigar.offsets)
+
+
+def cigar_geometry(batch_or_geom: AlignmentBatch | AlignmentGeometry | CigarGeometry) -> CigarGeometry:
+  """Compile-walk all CIGAR operations once into a reusable :class:`CigarGeometry`."""
+  if isinstance(batch_or_geom, CigarGeometry):
+    return batch_or_geom
+  n = len(batch_or_geom)
+  if n == 0:
+    e64 = np.empty(0, dtype=np.int64)
+    z1 = np.zeros(1, dtype=np.int64)
+    return CigarGeometry(
+      chrom_id=np.empty(0, dtype=np.int32),
+      ref_start=e64,
+      ref_end=e64.copy(),
+      cigar_query_length=e64.copy(),
+      aligned_query_start=e64.copy(),
+      aligned_query_end=e64.copy(),
+      left_soft_clip=e64.copy(),
+      right_soft_clip=e64.copy(),
+      left_hard_clip=e64.copy(),
+      right_hard_clip=e64.copy(),
+      block_offsets=z1,
+      block_ref_start=e64.copy(),
+      block_ref_end=e64.copy(),
+      block_query_start=e64.copy(),
+      block_query_end=e64.copy(),
+      junction_offsets=z1.copy(),
+      junction_ref_start=e64.copy(),
+      junction_ref_end=e64.copy(),
+      junction_query_pos=e64.copy(),
+      deletion_offsets=z1.copy(),
+      deletion_ref_start=e64.copy(),
+      deletion_ref_end=e64.copy(),
+      deletion_query_pos=e64.copy(),
+      insertion_offsets=z1.copy(),
+      insertion_ref_pos=e64.copy(),
+      insertion_query_start=e64.copy(),
+      insertion_query_end=e64.copy(),
+    )
+  k1 = _get_compiled_alignment_kernel("cigar_geom_p1", _cigar_geometry_pass1_impl)
+  (
+    ref_start,
+    ref_end,
+    cigar_qlen,
+    aln_q_start,
+    aln_q_end,
+    l_soft,
+    r_soft,
+    l_hard,
+    r_hard,
+    n_blk,
+    n_jnc,
+    n_del,
+    n_ins,
+  ) = k1(
+    batch_or_geom.chrom_id,
+    batch_or_geom.pos,
+    batch_or_geom.flag,
+    batch_or_geom.cigar.values,
+    batch_or_geom.cigar.offsets,
+  )
+  blk_offs = np.empty(n + 1, dtype=np.int64)
+  jnc_offs = np.empty(n + 1, dtype=np.int64)
+  del_offs = np.empty(n + 1, dtype=np.int64)
+  ins_offs = np.empty(n + 1, dtype=np.int64)
+  blk_offs[0] = jnc_offs[0] = del_offs[0] = ins_offs[0] = 0
+  np.cumsum(n_blk, out=blk_offs[1:])
+  np.cumsum(n_jnc, out=jnc_offs[1:])
+  np.cumsum(n_del, out=del_offs[1:])
+  np.cumsum(n_ins, out=ins_offs[1:])
+
+  k2 = _get_compiled_alignment_kernel("cigar_geom_p2", _cigar_geometry_pass2_impl)
+  (
+    blk_rs,
+    blk_re,
+    blk_qs,
+    blk_qe,
+    jnc_rs,
+    jnc_re,
+    jnc_q,
+    del_rs,
+    del_re,
+    del_q,
+    ins_rp,
+    ins_qs,
+    ins_qe,
+  ) = k2(
+    batch_or_geom.chrom_id,
+    batch_or_geom.pos,
+    batch_or_geom.flag,
+    batch_or_geom.cigar.values,
+    batch_or_geom.cigar.offsets,
+    blk_offs,
+    jnc_offs,
+    del_offs,
+    ins_offs,
+  )
+  return CigarGeometry(
+    chrom_id=batch_or_geom.chrom_id,
+    ref_start=ref_start,
+    ref_end=ref_end,
+    cigar_query_length=cigar_qlen,
+    aligned_query_start=aln_q_start,
+    aligned_query_end=aln_q_end,
+    left_soft_clip=l_soft,
+    right_soft_clip=r_soft,
+    left_hard_clip=l_hard,
+    right_hard_clip=r_hard,
+    block_offsets=blk_offs,
+    block_ref_start=blk_rs,
+    block_ref_end=blk_re,
+    block_query_start=blk_qs,
+    block_query_end=blk_qe,
+    junction_offsets=jnc_offs,
+    junction_ref_start=jnc_rs,
+    junction_ref_end=jnc_re,
+    junction_query_pos=jnc_q,
+    deletion_offsets=del_offs,
+    deletion_ref_start=del_rs,
+    deletion_ref_end=del_re,
+    deletion_query_pos=del_q,
+    insertion_offsets=ins_offs,
+    insertion_ref_pos=ins_rp,
+    insertion_query_start=ins_qs,
+    insertion_query_end=ins_qe,
+  )
+
+
+def splice_junctions(
+  batch_or_geom: AlignmentBatch | AlignmentGeometry | CigarGeometry,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+  """Return per-read splice junctions ``(offsets, ref_start, ref_end, query_pos)`` from CIGAR ``N`` ops."""
+  geom = cigar_geometry(batch_or_geom)
+  return (
+    geom.junction_offsets,
+    geom.junction_ref_start,
+    geom.junction_ref_end,
+    geom.junction_query_pos,
+  )
+
+
+def project_loci(
+  geom_or_batch: CigarGeometry | AlignmentBatch | AlignmentGeometry,
+  locus_chrom: Any,
+  locus_start: Any,
+  locus_end: Any,
+) -> LocusProjection:
+  """Project multiple reference loci onto precomputed :class:`CigarGeometry` in one compiled pass.
+
+  Handles both nonempty half-open intervals (``locus_start < locus_end``) and zero-width
+  insertion loci (``locus_start == locus_end``) with distinct anchor and insertion-boundary
+  semantics.
+  """
+  geom = cigar_geometry(geom_or_batch)
+  lc = np.ascontiguousarray(locus_chrom, dtype=np.int32)
+  ls = np.ascontiguousarray(locus_start, dtype=np.int64)
+  le = np.ascontiguousarray(locus_end, dtype=np.int64)
+  if lc.ndim != 1 or ls.ndim != 1 or le.ndim != 1 or not (len(lc) == len(ls) == len(le)):
+    raise ValueError("locus_chrom, locus_start, and locus_end must be 1D arrays of equal length")
+  if np.any(le < ls):
+    raise ValueError("locus_end cannot precede locus_start")
+  n = len(geom)
+  if n == 0 or len(ls) == 0:
+    e64 = np.empty(0, dtype=np.int64)
+    eb = np.empty(0, dtype=np.bool_)
+    return LocusProjection(
+      read_hit_offsets=np.zeros(n + 1, dtype=np.int64),
+      locus_idx=e64,
+      read_idx=e64.copy(),
+      is_insertion_locus=eb,
+      query_start=e64.copy(),
+      query_end=e64.copy(),
+      has_left_anchor=eb.copy(),
+      has_right_anchor=eb.copy(),
+      spans_deletion=eb.copy(),
+      spans_splice=eb.copy(),
+      overlaps_only_splice=eb.copy(),
+      has_insertion=eb.copy(),
+      ins_query_start=e64.copy(),
+      ins_query_end=e64.copy(),
+    )
+  kc = _get_compiled_alignment_kernel("project_loci_count", _project_loci_count_impl)
+  counts = kc(geom.chrom_id, geom.ref_start, geom.ref_end, lc, ls, le)
+  hit_offs = np.empty(n + 1, dtype=np.int64)
+  hit_offs[0] = 0
+  np.cumsum(counts, out=hit_offs[1:])
+  if int(hit_offs[n]) == 0:
+    e64 = np.empty(0, dtype=np.int64)
+    eb = np.empty(0, dtype=np.bool_)
+    return LocusProjection(
+      read_hit_offsets=hit_offs,
+      locus_idx=e64,
+      read_idx=e64.copy(),
+      is_insertion_locus=eb,
+      query_start=e64.copy(),
+      query_end=e64.copy(),
+      has_left_anchor=eb.copy(),
+      has_right_anchor=eb.copy(),
+      spans_deletion=eb.copy(),
+      spans_splice=eb.copy(),
+      overlaps_only_splice=eb.copy(),
+      has_insertion=eb.copy(),
+      ins_query_start=e64.copy(),
+      ins_query_end=e64.copy(),
+    )
+  kf = _get_compiled_alignment_kernel("project_loci_fill", _project_loci_fill_impl)
+  (
+    out_locus,
+    out_read,
+    out_is_ins,
+    out_qs,
+    out_qe,
+    out_hla,
+    out_hra,
+    out_sdel,
+    out_sjnc,
+    out_only_jnc,
+    out_hins,
+    out_iqs,
+    out_iqe,
+  ) = kf(
+    geom.chrom_id,
+    geom.ref_start,
+    geom.ref_end,
+    geom.aligned_query_start,
+    geom.aligned_query_end,
+    geom.block_offsets,
+    geom.block_ref_start,
+    geom.block_ref_end,
+    geom.block_query_start,
+    geom.block_query_end,
+    geom.junction_offsets,
+    geom.junction_ref_start,
+    geom.junction_ref_end,
+    geom.junction_query_pos,
+    geom.deletion_offsets,
+    geom.deletion_ref_start,
+    geom.deletion_ref_end,
+    geom.deletion_query_pos,
+    geom.insertion_offsets,
+    geom.insertion_ref_pos,
+    geom.insertion_query_start,
+    geom.insertion_query_end,
+    lc,
+    ls,
+    le,
+    hit_offs,
+  )
+  return LocusProjection(
+    read_hit_offsets=hit_offs,
+    locus_idx=out_locus,
+    read_idx=out_read,
+    is_insertion_locus=out_is_ins,
+    query_start=out_qs,
+    query_end=out_qe,
+    has_left_anchor=out_hla,
+    has_right_anchor=out_hra,
+    spans_deletion=out_sdel,
+    spans_splice=out_sjnc,
+    overlaps_only_splice=out_only_jnc,
+    has_insertion=out_hins,
+    ins_query_start=out_iqs,
+    ins_query_end=out_iqe,
+  )
+
+
+def decode_bases(
+  batch_or_geom: AlignmentBatch | AlignmentGeometry,
+  read_idx: Any,
+  query_start: Any,
+  query_end: Any,
+  *,
+  as_codes: bool = False,
+) -> RaggedArray:
+  """Unpack 4-bit BAM nibbles for ``(read_idx[k], query_start[k]:query_end[k])`` slices via compiled kernels.
+
+  Returns a ``RaggedArray`` of ``uint8`` ASCII IUPAC bases (``=ACMGRSVTWYHKDBN``) by default,
+  or raw 4-bit BAM codes ``0..15`` when ``as_codes=True``.
+  """
+  ridx = np.ascontiguousarray(read_idx, dtype=np.int64)
+  qs = np.ascontiguousarray(query_start, dtype=np.int64)
+  qe = np.ascontiguousarray(query_end, dtype=np.int64)
+  if ridx.ndim != 1 or qs.ndim != 1 or qe.ndim != 1 or not (len(ridx) == len(qs) == len(qe)):
+    raise ValueError("read_idx, query_start, and query_end must be 1D arrays of equal length")
+  m = len(ridx)
+  if m == 0:
+    return RaggedArray(np.empty(0, dtype=np.uint8), np.zeros(1, dtype=np.int64))
+  kl = _get_compiled_alignment_kernel("decode_bases_lens", _decode_bases_lengths_impl)
+  lens = kl(ridx, qs, qe, batch_or_geom.lengths)
+  dst_offs = np.empty(m + 1, dtype=np.int64)
+  dst_offs[0] = 0
+  np.cumsum(lens, out=dst_offs[1:])
+  if int(dst_offs[m]) == 0:
+    return RaggedArray(np.empty(0, dtype=np.uint8), dst_offs)
+  kf = _get_compiled_alignment_kernel("decode_bases_fill", _decode_bases_fill_impl)
+  vals = kf(
+    batch_or_geom.seq.values,
+    batch_or_geom.seq.offsets,
+    ridx,
+    qs,
+    dst_offs,
+    np.int64(1 if as_codes else 0),
+    _CODE_TO_ASCII,
+  )
+  return RaggedArray(vals, dst_offs)

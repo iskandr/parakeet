@@ -823,6 +823,7 @@ def _run_suites(
     "atomistic_inputs",
     "ragged_inputs",
     "json_parsing",
+    "cigar_walk",
   ):
     if suite not in selected:
       continue

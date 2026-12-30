@@ -163,6 +163,7 @@ SUITES: tuple[str, ...] = (
   "atomistic_inputs",
   "ragged_inputs",
   "json_parsing",
+  "cigar_walk",
 )
 
 
@@ -735,6 +736,33 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
       SourceRef("partition / assemble / translate", "examples/isovar_assembly.py", "run_isovar_parakeet"),
     ),
     comparator_sources=(SourceRef("Numba / pure Python / openvax-isovar harness", "benchmarks/isovar_bench.py", None),),
+  ),
+  BenchmarkSpec(
+    id="cigar_walk",
+    suite="cigar_walk",
+    section=13,
+    title="100k-read CIGAR geometry, multi-locus projection & BAM aux tag extraction",
+    supports_gpu=False,
+    supports_cpu=True,
+    cpu_only_reason="Ragged binary BAM auxiliary tag scanning and variable-length CIGAR projection target CPU alignment ingestion pipelines.",
+    category="irregular_systems",
+    required_cpu_comparators=("numba",),
+    not_applicable_reasons=(
+      (
+        "cpu",
+        "pytorch",
+        "Variable-length CIGAR block geometry and BAM binary tag parsing have no dense tensor equivalent",
+      ),
+      ("cpu", "jax", "Variable-length CIGAR block geometry and BAM binary tag parsing have no dense tensor equivalent"),
+    ),
+    parakeet_sources=(
+      SourceRef("cigar_geometry / project_loci / decode_bases", "parakeet/alignment.py", "cigar_geometry"),
+      SourceRef("integer_tag / float_tag / string_tag", "parakeet/alignment.py", "integer_tag"),
+    ),
+    comparator_sources=(
+      SourceRef("matched Numba / pure Python CIGAR & BAM aux harness", "benchmarks/cigar_walk.py", "run_benchmark"),
+    ),
+    default_in_all=False,
   ),
   BenchmarkSpec(
     id="pandas",

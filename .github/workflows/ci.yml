@@ -222,7 +222,7 @@ jobs:
           restore-keys: |
             parakeet-c-v1-${{ runner.os }}-${{ steps.hw.outputs.key }}-
       - name: Run alignment adapter tests
-        run: python -m pytest -v tests/test_alignment_columns.py
+        run: python -m pytest -v tests/test_alignment_columns.py tests/test_alignment_cigar_and_tags.py
 
   cuda-static:
     name: cuda-static (NVRTC + ptxas sm_80/sm_90a/sm_100a)
