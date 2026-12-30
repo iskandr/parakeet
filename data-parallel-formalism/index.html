@@ -2503,12 +2503,15 @@ future 64-lane wavefront GPUs without raw-string escape hatches:</p>
   <em>before</em> printing CUDA C++, Direct PTX, or Metal.</li>
 <li><strong>Fast compilation &amp; unified 2-namespace cache:</strong> Direct PTX lowers straight
   from verified <code>KernelIR</code> (<a href="https://github.com/iskandr/parakeet/issues/763">#763</a>,
-  bypassing <code>NVRTC</code>), loop-free host orchestration runs in a precompiled C plan
-  executor (<code>libparakeet_exec.so</code>, bypassing <code>gcc</code>/<code>ld</code> on host wrappers), and
-  heavy cross-backend <code>@core_op</code>s compile once into a shape-polymorphic cache
-  (<a href="https://github.com/iskandr/parakeet/issues/764">#764</a>). Both <code>libparakeet_exec.so</code>
-  and Tier-1 <code>@core_op</code>s live in <code>PARAKEET_CACHE_DIR/core/</code> (surviving
-  <code>par.clear_cache()</code>), cleanly separated from <code>PARAKEET_CACHE_DIR/user/</code>.</li>
+  bypassing <code>NVRTC</code>), eligible loop-free zero-<code>ParLoop</code> CPU specializations run
+  automatically in the precompiled C host plan executor (<code>parakeet_host_plan_exec</code>,
+  bypassing <code>gcc</code>/<code>ld</code>), standalone <code>HostPlan</code> command buffers support custom
+  worker/CUDA/BLAS callback dispatch, and heavy cross-backend <code>@core_op</code>s
+  compile once into a shape-polymorphic cache
+  (<a href="https://github.com/iskandr/parakeet/issues/764">#764</a>). Both the host plan
+  executor binary and Tier-1 <code>@core_op</code>s live in <code>PARAKEET_CACHE_DIR/core/</code>
+  (surviving <code>par.clear_cache()</code>), cleanly separated from
+  <code>PARAKEET_CACHE_DIR/user/</code>.</li>
 </ul>
 <hr />
 <h2 id="7-data-parallel-out-of-core-streaming-streamedaxis">7. Data-Parallel Out-of-Core Streaming (<code>StreamedAxis</code>)<a class="headerlink" href="#7-data-parallel-out-of-core-streaming-streamedaxis" title="Permanent link">&para;</a></h2>
