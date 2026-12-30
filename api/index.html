@@ -2726,6 +2726,17 @@
   
 </li>
         
+          <li class="md-nav__item">
+  <a href="#parakeet.runtime.ExecutionEngine.run_host_plan_chunked" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        run_host_plan_chunked
+      
+    </span>
+  </a>
+  
+</li>
+        
       </ul>
     </nav>
   
@@ -7518,6 +7529,17 @@
     <span class="md-ellipsis">
       
         adapt_under_pressure
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
+  <a href="#parakeet.runtime.ExecutionEngine.run_host_plan_chunked" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        run_host_plan_chunked
       
     </span>
   </a>
@@ -13152,6 +13174,27 @@ no compiled module is available or explicit <code>vendor_candidates</code> are s
 
 </div>
 
+<div class="doc doc-object doc-function">
+
+
+<h4 id="parakeet.runtime.ExecutionEngine.run_host_plan_chunked" class="doc doc-heading">
+            <code class="highlight language-python"><span class="n">run_host_plan_chunked</span><span class="p">(</span><span class="n">host_plan</span><span class="p">,</span> <span class="n">chunks</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">worker_cb</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">cuda_launch_cb</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">blas_cb</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
+
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/runtime/engine.py#L957" title="View source on GitHub: parakeet/runtime/engine.py#L957" target="_blank" rel="noopener">source</a> <a href="#parakeet.runtime.ExecutionEngine.run_host_plan_chunked" class="headerlink" title="Permanent link">&para;</a></h4>
+
+
+    <div class="doc doc-contents ">
+
+        <p>Invoke a precompiled loop-free :class:<code>HostPlan</code> per chunk with runtime symbolic <code>n_c</code>.</p>
+<p>Preserves the single runtime hierarchy (#291 / #763 / #765): :class:<code>ExecutionEngine</code>
+owns inter-chunk / out-of-core / multi-device scheduling while <code>libparakeet_exec</code>
+performs zero-gcc native intra-chunk host dispatch.</p>
+
+
+    </div>
+
+</div>
+
 
 
   </div>
@@ -13362,7 +13405,7 @@ no compiled module is available or explicit <code>vendor_candidates</code> are s
 <h3 id="parakeet.runtime.get_execution_engine" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">runtime</span><span class="o">.</span><span class="n">get_execution_engine</span><span class="p">()</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/runtime/engine.py#L961" title="View source on GitHub: parakeet/runtime/engine.py#L961" target="_blank" rel="noopener">source</a> <a href="#parakeet.runtime.get_execution_engine" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/runtime/engine.py#L989" title="View source on GitHub: parakeet/runtime/engine.py#L989" target="_blank" rel="noopener">source</a> <a href="#parakeet.runtime.get_execution_engine" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
