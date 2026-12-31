@@ -1,17 +1,17 @@
 """IR verifier for Parakeet's operator and loop representations.
 
-Continuing Parakeet 0.x's ``verify`` pass, :func:`verify` checks that every
+Continuing Parakeet 0.x's `verify` pass, `verify` checks that every
 function (before passes, after each rewrite, and after lowering) satisfies the
 invariants the middle end and backends depend on:
 
 * every variable read is in scope (params, enclosing definitions, or the
-  current operator/loop's bindings; ``ParLoop`` and operator-body locals never
+  current operator/loop's bindings; `ParLoop` and operator-body locals never
   escape into sibling loops);
-* every buffer operation (``Load``, ``Store``, ``Alloc``, ``Incref``,
-  ``Release``) operates on a ``BufType`` with integer indices/counts;
+* every buffer operation (`Load`, `Store`, `Alloc`, `Incref`,
+  `Release`) operates on a `BufType` with integer indices/counts;
 * every loop/operator bound and index is integer-typed, and every condition is
   a scalar;
-* every buffer listed in a ``Scope.owned`` is actually allocated in the
+* every buffer listed in a `Scope.owned` is actually allocated in the
   function (catching dangling releases after fusion or dead-code removal).
 """
 
@@ -55,13 +55,13 @@ from ..target import TargetProfile
 
 
 def _fail(fn: Function, phase: str, msg: str) -> None:
-  """Raise an ``InternalError`` identifying the failing function, pipeline phase, and invariant."""
+  """Raise an `InternalError` identifying the failing function, pipeline phase, and invariant."""
   where = f" ({phase})" if phase else ""
   raise InternalError(f"IR verification failed for {fn.name}{where}: {msg}")
 
 
 def _is_int(t) -> bool:
-  """Return ``True`` for signed or unsigned integer scalar types."""
+  """Return `True` for signed or unsigned integer scalar types."""
   return isinstance(t, ScalarType) and t.kind in "iu"
 
 
@@ -110,11 +110,11 @@ class _ScopedSet:
 
 
 def verify(fn: Function, phase: str = "", *, verify_subs: bool = True) -> Function:
-  """Verify structural, scoping, typing, and ownership invariants of ``fn``.
+  """Verify structural, scoping, typing, and ownership invariants of `fn`.
 
-  Returns ``fn`` so it can be used inline; raises :class:`InternalError` on any
+  Returns `fn` so it can be used inline; raises `InternalError` on any
   violation."""
-  # Collect every buffer that is allocated anywhere in ``fn`` (Alloc or IndexFilter.out)
+  # Collect every buffer that is allocated anywhere in `fn` (Alloc or IndexFilter.out)
   # plus buffer parameters so dangling scope.owned entries are caught immediately.
   allocated_bufs: set[int] = set()
   param_vars: set[int] = set()
@@ -155,7 +155,7 @@ def verify(fn: Function, phase: str = "", *, verify_subs: bool = True) -> Functi
           allocated_bufs.add(v.uid)
 
   def check_scope(scope: ir.Scope) -> None:
-    """Verify every buffer owned by ``scope`` is a ``BufType`` allocated in ``fn``."""
+    """Verify every buffer owned by `scope` is a `BufType` allocated in `fn`."""
     for v in scope.owned:
       if not isinstance(v.type, BufType):
         _fail(fn, phase, f"scope owns non-buffer variable {v.name}: {v.type}")
@@ -167,7 +167,7 @@ def verify(fn: Function, phase: str = "", *, verify_subs: bool = True) -> Functi
   load_t = Load
 
   def check_expr(e: Expr, visible: _ScopedSet, context: str) -> None:
-    """Verify every variable read in ``e`` is visible and every ``Load`` uses a valid buffer and int index."""
+    """Verify every variable read in `e` is visible and every `Load` uses a valid buffer and int index."""
     et = type(e)
     if et is const_t:
       return
@@ -219,7 +219,7 @@ def verify(fn: Function, phase: str = "", *, verify_subs: bool = True) -> Functi
           _fail(fn, phase, f"Incref on non-buffer expression of type {s.buf.type}")  # type: ignore[union-attr]
         check_expr(s.buf, visible, "Incref")  # type: ignore[union-attr]
       elif st is Release:
-        # Loop-carried buffer holders (``keep_N``) are NULL-initialised at function entry
+        # Loop-carried buffer holders (`keep_N`) are NULL-initialised at function entry
         # and released at the top of a loop before their first assignment.
         if s.var.uid not in visible and s.var.uid not in allocated_bufs:  # type: ignore[union-attr]
           _fail(fn, phase, f"Release of {s.var.name} not in scope")  # type: ignore[union-attr]
@@ -631,8 +631,8 @@ def verify(fn: Function, phase: str = "", *, verify_subs: bool = True) -> Functi
 
 
 def verify_schedule(fn: Function, stage: str = "after schedule") -> Function:
-  """Verify that every schedulable operator in ``fn`` carries a valid,
-  conflict-free :class:`~parakeet.syntax.ir.OpSchedule`."""
+  """Verify that every schedulable operator in `fn` carries a valid,
+  conflict-free `OpSchedule`."""
   from .schedule import SCHEDULABLE_OPERATORS
 
   def fail(msg: str) -> None:
@@ -916,11 +916,11 @@ def _check_parloop_hull(loop: ParLoop, target: TargetProfile) -> list[TargetHull
 
 
 def check_target_hull(fn: Function, target: TargetProfile | None) -> list[TargetHullViolation]:
-  """Inspect a lowered ``ir.Function`` and return any target semantic-hull violations.
+  """Inspect a lowered `ir.Function` and return any target semantic-hull violations.
 
   Runs right after lowering and before backend code generation so out-of-hull
-  GPU constructs (e.g. ``float64`` or unsupported libm calls on Metal, heap
-  allocations or host-only runtime calls inside a GPU ``ParLoop``) are detected
+  GPU constructs (e.g. `float64` or unsupported libm calls on Metal, heap
+  allocations or host-only runtime calls inside a GPU `ParLoop`) are detected
   deterministically at compile time.
   """
   if target is None or not getattr(target, "is_gpu", False):
@@ -942,11 +942,11 @@ def check_target_hull(fn: Function, target: TargetProfile | None) -> list[Target
 def verify_target_hull(
   fn: Function, target: TargetProfile | None, *, fallback: str | None = None
 ) -> list[TargetHullViolation]:
-  """Verify that every lowered parallel loop in ``fn`` fits ``target``'s semantic hull.
+  """Verify that every lowered parallel loop in `fn` fits `target`'s semantic hull.
 
-  When ``fallback`` (defaulting to ``parakeet.config.device_fallback``) is
-  ``"error"`` and any violation is found, raises :class:`BackendUnavailable`
-  immediately before backend code generation.  Under ``"warn"`` or ``"silent"``,
+  When `fallback` (defaulting to `parakeet.config.device_fallback`) is
+  `"error"` and any violation is found, raises `BackendUnavailable`
+  immediately before backend code generation.  Under `"warn"` or `"silent"`,
   returns the violation list and leaves CPU fallback handling to the device
   planner.
   """
@@ -959,13 +959,13 @@ def verify_target_hull(
 
 
 class LoweringLevel(IntEnum):
-  """Five progressive lowering levels enforced by :func:`verify_level`.
+  """Five progressive lowering levels enforced by `verify_level`.
 
-  * ``VALUE_SSA`` (0): 5-op value-level SSA (``Map``, ``Reduce``, ``Recur``, ``Expand``, ``Scatter``).
-  * ``ALGEBRAIC_SSA`` (1): Post-AD / algebraically simplified 5-op SSA (no AD boundary barriers).
-  * ``BUFFERIZED_OPS`` (2): Bufferized ``Index*`` operator IR (explicit buffers & scopes, no ``ParLoop``).
-  * ``SCHEDULED_OPS`` (3): Bufferized ``Index*`` IR with attached hardware :class:`~parakeet.syntax.ir.OpSchedule`.
-  * ``LOWERED_LOOPS`` (4): Fully lowered loop IR (zero high-level ``Index*`` operators) + target semantic hull.
+  * `VALUE_SSA` (0): 5-op value-level SSA (`Map`, `Reduce`, `Recur`, `Expand`, `Scatter`).
+  * `ALGEBRAIC_SSA` (1): Post-AD / algebraically simplified 5-op SSA (no AD boundary barriers).
+  * `BUFFERIZED_OPS` (2): Bufferized `Index*` operator IR (explicit buffers & scopes, no `ParLoop`).
+  * `SCHEDULED_OPS` (3): Bufferized `Index*` IR with attached hardware `OpSchedule`.
+  * `LOWERED_LOOPS` (4): Fully lowered loop IR (zero high-level `Index*` operators) + target semantic hull.
   """
 
   VALUE_SSA = 0
@@ -984,11 +984,11 @@ def verify_level(
   allow_legacy: bool = True,
   verify_subs: bool = True,
 ) -> None:
-  """Verify that ``fn`` satisfies every structural invariant of progressive-lowering ``level``.
+  """Verify that `fn` satisfies every structural invariant of progressive-lowering `level`.
 
-  Raises :class:`~parakeet.errors.InternalError` on any IR invariant violation (or
-  :class:`~parakeet.errors.BackendUnavailable` at ``LOWERED_LOOPS`` if ``target``'s
-  semantic hull is exceeded under ``device_fallback="error"``).
+  Raises `InternalError` on any IR invariant violation (or
+  `BackendUnavailable` at `LOWERED_LOOPS` if `target`'s
+  semantic hull is exceeded under `device_fallback="error"`).
   """
   lvl = LoweringLevel(level)
   label = phase or f"level {int(lvl)} ({lvl.name})"

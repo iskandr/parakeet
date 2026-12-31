@@ -1,4 +1,4 @@
-"""Staged implementations of Python builtins and the ``math`` module."""
+"""Staged implementations of Python builtins and the `math` module."""
 
 from __future__ import annotations
 
@@ -476,7 +476,7 @@ _UNSET = object()
 
 
 def _select_value(el, cond: Expr, a, b, label: str = "sel"):
-  """Select ``a`` when ``cond`` is true else ``b``, supporting scalars, arrays, tuples, and records."""
+  """Select `a` when `cond` is true else `b`, supporting scalars, arrays, tuples, and records."""
   cond = el.truth(cond)
   if isinstance(cond, Const):
     return a if cond.value else b
@@ -694,7 +694,7 @@ def _all(el, x):
 
 
 def _static_sort_key(v):
-  """Extract a compile-time Python sort key if ``v`` is fully static, else ``None``."""
+  """Extract a compile-time Python sort key if `v` is fully static, else `None`."""
   if isinstance(v, Const):
     return v.value
   if isinstance(v, (str, bool, int, float)):

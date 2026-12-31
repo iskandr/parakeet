@@ -1,23 +1,23 @@
-"""Direct PTX 7.8–9.0 emitter reading directly from verified :mod:`kernel_ir` (#763).
+"""Direct PTX 7.8–9.0 emitter reading directly from verified `kernel_ir` (#763).
 
-Consumes statically verified :class:`~parakeet.backends.kernel_ir.KernelFn` trees
-and emits legal, ``ptx_check``- and ``ptxas``-verified PTX modules without NVRTC
+Consumes statically verified `KernelFn` trees
+and emits legal, `ptx_check`- and `ptxas`-verified PTX modules without NVRTC
 C++ parsing overhead across all three roadmap stages:
 
-* **Stage 3A (General + Collectives + Packed Nulls):** ``GridStrideLoop``,
-  ``WarpReduce``, ``WarpInclusiveScan``, ``WarpBallotStep``, ``DecoupledLookbackStep``,
-  ``CoopIndexMap``, ``AtomicStoreStmt``, ``FoldCombineStmt``, and ``PackedNullUnpack``
+* **Stage 3A (General + Collectives + Packed Nulls):** `GridStrideLoop`,
+  `WarpReduce`, `WarpInclusiveScan`, `WarpBallotStep`, `DecoupledLookbackStep`,
+  `CoopIndexMap`, `AtomicStoreStmt`, `FoldCombineStmt`, and `PackedNullUnpack`
   (1-bit Arrow validity bitmasks directly in PTX registers).
-* **Stage 3B (``mma.sync`` Tensor Cores & Multi-Stage ``cp.async``):** ``CpAsyncCopy``,
-  ``CpAsyncCommit``, ``CpAsyncWait``, ``MmaSync`` (``fp16``/``bf16`` ``m16n8k16`` and
-  ``tf32`` ``m16n8k8`` with RTNE ``cvt.rna.tf32.f32``), ``RingPipeline``, and ``TileContract``.
-* **Stage 3C (Hopper ``sm_90a`` / Blackwell ``sm_100a`` & Persistent Megakernels):**
-  ``MbarrierInit`` / ``MbarrierExpectTx`` / ``MbarrierArrive`` / ``MbarrierWait``,
-  ``TmaPrefetch`` / ``TmaLoad`` / ``TmaStore`` / ``TmaReduce``, ``WgmmaAsync``
-  (``sm_90a``, PTX 8.4+), ``TmemAlloc`` / ``Tcgen05Mma`` / ``TmemLoad`` / ``TmemStore`` /
-  ``TmemDealloc`` (``sm_100a``, PTX 8.7+), ``ClcTryCancel`` (``sm_100a``),
-  ``WarpSpecialize`` + ``setmaxnreg``, dual-bank ``EpochBarrier``, ``MegakernelStage``,
-  ``PageCounterBarrier``, ``MegakernelTaskTape``, ``ResidentScratch``, and ``L2PinHint``.
+* **Stage 3B (`mma.sync` Tensor Cores & Multi-Stage `cp.async`):** `CpAsyncCopy`,
+  `CpAsyncCommit`, `CpAsyncWait`, `MmaSync` (`fp16`/`bf16` `m16n8k16` and
+  `tf32` `m16n8k8` with RTNE `cvt.rna.tf32.f32`), `RingPipeline`, and `TileContract`.
+* **Stage 3C (Hopper `sm_90a` / Blackwell `sm_100a` & Persistent Megakernels):**
+  `MbarrierInit` / `MbarrierExpectTx` / `MbarrierArrive` / `MbarrierWait`,
+  `TmaPrefetch` / `TmaLoad` / `TmaStore` / `TmaReduce`, `WgmmaAsync`
+  (`sm_90a`, PTX 8.4+), `TmemAlloc` / `Tcgen05Mma` / `TmemLoad` / `TmemStore` /
+  `TmemDealloc` (`sm_100a`, PTX 8.7+), `ClcTryCancel` (`sm_100a`),
+  `WarpSpecialize` + `setmaxnreg`, dual-bank `EpochBarrier`, `MegakernelStage`,
+  `PageCounterBarrier`, `MegakernelTaskTape`, `ResidentScratch`, and `L2PinHint`.
 """
 
 from __future__ import annotations
@@ -181,7 +181,7 @@ def _parse_c_expr_ptx(s: str) -> CExpr:
 
 
 class _KernelPtxLowering:
-  """Stateful lowering context converting one verified :class:`KernelFn` to :class:`PtxEntry`."""
+  """Stateful lowering context converting one verified `KernelFn` to `PtxEntry`."""
 
   def __init__(self, fn: KernelFn, *, arch: str, entry_name: str | None = None) -> None:
     self.fn = fn
@@ -2053,7 +2053,7 @@ def emit_ptx_entry_from_kernel_fn(
   entry_name: str | None = None,
   verify: bool = True,
 ) -> str:
-  """Verify ``fn`` via :func:`verify_kernel_ir` and return a tidied ``.visible .entry`` PTX block."""
+  """Verify `fn` via `verify_kernel_ir` and return a tidied `.visible .entry` PTX block."""
   if verify:
     verify_kernel_ir(fn)
   entry = _KernelPtxLowering(fn, arch=arch, entry_name=entry_name).lower()
@@ -2068,7 +2068,7 @@ def emit_ptx_from_kernel_fn(
   entry_name: str | None = None,
   verify: bool = True,
 ) -> str:
-  """Verify ``fn`` and emit a complete standalone, ``ptx_check``-verified PTX module."""
+  """Verify `fn` and emit a complete standalone, `ptx_check`-verified PTX module."""
   body = emit_ptx_entry_from_kernel_fn(fn, arch=arch, entry_name=entry_name, verify=verify)
   ver = version if version else default_ptx_version_for_arch(arch)
   dyn_align = max((ss.align_bytes for ss in fn.shared_stages if ss.dynamic), default=16)
@@ -2078,7 +2078,7 @@ def emit_ptx_from_kernel_fn(
 
 
 def _is_executable_kernel_fn(fn: KernelFn) -> bool:
-  """Return True when ``fn`` contains executable IR/megakernel statements (not a contract-only stub)."""
+  """Return True when `fn` contains executable IR/megakernel statements (not a contract-only stub)."""
   from .kernel_ir import walk_kernel_stmts
 
   has_exec = False
@@ -2097,7 +2097,7 @@ def try_emit_ptx_entry_from_plan(
   *,
   arch: str = "sm_80",
 ) -> str | None:
-  """Attempt direct PTX emission directly from ``plan.extra['kernel_fn']``; returns ``None`` on fallback."""
+  """Attempt direct PTX emission directly from `plan.extra['kernel_fn']`; returns `None` on fallback."""
   kfn = plan.extra.get("kernel_fn")
   if not isinstance(kfn, KernelFn):
     return None

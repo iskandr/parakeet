@@ -1,7 +1,7 @@
-"""Unified inter-procedural ``LiveFields`` analysis for bufferized Parakeet IR.
+"""Unified inter-procedural `LiveFields` analysis for bufferized Parakeet IR.
 
-Computes, for any :class:`~parakeet.syntax.ir.Function` (pre- or post-lowering,
-and inter-procedurally across :class:`~parakeet.syntax.ir.CallSub` subfunctions),
+Computes, for any `Function` (pre- or post-lowering,
+and inter-procedurally across `CallSub` subfunctions),
 the exact set of parameter leaf buffers that are:
 
 * **read** (buffer memory loaded, returned, or consumed by a subfunction/runtime call),
@@ -11,11 +11,11 @@ the exact set of parameter leaf buffers that are:
 
 Used by:
 
-1. :func:`~parakeet.transforms.algebraic_graph.compute_boundary_profile` to
-   populate ``BoundaryProfile.live_fields`` across modular subfunction boundaries.
-2. :class:`~parakeet.api.Specialization` to skip deinterleaving/copying dead
+1. `compute_boundary_profile` to
+   populate `BoundaryProfile.live_fields` across modular subfunction boundaries.
+2. `Specialization` to skip deinterleaving/copying dead
    fields of external NumPy structured AoS arrays and to restrict post-call
-   ``fixups`` writeback strictly to mutated fields.
+   `fixups` writeback strictly to mutated fields.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from ..syntax import ir
 
 @dataclass(frozen=True)
 class LiveFieldsInfo:
-  """Inter-procedural parameter liveness and mutation summary for an ``ir.Function``."""
+  """Inter-procedural parameter liveness and mutation summary for an `ir.Function`."""
 
   param_count: int
   all_buf_params: frozenset[int]
@@ -55,12 +55,12 @@ class LiveFieldsInfo:
     return idx in self.written_buf_params
 
   def param_live_map(self) -> dict[int, frozenset[int]]:
-    """Map each formal parameter index to ``frozenset({0})`` if live else ``frozenset()``."""
+    """Map each formal parameter index to `frozenset({0})` if live else `frozenset()`."""
     return {i: (frozenset({0}) if i in self.live_params else frozenset()) for i in range(self.param_count)}
 
 
 def _collect_plan_buf_vars(obj: Any, out_read: set[int], out_write: set[int], *, _seen: set[int] | None = None) -> None:
-  """Recursively collect buffer ``Var`` UIDs referenced inside a backend lowering plan."""
+  """Recursively collect buffer `Var` UIDs referenced inside a backend lowering plan."""
   if obj is None or isinstance(obj, (int, float, bool, str, bytes)):
     return
   oid = id(obj)
@@ -137,7 +137,7 @@ def _iter_callsub_param_args(
   args: tuple[ir.Expr, ...],
   sub_params: list[ir.Var | ir.ArrayParam],
 ):
-  """Yield ``(sub_param_idx, sub_param, primary_arg, meta_args)`` for both flat-Var and ArrayParam CallSub ABIs."""
+  """Yield `(sub_param_idx, sub_param, primary_arg, meta_args)` for both flat-Var and ArrayParam CallSub ABIs."""
   if len(args) == len(sub_params):
     for sp_idx, (a, sp) in enumerate(zip(args, sub_params)):
       yield sp_idx, sp, a, ()
@@ -485,7 +485,7 @@ def _analyze_function(fn: ir.Function, memo: dict[int, LiveFieldsInfo], active: 
 
 
 def analyze_live_fields(fn: ir.Function) -> LiveFieldsInfo:
-  """Analyze ``fn`` (and all transitively called subfunctions) and return its :class:`LiveFieldsInfo`."""
+  """Analyze `fn` (and all transitively called subfunctions) and return its `LiveFieldsInfo`."""
   return _analyze_function(fn, {}, set())
 
 

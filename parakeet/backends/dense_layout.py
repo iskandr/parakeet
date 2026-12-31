@@ -14,7 +14,7 @@ def _is_index_int(t) -> bool:
 
 
 def _strip_index_casts(expr: ir.Expr) -> ir.Expr:
-  """Strip no-op casts between index-width 64-bit signed integer types (``int64`` <-> ``int64?``)."""
+  """Strip no-op casts between index-width 64-bit signed integer types (`int64` <-> `int64?`)."""
   if isinstance(expr, ir.Cast):
     if _is_index_int(expr.type) and _is_index_int(expr.arg.type):
       return _strip_index_casts(expr.arg)
@@ -27,7 +27,7 @@ def _strip_index_casts(expr: ir.Expr) -> ir.Expr:
 
 
 def _expand_mod_expr(expr: ir.Expr) -> ir.Expr:
-  """Rewrite ``mod(x, d)`` to ``x - floordiv(x, d) * d`` so divmod reshape indices cancel."""
+  """Rewrite `mod(x, d)` to `x - floordiv(x, d) * d` so divmod reshape indices cancel."""
   expr = _strip_index_casts(expr)
   if isinstance(expr, ir.Prim):
     args = tuple(_expand_mod_expr(a) for a in expr.args)
@@ -121,7 +121,7 @@ def _flatten_mul(expr: ir.Expr, defs: dict[int, ir.Expr], depth: int = 8) -> lis
 
 
 def _strip_relu(expr: ir.Expr, defs: dict[int, ir.Expr]) -> ir.Expr | None:
-  """If ``expr`` computes ``relu(x)``, return ``x``; otherwise ``None``."""
+  """If `expr` computes `relu(x)`, return `x`; otherwise `None`."""
   v = _unwrap(expr, defs)
   if isinstance(v, ir.Prim) and v.op == "max" and len(v.args) == 2:
     if _is_const_close(v.args[1], 0.0, defs, tol=0.0):
@@ -141,7 +141,7 @@ def _strip_relu(expr: ir.Expr, defs: dict[int, ir.Expr]) -> ir.Expr | None:
 
 
 def _is_scaled_cube(expr: ir.Expr, x: ir.Expr, defs: dict[int, ir.Expr]) -> bool:
-  """Check whether ``expr`` matches ``0.044715 * x * x * x`` (or ``0.044715 * pow(x, 3)``)."""
+  """Check whether `expr` matches `0.044715 * x * x * x` (or `0.044715 * pow(x, 3)`)."""
   factors = _flatten_mul(expr, defs)
   const_hit = False
   x_power = 0
@@ -164,7 +164,7 @@ def _is_scaled_cube(expr: ir.Expr, x: ir.Expr, defs: dict[int, ir.Expr]) -> bool
 
 
 def _strip_gelu(expr: ir.Expr, defs: dict[int, ir.Expr]) -> ir.Expr | None:
-  """If ``expr`` computes tanh-approx or exact erf GELU(x), return ``x``; otherwise ``None``."""
+  """If `expr` computes tanh-approx or exact erf GELU(x), return `x`; otherwise `None`."""
   factors = _flatten_mul(expr, defs)
   if len(factors) < 3:
     return None
@@ -220,7 +220,7 @@ def _strip_gelu(expr: ir.Expr, defs: dict[int, ir.Expr]) -> ir.Expr | None:
 
 
 def _match_linear_term(expr: ir.Expr, fold_result: ir.Var, dtype, defs: dict[int, ir.Expr]):
-  """Match either ``fold_result`` or ``fold_result + bias[n]`` (with optional low-precision casts)."""
+  """Match either `fold_result` or `fold_result + bias[n]` (with optional low-precision casts)."""
   from ..ndtypes import Float32
 
   def is_fold_term(e: ir.Expr) -> bool:
@@ -264,10 +264,10 @@ def _match_linear_term(expr: ir.Expr, fold_result: ir.Var, dtype, defs: dict[int
 
 
 def match_gemm_epilogue(expr: ir.Expr, fold_result: ir.Var, dtype, defs: dict[int, ir.Expr]):
-  """Match direct GEMM, ``gemm + bias[n]``, and native ``relu``/``gelu`` epilogues.
+  """Match direct GEMM, `gemm + bias[n]`, and native `relu`/`gelu` epilogues.
 
-  Returns ``(matched, bias_load, epilogue)`` where ``epilogue`` is one of
-  ``"none"``, ``"relu"``, or ``"gelu"``.
+  Returns `(matched, bias_load, epilogue)` where `epilogue` is one of
+  `"none"`, `"relu"`, or `"gelu"`.
   """
   ok, bias_load = _match_linear_term(expr, fold_result, dtype, defs)
   if ok:
@@ -295,7 +295,7 @@ def match_gemm_epilogue(expr: ir.Expr, fold_result: ir.Var, dtype, defs: dict[in
 
 
 def _match_gemm_epilogue(expr: ir.Expr, fold_result: ir.Var, dtype, defs: dict[int, ir.Expr]):
-  """Backwards-compatible wrapper returning ``(matched, bias_load)`` for pure/bias GEMMs."""
+  """Backwards-compatible wrapper returning `(matched, bias_load)` for pure/bias GEMMs."""
   ok, bias_load, epilogue = match_gemm_epilogue(expr, fold_result, dtype, defs)
   if not ok or epilogue != "none":
     return False, None
@@ -326,7 +326,7 @@ def _flatten_add_terms(expr: ir.Expr, dtype, defs: dict[int, ir.Expr], depth: in
 
 
 def _match_additive_loads(expr: ir.Expr, fold_result: ir.Var, dtype, defs: dict[int, ir.Expr]):
-  """Match ``fold_result + load_0 + ... + load_k`` (up to 2 loads: bias and/or residual)."""
+  """Match `fold_result + load_0 + ... + load_k` (up to 2 loads: bias and/or residual)."""
   from ..ndtypes import Float32
 
   def is_fold_term(e: ir.Expr) -> bool:
@@ -389,7 +389,7 @@ def _match_additive_loads(expr: ir.Expr, fold_result: ir.Var, dtype, defs: dict[
 
 
 def _extract_stage_load(stage: ir.TileStage, dtype) -> tuple[ir.Load, list[ir.Assign]] | None:
-  """Unwrap a stage's element load (even when bound in ``stage.body``) and return its index assigns."""
+  """Unwrap a stage's element load (even when bound in `stage.body`) and return its index assigns."""
   from ..ndtypes import Float32
 
   local_defs: dict[int, ir.Expr] = {}
@@ -436,7 +436,7 @@ def _extract_stage_load(stage: ir.TileStage, dtype) -> tuple[ir.Load, list[ir.As
 
 
 def _sub_axis_offset(expr: ir.Expr, axis_var: ir.Var, offset_expr: ir.Expr) -> ir.Expr:
-  """Replace ``sub(axis_var, offset_expr)`` (modulo no-op index casts) with ``axis_var``."""
+  """Replace `sub(axis_var, offset_expr)` (modulo no-op index casts) with `axis_var`."""
   e = _strip_index_casts(expr)
   if isinstance(e, ir.Prim):
     if e.op == "sub" and len(e.args) == 2:
@@ -450,7 +450,7 @@ def _sub_axis_offset(expr: ir.Expr, axis_var: ir.Var, offset_expr: ir.Expr) -> i
 
 
 def _split_width(bound: ir.Expr, prev: ir.Expr | None) -> ir.Expr | None:
-  """Extract branch width ``w`` where ``bound == prev + w`` (or ``bound`` when ``prev is None``)."""
+  """Extract branch width `w` where `bound == prev + w` (or `bound` when `prev is None`)."""
   b = _strip_index_casts(bound)
   if prev is None:
     return b
@@ -476,8 +476,8 @@ def _unwrap_load_expr(expr: ir.Expr, dtype) -> ir.Load | None:
 def _parse_select_chain(
   expr: ir.Expr, axis_var: ir.Var, dtype, *, max_branches: int = 4
 ) -> list[tuple[ir.Expr | None, ir.Expr | None, ir.Load]] | None:
-  """Parse ``select(axis < b0, load0, select(axis < b1, load1, load2))`` into
-  ``[(bound_or_None, width_or_None, normalized_load), ...]``."""
+  """Parse `select(axis < b0, load0, select(axis < b1, load1, load2))` into
+  `[(bound_or_None, width_or_None, normalized_load), ...]`."""
   branches: list[tuple[ir.Expr | None, ir.Expr | None, ir.Load]] = []
   cur = expr
   prev_bound: ir.Expr | None = None
@@ -514,8 +514,8 @@ def _parse_select_chain(
 def _parse_if_store_chain(
   stmt: ir.Stmt, axis_var: ir.Var, fold_result: ir.Var, dtype, *, max_branches: int = 4
 ) -> list[tuple[ir.Expr | None, ir.Store]] | None:
-  """Parse ``If(axis < b0, [Store0], [If(axis < b1, [Store1], [Store2])])`` into
-  ``[(bound_or_None, normalized_store), ...]``."""
+  """Parse `If(axis < b0, [Store0], [If(axis < b1, [Store1], [Store2])])` into
+  `[(bound_or_None, normalized_store), ...]`."""
   branches: list[tuple[ir.Expr | None, ir.Store]] = []
   cur: ir.Stmt = stmt
   prev_bound: ir.Expr | None = None
@@ -564,7 +564,7 @@ def _dim_spec(expr: ir.Expr | None, scalars) -> tuple[str, int | str] | None:
 
 def _try_attach_multi_gemm(kernel, plan, meta, row, col, fold, dtype, *, tensor_cores: bool, blas: bool, profile):
   """Match split-N sibling GEMMs (e.g. QKV projections / dW_qkv) and split-K summed GEMMs
-  (e.g. dX_qkv) emitted by ``shared_factors.py`` and attach a ``multi_gemm`` cuBLASLt descriptor."""
+  (e.g. dX_qkv) emitted by `shared_factors.py` and attach a `multi_gemm` cuBLASLt descriptor."""
   from ..ndtypes import Float32
   from .vendor_libs import VendorCandidate, VendorLibRegistry, VendorOpKind
 

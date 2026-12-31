@@ -1,26 +1,26 @@
 """Explicit NumPy wrapper submodule for Parakeet.
 
-All functions, ufuncs, dtypes, and submodules (:data:`linalg`, :data:`random`)
-exported here are compiled natively inside ``@par.jit`` (and run as standard
-NumPy outside ``@par.jit``).
+All functions, ufuncs, dtypes, and submodules (`linalg`, `random`)
+exported here are compiled natively inside `@par.jit` (and run as standard
+NumPy outside `@par.jit`).
 
-Inside ``@par.jit``, you may import either ``import numpy as np`` or
-``import parakeet.numpy as pnp``; both resolve to the exact same staged
-implementations in ``parakeet/lib/{numpy_lib,linalg_lib,random_lib,complex_lib}.py``.
+Inside `@par.jit`, you may import either `import numpy as np` or
+`import parakeet.numpy as pnp`; both resolve to the exact same staged
+implementations in `parakeet/lib/{numpy_lib,linalg_lib,random_lib,complex_lib}.py`.
 
 API versioning policy
 ---------------------
 * **Canonical contract:** NumPy 2.x (NEP 50 weak-scalar promotion) and the
   Python Array API standard.
 * **Cross-version parameters:** renamed or newly added optional NumPy kwargs
-  (such as ``reshape(shape= / newshape=)``, ``clip(min=/max= / a_min=/a_max=)``,
-  ``std/var(correction= / ddof=)``, and no-op defaults like ``device=None`` or
-  ``copy=None``) are normalized via lightweight ``aliases`` / ``compat_defaults``
-  declarations on :func:`parakeet.lib.core.register`.
+  (such as `reshape(shape= / newshape=)`, `clip(min=/max= / a_min=/a_max=)`,
+  `std/var(correction= / ddof=)`, and no-op defaults like `device=None` or
+  `copy=None`) are normalized via lightweight `aliases` / `compat_defaults`
+  declarations on `parakeet.lib.core.register`.
 * **Newer function aliases:** Array API aliases added in newer NumPy 2.x
-  releases (``concat``, ``cumulative_sum``, ``cumulative_prod``,
-  ``matrix_transpose``, ``acos``/``asin``/``atan``, ``pow``, etc.) are
-  registered conditionally via ``getattr(np, name, None)``.
+  releases (`concat`, `cumulative_sum`, `cumulative_prod`,
+  `matrix_transpose`, `acos`/`asin`/`atan`, `pow`, etc.) are
+  registered conditionally via `getattr(np, name, None)`.
 """
 
 from __future__ import annotations
@@ -136,7 +136,7 @@ def api_info() -> dict[str, str]:
 
 
 def supported() -> dict[str, list[str]]:
-  """Return every compiled NumPy ufunc, function, ``linalg``, and ``random`` entry."""
+  """Return every compiled NumPy ufunc, function, `linalg`, and `random` entry."""
   return {group: list(names) for group, names in SUPPORTED_OPERATIONS.items()}
 
 

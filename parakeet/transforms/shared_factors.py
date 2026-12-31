@@ -135,7 +135,7 @@ def _combine(group, shared):
 
 
 def _combine_virtual_k(group: list[Candidate]) -> ir.IndexMap:
-  """Combine ``C = A_0 @ B_0 + A_1 @ B_1 + ...`` into one contraction over virtual ``K = sum(K_s)``."""
+  """Combine `C = A_0 @ B_0 + A_1 @ B_1 + ...` into one contraction over virtual `K = sum(K_s)`."""
   first = group[0]
   loop, red = first.loop, first.reduce
   k_var = red.index[0]
@@ -394,7 +394,7 @@ def _rewrite_summed_loads_block(
 def _fuse_summed_contractions(
   fn: ir.Function, *, facts: IndexFacts | None = None, binfo: BufferInfo | None = None
 ) -> None:
-  """Combine ``C_0 = A_0 @ B_0; C_1 = A_1 @ B_1; ...`` when only read as ``C_0[idx] + C_1[idx] + ...``."""
+  """Combine `C_0 = A_0 @ B_0; C_1 = A_1 @ B_1; ...` when only read as `C_0[idx] + C_1[idx] + ...`."""
   if sum(1 for s in fn.body if isinstance(s, ir.IndexMap)) < 2:
     return
   if facts is None:
@@ -534,7 +534,7 @@ def _fuse_summed_contractions(
 
 
 def _collapse_in_map_summed_reduces(fn: ir.Function) -> None:
-  """Collapse ``map i, j: r0 = reduce(a0*b0); r1 = reduce(a1*b1); out[i,j] = r0 + r1`` into one virtual-K reduce."""
+  """Collapse `map i, j: r0 = reduce(a0*b0); r1 = reduce(a1*b1); out[i,j] = r0 + r1` into one virtual-K reduce."""
   for stmt in fn.body:
     if not isinstance(stmt, ir.IndexMap) or stmt.ordered or len(stmt.shape) < 2 or stmt.scope.owned:
       continue

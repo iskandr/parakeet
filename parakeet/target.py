@@ -1,11 +1,11 @@
 """Queried hardware locality and compute descriptors for CPU, CUDA, and Metal targets.
 
-A :class:`TargetProfile` is frozen and hashable so it participates directly in
-specialization keys.  Middle-end passes (e.g. :mod:`parakeet.transforms.tiling`)
-and GPU kernel emitters (:mod:`parakeet.backends.kernel_lower_tiled`) query it to choose
+A `TargetProfile` is frozen and hashable so it participates directly in
+specialization keys.  Middle-end passes (e.g. `parakeet.transforms.tiling`)
+and GPU kernel emitters (`parakeet.backends.kernel_lower_tiled`) query it to choose
 cache/SRAM tile sizes, reduction interchange, reduction chunk counts, and
-hardware matrix-unit lowering (Apple Metal ``simdgroup_matrix`` and NVIDIA CUDA
-``nvcuda::wmma`` Tensor Cores).
+hardware matrix-unit lowering (Apple Metal `simdgroup_matrix` and NVIDIA CUDA
+`nvcuda::wmma` Tensor Cores).
 """
 
 from __future__ import annotations
@@ -66,7 +66,7 @@ _CUDA_ARCH_PRESETS: dict[tuple[int, int], tuple[str, int, int]] = {
 
 
 def min_ptx_version_for_arch(arch: str) -> str:
-  """Return the minimum PTX ISA version required to assemble ``.target <arch>``."""
+  """Return the minimum PTX ISA version required to assemble `.target <arch>`."""
   m = re.match(r"^sm_(\d+)([af]?)$", arch.strip().lower())
   if m is None:
     return "7.0"
@@ -94,7 +94,7 @@ def min_ptx_version_for_arch(arch: str) -> str:
 
 
 def default_ptx_version_for_arch(arch: str) -> str:
-  """Return the default PTX ISA version emitted for ``.target <arch>``."""
+  """Return the default PTX ISA version emitted for `.target <arch>`."""
   m = re.match(r"^sm_(\d+)([af]?)$", arch.strip().lower())
   if m is None:
     return "7.8"
@@ -109,9 +109,9 @@ def default_ptx_version_for_arch(arch: str) -> str:
 
 
 def cuda_arch_capabilities(cc: tuple[int, int], *, optin_smem: int = 0) -> dict[str, object]:
-  """Return architectural capability fields for NVIDIA CUDA compute capability ``cc``.
+  """Return architectural capability fields for NVIDIA CUDA compute capability `cc`.
 
-  The returned dictionary maps directly onto :class:`TargetProfile` keyword
+  The returned dictionary maps directly onto `TargetProfile` keyword
   arguments so both live CuPy device queries and offline profiles share one
   single source of truth across SM70, SM75, SM80, SM86, SM89, SM90, and SM100.
   """
@@ -333,7 +333,7 @@ class TargetProfile:
     return self.kind in ("cuda", "metal")
 
   def effective_shared_mem_bytes(self, optin: bool = True) -> int:
-    """Return usable shared memory per block (including opt-in dynamic SMEM when ``optin=True``)."""
+    """Return usable shared memory per block (including opt-in dynamic SMEM when `optin=True`)."""
     if optin:
       return max(self.shared_mem_bytes, self.optin_shared_mem_bytes)
     if self.kind == "cuda":
@@ -342,11 +342,11 @@ class TargetProfile:
     return self.shared_mem_bytes
 
   def supports_arch_accelerated(self) -> bool:
-    """True when this target supports architecture-accelerated PTX/SASS (e.g. ``sm_90a``, ``sm_100a``)."""
+    """True when this target supports architecture-accelerated PTX/SASS (e.g. `sm_90a`, `sm_100a`)."""
     return self.kind == "cuda" and self.compute_capability >= (9, 0)
 
   def nvrtc_arch(self, accelerated: bool = False) -> str | None:
-    """Return the NVRTC/NVCC architecture flag (``sm_90a``/``sm_100a`` when accelerated on SM90+)."""
+    """Return the NVRTC/NVCC architecture flag (`sm_90a`/`sm_100a` when accelerated on SM90+)."""
     if self.kind != "cuda":
       return None
     maj, minor = self.compute_capability
@@ -367,7 +367,7 @@ class TargetProfile:
     tile_bytes: int = 256 * 1024,
     tensor_cores: bool = False,
   ) -> TargetProfile:
-    """Construct a capability-parameterized CUDA :class:`TargetProfile` for compute capability ``cc``."""
+    """Construct a capability-parameterized CUDA `TargetProfile` for compute capability `cc`."""
     maj, minor = int(cc[0]), int(cc[1])
     cc_norm = (maj, minor)
     preset_name, preset_sm, preset_l2 = _CUDA_ARCH_PRESETS.get(
@@ -549,7 +549,7 @@ def _linux_cache_bytes(index: int) -> int:
 
 
 def _detect_cpu_simd() -> tuple[int, int]:
-  """Return ``(float32_vector_width, simd_register_count)`` for the host CPU."""
+  """Return `(float32_vector_width, simd_register_count)` for the host CPU."""
   arch = platform.machine().lower()
   if arch in ("arm64", "aarch64"):
     return 4, 32  # ARM64 NEON: 128-bit (4 x f32), 32 architectural vector registers
@@ -631,7 +631,7 @@ class PipelineBudget:
 
 @dataclass(frozen=True)
 class TmemTileChoice:
-  """Evaluated tile candidate from :func:`choose_tmem_tile_tradeoff`."""
+  """Evaluated tile candidate from `choose_tmem_tile_tradeoff`."""
 
   bm: int
   bn: int
@@ -643,7 +643,7 @@ class TmemTileChoice:
 
 
 def _resolve_async_pipeline_caps(profile: TargetProfile | None) -> tuple[str, str]:
-  """Return ``(async_copy_kind, barrier_kind)`` for ``profile``, inferring SM80+
+  """Return `(async_copy_kind, barrier_kind)` for `profile`, inferring SM80+
   defaults for hand-constructed CUDA profiles that omit explicit v2 fields."""
   if profile is None:
     return "sync", "bar_sync"
@@ -677,12 +677,12 @@ def choose_pipeline_budget(
 ) -> PipelineBudget:
   """Analytically size input, epilogue, and TMEM accumulator pipeline stages.
 
-  Divides ``profile.effective_shared_mem_bytes(optin=allow_dynamic_smem)`` by
-  ``target_ctas_per_sm`` (stepping down to 1 CTA/SM if needed to fit minimum
-  2-stage pipelining), allocates ``S_epi`` asymmetrically from epilogue staging
-  needs and load-vs-store trip ratio, allocates remaining SMEM to ``S_in`` up
-  to the architecture stage cap (clamped by ``k_tiles_hint`` when tiny), and
-  computes ``S_acc`` from ``profile.tmem_columns`` on Blackwell SM100+ targets.
+  Divides `profile.effective_shared_mem_bytes(optin=allow_dynamic_smem)` by
+  `target_ctas_per_sm` (stepping down to 1 CTA/SM if needed to fit minimum
+  2-stage pipelining), allocates `S_epi` asymmetrically from epilogue staging
+  needs and load-vs-store trip ratio, allocates remaining SMEM to `S_in` up
+  to the architecture stage cap (clamped by `k_tiles_hint` when tiny), and
+  computes `S_acc` from `profile.tmem_columns` on Blackwell SM100+ targets.
   """
   async_kind, barrier_kind = _resolve_async_pipeline_caps(profile)
   if profile is None:
@@ -788,12 +788,12 @@ def choose_tmem_tile_tradeoff(
   epi_stage_bytes: int = 0,
   meta_bytes: int = 0,
 ) -> TmemTileChoice | None:
-  """Evaluate ``(large BN, S_acc=1)`` vs ``(medium BN, S_acc>=2)`` tile tradeoffs on TMEM targets.
+  """Evaluate `(large BN, S_acc=1)` vs `(medium BN, S_acc>=2)` tile tradeoffs on TMEM targets.
 
-  Each element of ``candidates`` may be a ``(bm, bn, bk)`` or ``(bm, bn, bk, acc_cols)``
-  tuple, a dict with keys ``bm``, ``bn`` (and optional ``bk``, ``acc_cols``,
-  ``in_stage_bytes``, ``epi_stage_bytes``), or an object with matching attributes.
-  Returns the highest-scoring feasible :class:`TmemTileChoice`, or ``None`` if
+  Each element of `candidates` may be a `(bm, bn, bk)` or `(bm, bn, bk, acc_cols)`
+  tuple, a dict with keys `bm`, `bn` (and optional `bk`, `acc_cols`,
+  `in_stage_bytes`, `epi_stage_bytes`), or an object with matching attributes.
+  Returns the highest-scoring feasible `TmemTileChoice`, or `None` if
   no candidate fits hardware TMEM/SMEM constraints.
   """
   tmem_cols = profile.tmem_columns if profile is not None else 0
@@ -885,7 +885,7 @@ def choose_tile_config(
   profile: TargetProfile | None = None,
   score_bytes: int = 0,
 ) -> tuple[int, int, int, int, int] | None:
-  """Analytically choose ``(BM, BN, BK, TM, TN)`` from ``plan``'s stage types,
+  """Analytically choose `(BM, BN, BK, TM, TN)` from `plan`'s stage types,
   accumulator count, and target shared-memory budget."""
   budget = (
     max_shared_bytes

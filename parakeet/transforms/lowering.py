@@ -1,7 +1,7 @@
 """LowerAdverbs: turn the operator statements into loops.
 
-``IndexMap`` becomes a chunked parallel loop (or a plain loop nest), and
-``IndexReduce`` a fold per chunk whose partial results are combined
+`IndexMap` becomes a chunked parallel loop (or a plain loop nest), and
+`IndexReduce` a fold per chunk whose partial results are combined
 afterwards.  This is the last pass; everything after it is the loop IR the
 backends print.
 """
@@ -62,7 +62,7 @@ class Loops:
     return Loops(block, self.defs, owner or self.owner)
 
   def unravel(self, flat: Expr, shape, into=None) -> tuple[Expr, ...]:
-    """Index tuple of flat position ``flat``; with ``into``, assigned to those variables."""
+    """Index tuple of flat position `flat`; with `into`, assigned to those variables."""
     if isinstance(flat, Const) and not isinstance(flat.value, bool) and flat.value == 0:
       out: tuple[Expr, ...] = (ZERO,) * len(shape)
       if into is None:
@@ -97,8 +97,8 @@ class Loops:
     *,
     cpu_fast: bool = False,
   ):
-    """Run ``body`` for the flat positions ``[start, stop)`` in order, with
-    ``index`` bound to each position's index."""
+    """Run `body` for the flat positions `[start, stop)` in order, with
+    `index` bound to each position's index."""
     if len(shape) == 1:
       self.emit(ForRange(index[0], start, stop, ONE, body, scope, simd, reduction))
       return
@@ -140,7 +140,7 @@ class Loops:
     self.emit(While(blk, Scope("loop")))
 
   def nest(self, shape, index: tuple[Var, ...], body: list, scope: Scope, reduction=None, simd: bool = True) -> None:
-    """Plain loops over ``shape`` in index order."""
+    """Plain loops over `shape` in index order."""
     blk, sc = body, scope
     for k in range(len(shape) - 1, -1, -1):
       last = k == len(shape) - 1
@@ -169,7 +169,7 @@ class Loops:
     single_thread_blas: bool = False,
     split_slice_rows: int = 0,
   ):
-    """A chunked parallel loop; ``body(loops, chunk, start, stop)`` fills one chunk."""
+    """A chunked parallel loop; `body(loops, chunk, start, stop)` fills one chunk."""
     if nchunks is None:
       nchunks = self.tmp(RtCall("num_chunks", (total, Const(kind == "reduce", Bool)), I), "nchunks")
     chunk, start, stop = Var("chunk", I), Var("start", I), Var("stop", I)
@@ -228,7 +228,7 @@ def depth(block: list) -> int:
 
 
 def outer_expr(defs: dict[int, Expr], e: Expr, inner: set[int], budget: int = 40) -> Expr | None:
-  """``e`` rewritten without the variables in ``inner``, by substituting
+  """`e` rewritten without the variables in `inner`, by substituting
   their (pure) definitions; None if that is not possible."""
   if isinstance(e, Const):
     return e
@@ -368,13 +368,13 @@ def _work_info(
   *,
   partition_count: Expr | None = None,
 ) -> tuple[Expr, bool]:
-  """Return ``(est, uniform_known)`` for one iteration of ``block``.
+  """Return `(est, uniform_known)` for one iteration of `block`.
 
-  ``est`` is a pre-loop estimate expression (not referencing ``bound`` or anything
-  defined inside ``block``). ``uniform_known`` is ``True`` only when every nested
-  loop inside ``block`` has statically bounded, non-skewed trip counts (no ``While``,
+  `est` is a pre-loop estimate expression (not referencing `bound` or anything
+  defined inside `block`). `uniform_known` is `True` only when every nested
+  loop inside `block` has statically bounded, non-skewed trip counts (no `While`,
   data-dependent CSR/ragged spans, triangular bounds, or conditional loops); when
-  ``False``, CPU chunking uses dynamic ``nthreads * 4`` scheduling instead of
+  `False`, CPU chunking uses dynamic `nthreads * 4` scheduling instead of
   work-proportional static chunking.
   """
   base_defs = {**defs, **extent_bounds} if extent_bounds else defs
@@ -388,14 +388,14 @@ def _work_info(
     out = outer_expr(cur_defs, e, cur_inner)
     if out is not None:
       return imax(out, 1)
-    # Recognize tile-tail extents ``min(tile_cap, dim - offset)`` bounded by ``tile_cap``.
+    # Recognize tile-tail extents `min(tile_cap, dim - offset)` bounded by `tile_cap`.
     val = cur_defs.get(e.uid, e) if isinstance(e, Var) else e
     if isinstance(val, ir.Prim) and val.op == "min" and len(val.args) == 2:
       for a in val.args:
         out_a = outer_expr(cur_defs, a, cur_inner)
         if out_a is not None:
           return imax(out_a, 1)
-    # Recognize triangular/suffix spans ``max(N - start, 0)`` or ``N - start`` -> average ``N // 2``.
+    # Recognize triangular/suffix spans `max(N - start, 0)` or `N - start` -> average `N // 2`.
     tri = val
     if isinstance(tri, ir.Prim) and tri.op == "max" and len(tri.args) == 2:
       a0, a1 = tri.args
@@ -453,7 +453,7 @@ def _work_info(
         else:
           k_span = outer_expr(cur_defs, span, cur_inner)
           if k_span is None and caps:
-            # Recognize tile tail length ``blen = min(B, stop - b0)`` inside a B-stepped loop.
+            # Recognize tile tail length `blen = min(B, stop - b0)` inside a B-stepped loop.
             stop_def = cur_defs.get(s.stop.uid, s.stop) if isinstance(s.stop, Var) else s.stop
             if isinstance(stop_def, ir.Prim) and stop_def.op == "min" and len(stop_def.args) == 2:
               for a in stop_def.args:
@@ -528,9 +528,9 @@ def work(
   *,
   partition_count: Expr | None = None,
 ) -> Expr:
-  """Roughly how many inner iterations one run of ``block`` costs, as an
+  """Roughly how many inner iterations one run of `block` costs, as an
   expression that can be evaluated before the block's loop starts (so not in
-  terms of ``bound``, the loop's own variables, or anything the block defines)."""
+  terms of `bound`, the loop's own variables, or anything the block defines)."""
   return _work_info(defs, block, bound, extent_bounds, partition_count=partition_count)[0]
 
 
@@ -566,8 +566,8 @@ PAR_NESTED_MAP_MIN_WORK = 4096  # minimum CPU map items inside a sequential loop
 def _cpu_par_guard(lp: Loops, total: Expr, heavy: bool, est: Expr | None, min_flat: int) -> Expr | None:
   """Runtime guard for CPU parallel dispatch.
 
-  Returns ``None`` if statically guaranteed large enough for parallel execution,
-  ``Const(False, Bool)`` if statically too small, or a runtime boolean ``Expr``.
+  Returns `None` if statically guaranteed large enough for parallel execution,
+  `Const(False, Bool)` if statically too small, or a runtime boolean `Expr`.
   """
   tot_const = int(total.value) if isinstance(total, Const) else None
   if tot_const is None and isinstance(total, Var):
@@ -599,10 +599,10 @@ def _decode_row_outer_coords(
   outer_dims: tuple[Var, ...],
   outer_vars: tuple[Var, ...],
 ) -> dict[int, Expr]:
-  """Map ``row`` in ``[0, prod(outer_dims))`` to ``outer_vars`` with zero div/mod in the 2-D case.
+  """Map `row` in `[0, prod(outer_dims))` to `outer_vars` with zero div/mod in the 2-D case.
 
-  Soundness: the enclosing tile loop only executes when ``prod(outer_dims) > 0``, so every
-  ``outer_dims[m]`` is strictly positive whenever division runs.
+  Soundness: the enclosing tile loop only executes when `prod(outer_dims) > 0`, so every
+  `outer_dims[m]` is strictly positive whenever division runs.
   """
   if len(outer_vars) == 1:
     return {outer_vars[0].uid: row}
@@ -624,17 +624,17 @@ def _try_cpu_row_outer_reduce_map(
   *,
   target=None,
 ) -> bool:
-  """Interchange an N-D (rank >= 2) CPU parallel ``IndexMap((*outer, K), (*outer_idx, j))``
-  containing an inner 1-D ``IndexReduce`` whose bounds and prefix loads/checks are
-  ``j``-invariant while its inner loads stride contiguously along ``j`` (e.g. 2-D/batched
+  """Interchange an N-D (rank >= 2) CPU parallel `IndexMap((*outer, K), (*outer_idx, j))`
+  containing an inner 1-D `IndexReduce` whose bounds and prefix loads/checks are
+  `j`-invariant while its inner loads stride contiguously along `j` (e.g. 2-D/batched
   CSR SpMM, GNN message passing, and arbitrary user-defined fold combiners over sparse/ragged
   neighbor lists).
 
-  For each flattened outer coordinate and L1-resident column tile ``[j0, j0 + JB)``, hoists
-  ``j``-invariant loads and bounds checks out of the ``j`` loop and executes ``p`` outside
-  ``j`` into a stack-allocated tile buffer ``acc[JB]``. Preserves exact per-lane ``p``
+  For each flattened outer coordinate and L1-resident column tile `[j0, j0 + JB)`, hoists
+  `j`-invariant loads and bounds checks out of the `j` loop and executes `p` outside
+  `j` into a stack-allocated tile buffer `acc[JB]`. Preserves exact per-lane `p`
   evaluation order (bit-for-bit identical floating-point results for arbitrary non-associative
-  combiners) while exposing unit-stride SIMD over ``j`` and leaving GPU lowering untouched.
+  combiners) while exposing unit-stride SIMD over `j` and leaving GPU lowering untouched.
   """
   is_cpu = target is None or not target.is_gpu
   if (
@@ -958,15 +958,15 @@ def _try_cpu_row_outer_loop_map(
   *,
   target=None,
 ) -> bool:
-  """Interchange an N-D (rank >= 2) CPU parallel ``IndexMap((*outer, K), (*outer_idx, j))``
-  containing one or more sequential ``ForRange`` / 1-D ``IndexMap`` loops (and optional
-  ``j``-invariant ``If`` / ``Check`` statements) whose bounds are ``j``-invariant while inner
-  loads/stores stride contiguously along ``j``.
+  """Interchange an N-D (rank >= 2) CPU parallel `IndexMap((*outer, K), (*outer_idx, j))`
+  containing one or more sequential `ForRange` / 1-D `IndexMap` loops (and optional
+  `j`-invariant `If` / `Check` statements) whose bounds are `j`-invariant while inner
+  loads/stores stride contiguously along `j`.
 
-  Applies generally to 2-D and higher-rank segmented normalization, ``segmented_scan``,
-  ``segmented_reduce``, batched ragged kernels, and arbitrary user-defined ``par.imap``
-  nests: hoists ``j``-invariant setup and bounds checks outside ``j`` and strip-mines ``j``
-  into L1-resident stack tiles ``[j0, j0 + JB)`` with unit-stride SIMD inner loops while
+  Applies generally to 2-D and higher-rank segmented normalization, `segmented_scan`,
+  `segmented_reduce`, batched ragged kernels, and arbitrary user-defined `par.imap`
+  nests: hoists `j`-invariant setup and bounds checks outside `j` and strip-mines `j`
+  into L1-resident stack tiles `[j0, j0 + JB)` with unit-stride SIMD inner loops while
   leaving GPU lowering untouched.
   """
   is_cpu = target is None or not target.is_gpu
@@ -1112,8 +1112,8 @@ def _try_cpu_row_outer_loop_map(
   }
 
   def _j_affine_coeff(e: Expr, depth: int = 0) -> int | None:
-    """If ``e`` is a pure load-free affine function ``c * j + j_inv`` with ``c in (-1, 0, 1)``,
-    return ``c``; otherwise return ``None``. Expands single-def SSA index temporaries."""
+    """If `e` is a pure load-free affine function `c * j + j_inv` with `c in (-1, 0, 1)`,
+    return `c`; otherwise return `None`. Expands single-def SSA index temporaries."""
     if depth > 8:
       return None
     if isinstance(e, Const):
@@ -1591,8 +1591,8 @@ def emit_online_lse_1exp_step(
   p_accs: list[Var],
   p_xs: list[Expr],
 ) -> bool:
-  """Emit an exact branchless 1-exp combine step when ``f`` is symbolically proven to be
-  ``online_lse``. Returns True if emitted, False otherwise."""
+  """Emit an exact branchless 1-exp combine step when `f` is symbolically proven to be
+  `online_lse`. Returns True if emitted, False otherwise."""
   if not (
     len(f.carries) == 1
     and len(p_accs) == 1
@@ -1673,7 +1673,7 @@ def step(
   p_accs: list[Var] = (),  # type: ignore[assignment]
   p_xs: list[Expr] = (),  # type: ignore[assignment]
 ) -> None:
-  """Fold ``x`` (and any carried states ``p_xs``) into ``acc`` (and ``p_accs``)."""
+  """Fold `x` (and any carried states `p_xs`) into `acc` (and `p_accs`)."""
   if emit_online_lse_1exp_step(lp, f, acc, x, p_accs, p_xs):
     return
   subst: dict[int, Expr] = {f.a.uid: acc, f.b.uid: x if not f.combine else lp.tmp(x, "x")}
@@ -1694,7 +1694,7 @@ def step(
 
 
 def first(lp: Loops, s: ir.IndexReduce, at: tuple[Expr, ...], accs: list[Var], p_accs: list[list[Var]]) -> None:
-  """Start every accumulator (and its carried states) from the value at index ``at``."""
+  """Start every accumulator (and its carried states) from the value at index `at`."""
   c = Cloner({v.uid: e for v, e in zip(s.index, at)})
   body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
   lp.block.extend(c.block(body))
@@ -1707,7 +1707,7 @@ def first(lp: Loops, s: ir.IndexReduce, at: tuple[Expr, ...], accs: list[Var], p
 
 
 def identity(op: str | None, t) -> Const | None:
-  """The value that changes nothing when folded with ``op``, if there is one."""
+  """The value that changes nothing when folded with `op`, if there is one."""
   import numpy as np
 
   kind = t.kind
@@ -1749,12 +1749,12 @@ _CPU_ONLINE_LSE_BLOCK = 256
 
 
 def _cpu_chunked_online_lse_info(s: ir.IndexReduce, target) -> tuple[bool, bool]:
-  """Return ``(eligible, guarded_neginf)`` for CPU L1-chunked 2-pass SIMD ``online_lse`` lowering.
+  """Return `(eligible, guarded_neginf)` for CPU L1-chunked 2-pass SIMD `online_lse` lowering.
 
-  Recognizes any single-fold, single-carry, unfiltered float32/float64 ``IndexReduce``
-  whose combiner is symbolically proven by ``_is_online_lse_fold`` to implement the
-  exact unit-temperature ``online_lse`` monoid (covering both compiler-fused unit/weighted
-  log-sum-exp and arbitrary user-defined ``par.reduce`` online LSE combiners).
+  Recognizes any single-fold, single-carry, unfiltered float32/float64 `IndexReduce`
+  whose combiner is symbolically proven by `_is_online_lse_fold` to implement the
+  exact unit-temperature `online_lse` monoid (covering both compiler-fused unit/weighted
+  log-sum-exp and arbitrary user-defined `par.reduce` online LSE combiners).
   """
   if target is not None and getattr(target, "is_gpu", False):
     return False, False
@@ -1789,14 +1789,14 @@ def _emit_cpu_chunked_online_lse(
   seeded_acc: bool,
   guarded_neginf: bool,
 ) -> None:
-  """Lower an ``online_lse`` reduction range ``[start, stop)`` into L1-chunked
+  """Lower an `online_lse` reduction range `[start, stop)` into L1-chunked
   2-pass SIMD blocks (B = 256) using stack-allocated scratch buffers.
 
-  Each block evaluates ``red_body`` exactly once (Pass 1) to populate stack buffer(s)
-  and find the exact IEEE NaN-propagating block maximum ``m_blk``, then computes
-  ``s_blk = sum_k w_k * exp(x_k - m_blk)`` in a flat auto-vectorizable SIMD reduction
-  loop (Pass 2, 1 vectorized ``exp``/element instead of 2 serial ``exp``s), merging
-  into ``(acc, pacc)`` via the fold's own combiner once per 256 elements.
+  Each block evaluates `red_body` exactly once (Pass 1) to populate stack buffer(s)
+  and find the exact IEEE NaN-propagating block maximum `m_blk`, then computes
+  `s_blk = sum_k w_k * exp(x_k - m_blk)` in a flat auto-vectorizable SIMD reduction
+  loop (Pass 2, 1 vectorized `exp`/element instead of 2 serial `exp`s), merging
+  into `(acc, pacc)` via the fold's own combiner once per 256 elements.
   """
   f = red_s.folds[0]
   cy = f.carries[0]
@@ -2174,7 +2174,7 @@ def lower_reduce(lp: Loops, s: ir.IndexReduce, scratch: list[Scope], final=None,
           inner.emit(Assign(acc, id_c))
         inner.chunk(shape, s.index, start, stop, steps(inner, local, p_local), s.scope)
       else:
-        # General filtered parallel chunk: tracks whether any element matched ``s.where``
+        # General filtered parallel chunk: tracks whether any element matched `s.where`
         # so arbitrary associative combiners (seeded or unseeded, scalar or multi-field,
         # with or without an identity) preserve exact sequential semantics.
         local_has = Var("has_val", Bool)
@@ -2471,10 +2471,10 @@ def lower_filter(lp: Loops, s: ir.IndexFilter, target=None) -> None:
 
 def lower_expand(lp: Loops, s: ir.IndexExpand, target=None) -> None:
   """Two-pass 1-to-K ragged compaction:
-  1. Compute ``count[i]`` into ``offsets[i + 1]`` in parallel.
-  2. In-place parallel inclusive prefix sum on ``offsets[1..n]`` -> CSR offsets + ``total``.
-  3. Allocate output buffers to ``total`` and emit ``k in [0, count[i])`` in parallel.
-  When ``s.values`` is empty (count-only DCE), step 3 is skipped completely."""
+  1. Compute `count[i]` into `offsets[i + 1]` in parallel.
+  2. In-place parallel inclusive prefix sum on `offsets[1..n]` -> CSR offsets + `total`.
+  3. Allocate output buffers to `total` and emit `k in [0, count[i])` in parallel.
+  When `s.values` is empty (count-only DCE), step 3 is skipped completely."""
   n = lp.tmp(s.n, "n")
   n1 = lp.tmp(iadd(n, ONE), "n1")
   lp.emit(Alloc(s.offsets, n1, zero=True))
@@ -2591,8 +2591,8 @@ GPU_SINGLE_SCAN_MAX = 2048  # max elements for a 1-launch GPU scan without carri
 
 
 def _can_lower_chained_scan(s: ir.IndexScan, target) -> tuple[int, int] | None:
-  """Return ``(threads, tile_items)`` if ``s`` can lower to a single-pass CUDA
-  decoupled look-back scan kernel, else ``None``."""
+  """Return `(threads, tile_items)` if `s` can lower to a single-pass CUDA
+  decoupled look-back scan kernel, else `None`."""
   if target is None or getattr(target, "kind", None) != "cuda":
     return None
   if s.scope.owned:
@@ -2635,9 +2635,9 @@ def lower_scan(lp: Loops, s: ir.IndexScan, scratch: Scope, target=None) -> None:
   two parallel passes instead: fold every chunk, turn the chunk totals into
   each chunk's starting value, then scan the chunks.
 
-  On GPU targets, small scans (``n <= GPU_SINGLE_SCAN_MAX``) run in a single
-  1-chunk device kernel with zero ``carries`` buffer or host sync, and larger
-  scans prefix ``carries`` in a 1-chunk device kernel so no intermediate
+  On GPU targets, small scans (`n <= GPU_SINGLE_SCAN_MAX`) run in a single
+  1-chunk device kernel with zero `carries` buffer or host sync, and larger
+  scans prefix `carries` in a 1-chunk device kernel so no intermediate
   host-device round-trip occurs."""
   f = s.fold
   n = lp.tmp(s.n, "n")
@@ -2655,8 +2655,8 @@ def lower_scan(lp: Loops, s: ir.IndexScan, scratch: Scope, target=None) -> None:
     p_join: list[Expr] | None = None,
     unless: Expr | None = None,
   ):
-    """``(acc, *pas)`` = the value at ``at`` (folded onto ``(join, *p_join)`` if given,
-    except where ``unless`` holds), from a copy of the body."""
+    """`(acc, *pas)` = the value at `at` (folded onto `(join, *p_join)` if given,
+    except where `unless` holds), from a copy of the body."""
     c = Cloner({s.index.uid: at})
     result = c.var(f.result)
     p_results = [c.var(cy.result) for cy in f.carries]
@@ -2687,7 +2687,7 @@ def lower_scan(lp: Loops, s: ir.IndexScan, scratch: Scope, target=None) -> None:
     inner.owner.owned.extend(c.scope(s.scope).owned)
 
   def rest(inner: Loops, start: Expr, stop: Expr, acc: Var, pas: list[Var], emit: bool, fresh: bool) -> None:
-    """Fold (and with ``emit``, emit) the indices ``[start, stop)`` onto ``(acc, *pas)``."""
+    """Fold (and with `emit`, emit) the indices `[start, stop)` onto `(acc, *pas)`."""
     c = Cloner() if fresh else None
     index = s.index if c is None else c.var(s.index)
     scope = s.scope if c is None else c.scope(s.scope)
@@ -3011,7 +3011,7 @@ def lower_stencil(lp: Loops, s: ir.IndexWavefront) -> None:
 
 
 def lower_wavefront(lp: Loops, s: ir.IndexWavefront, target=None, *, tiling: bool = True) -> None:
-  """Lower an ``IndexWavefront`` via macro-tile hyperplane blocking when legal,
+  """Lower an `IndexWavefront` via macro-tile hyperplane blocking when legal,
   falling back to unblocked anti-diagonal / hyperplane lowering otherwise."""
   from .wavefront_blocking import lower_blocked_wavefront
 
@@ -3134,7 +3134,7 @@ def lower_wavefront(lp: Loops, s: ir.IndexWavefront, target=None, *, tiling: boo
 
 
 def row_major_index(index: tuple[Expr, ...], shape: tuple[Expr, ...]) -> Expr:
-  """Flat row-major offset of ``index`` inside ``shape``."""
+  """Flat row-major offset of `index` inside `shape`."""
   if not index:
     return ZERO
   acc = index[0]
@@ -3144,7 +3144,7 @@ def row_major_index(index: tuple[Expr, ...], shape: tuple[Expr, ...]) -> Expr:
 
 
 def emit_tile_stage(lp: Loops, st: ir.TileStage, defs: dict[int, Expr], owner: Scope, target=None) -> None:
-  """Fill a tile-local staged buffer ``st.buf`` over ``st.shape``."""
+  """Fill a tile-local staged buffer `st.buf` over `st.shape`."""
   shape = tuple(lp.tmp(d, "sn") for d in st.shape)
   count = lp.tmp(iprod(shape), "scount")
   lp.emit(Alloc(st.buf, count))
@@ -3156,9 +3156,9 @@ def emit_tile_stage(lp: Loops, st: ir.TileStage, defs: dict[int, Expr], owner: S
 
 
 def jam_register_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope, target=None) -> bool:
-  """Lower a compile-time ``level="register"`` N-D micro-tile whose body is
-  ``before; IndexReduce; after`` by jamming all ``prod(tile_shape)`` copies of
-  the inner reduction into one multi-fold ``IndexReduce`` (generalized N-D
+  """Lower a compile-time `level="register"` N-D micro-tile whose body is
+  `before; IndexReduce; after` by jamming all `prod(tile_shape)` copies of
+  the inner reduction into one multi-fold `IndexReduce` (generalized N-D
   register blocking)."""
   import itertools
 
@@ -3167,7 +3167,7 @@ def jam_register_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: 
   if s.stages or s.scope.owned:
     return False
   body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
-  # Body must be an inner IndexMap over ``s.extent`` whose body is before; IndexReduce; after
+  # Body must be an inner IndexMap over `s.extent` whose body is before; IndexReduce; after
   if len(body) != 1 or not isinstance(body[0], ir.IndexMap) or body[0].ordered or body[0].scope.owned:
     return False
   imap = body[0]
@@ -3205,7 +3205,7 @@ def jam_register_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: 
   shape = tuple(lp.tmp(d, "rn") for d in s.shape)
 
   def emit_single(inner: Loops, coords: tuple[Expr, ...]) -> None:
-    # Single element at global-within-tile ``coords``: origin = coords, extent = 1, imap.index = 0
+    # Single element at global-within-tile `coords`: origin = coords, extent = 1, imap.index = 0
     subst: dict[int, Expr] = {}
     for o, e, v, c in zip(s.origin, s.extent, imap.index, coords):
       subst[o.uid] = c
@@ -3215,7 +3215,7 @@ def jam_register_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: 
     inner.block.extend(lower_block(cl.block(before + [red] + after), defs, owner, target))
 
   def emit_jammed(inner: Loops, base_coords: tuple[Expr, ...], block_sizes: tuple[int, ...]) -> None:
-    """Jam all ``prod(block_sizes)`` elements starting at ``base_coords`` into one IndexReduce."""
+    """Jam all `prod(block_sizes)` elements starting at `base_coords` into one IndexReduce."""
     k_index = tuple(Var("k", I) for _ in red.index)
     r_scope = Scope("loop")
     r_body: list = []
@@ -3244,7 +3244,7 @@ def jam_register_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: 
     for tail in tails:
       inner.block.extend(lower_block(tail, defs, owner, target))
 
-  # Partition the N-D box ``shape`` into disjoint hyper-rectangles: each axis k
+  # Partition the N-D box `shape` into disjoint hyper-rectangles: each axis k
   # with factor f > 1 splits into [0, full_k) (step f, block size f) and
   # [full_k, shape[k]) (step 1, block size 1). Every leaf with prod(block_sizes) > 1
   # jams its full sub-block (including partial remainder faces along full prefix axes).
@@ -3310,7 +3310,7 @@ def _inline_stage_expr(
   out_stmts: list,
   batch_map: dict[int, Expr] | None = None,
 ) -> Expr:
-  """Clone ``stage`` body + value substituting ``stage.index -> args`` and optional ``batch_map``."""
+  """Clone `stage` body + value substituting `stage.index -> args` and optional `batch_map`."""
   subst: dict[int, Expr] = {} if batch_map is None else dict(batch_map)
   for iv, arg in zip(stage.index, args, strict=True):
     subst[iv.uid] = arg
@@ -3323,7 +3323,7 @@ def _inline_stage_expr(
 
 
 def _stride_proven_valid(ld: Expr, cols: Expr) -> bool:
-  """True when leading dimension ``ld`` is statically known ``>= cols`` and non-negative."""
+  """True when leading dimension `ld` is statically known `>= cols` and non-negative."""
   if ir.same(ld, cols):
     return True
   if isinstance(ld, Const) and isinstance(ld.value, int) and ld.value > 0:
@@ -3339,8 +3339,8 @@ def _stride_proven_valid(ld: Expr, cols: Expr) -> bool:
 
 
 def _cpu_stride_guard(mats: list[tuple[Expr, Expr, Expr]]) -> Expr | None:
-  """Return a runtime guard ensuring every ``(ld, rows, cols)`` satisfies BLAS/micro-GEMM
-  stride requirements, or ``None`` when all matrices are already statically proven valid."""
+  """Return a runtime guard ensuring every `(ld, rows, cols)` satisfies BLAS/micro-GEMM
+  stride requirements, or `None` when all matrices are already statically proven valid."""
   checks: list[Expr] = []
   for ld, rows, cols in mats:
     if _stride_proven_valid(ld, cols):
@@ -3359,10 +3359,10 @@ def _cpu_stride_guard(mats: list[tuple[Expr, Expr, Expr]]) -> Expr | None:
 
 
 def _cpu_mat_elem(buf: Expr, h_off: Expr, row: Expr, col: Expr, ld: Expr, trans: int) -> Expr:
-  """Load logical ``(row, col)`` element of a dense 2D matrix slice ``(buf, h_off, ld, trans)``.
+  """Load logical `(row, col)` element of a dense 2D matrix slice `(buf, h_off, ld, trans)`.
 
-  ``trans == 0`` means row-major ``(rows, cols)`` (``h_off + row * ld + col``);
-  ``trans == 1`` means col-major ``(cols, rows)`` (``h_off + col * ld + row``).
+  `trans == 0` means row-major `(rows, cols)` (`h_off + row * ld + col`);
+  `trans == 1` means col-major `(cols, rows)` (`h_off + col * ld + row`).
   """
   if trans == 0:
     idx = iadd(iadd(h_off, imul(row, ld)), col)
@@ -3387,7 +3387,7 @@ def _emit_cpu_norm2_buf(
   tag: str,
   loc,
 ) -> Var:
-  """Precompute row squared norms ``||X[b, r, :]||^2`` into a contiguous ``b_total * rows_dim`` buffer."""
+  """Precompute row squared norms `||X[b, r, :]||^2` into a contiguous `b_total * rows_dim` buffer."""
   nbatch = len(b_dims)
   total_rows = wl.tmp(imul(b_total, rows_dim) if nbatch else rows_dim, f"{tag}_n2_tot")
   norm_buf = Var(f"{tag}_norm2", BufType(elt))
@@ -3457,7 +3457,7 @@ def _emit_cpu_norm2_strip(
   elt: ScalarType,
   tag: str,
 ) -> None:
-  """Fill a small O(1) strip ``norm_buf[0..count]`` with row squared norms for ``r0 .. r0 + count``."""
+  """Fill a small O(1) strip `norm_buf[0..count]` with row squared norms for `r0 .. r0 + count`."""
   zero_c = Const(0.0, elt)
   ri = Var(f"{tag}_sr", I)
   gr = Var(f"{tag}_sgr", I)
@@ -3516,10 +3516,10 @@ def _emit_cpu_sqdist_row_fixup(
   k_dim: Expr,
   tag: str,
 ) -> None:
-  """Convert ``s_tile[row_off .. row_off + nj]`` in-place from ``Q[i] . K[j]`` into
-  ``||Q[i] - K[j]||^2`` using ``||Q[i]||^2 + ||K[j]||^2 - 2 (Q[i] . K[j])``, with a
+  """Convert `s_tile[row_off .. row_off + nj]` in-place from `Q[i] . K[j]` into
+  `||Q[i] - K[j]||^2` using `||Q[i]||^2 + ||K[j]||^2 - 2 (Q[i] . K[j])`, with a
   branchless precision/finiteness guard that refines any near-cancelling or non-finite pair
-  directly via ``sum_k (Q[i, k] - K[j, k])^2``."""
+  directly via `sum_k (Q[i, k] - K[j, k])^2`."""
   zero_c = Const(0.0, elt)
   two_c = Const(2.0, elt)
   tol_c = Const(0.02 if elt.name == "float32" else 1e-5, elt)
@@ -3627,10 +3627,10 @@ def _emit_cpu_sqdist_row_fixup(
 
 
 def _lower_cpu_blas_monoid_lse(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope) -> bool:
-  """Lower a CPU ``monoid_lse`` :class:`~parakeet.syntax.ir.IndexTile` into a single
-  outer ``ParLoop`` over row tiles running L2-resident ``@gemm_acc`` (or compiled
-  ``@micro_gemm_acc`` when ``blas=False``) for ``dot`` or exact-guarded ``sqdist``
-  contractions, arbitrary ``bias`` / ``score_post`` stages, online log-sum-exp, and
+  """Lower a CPU `monoid_lse` `IndexTile` into a single
+  outer `ParLoop` over row tiles running L2-resident `@gemm_acc` (or compiled
+  `@micro_gemm_acc` when `blas=False`) for `dot` or exact-guarded `sqdist`
+  contractions, arbitrary `bias` / `score_post` stages, online log-sum-exp, and
   optional O(1) target gather."""
   plan = s.monoidal_tile
   if (
@@ -3988,8 +3988,8 @@ def _lower_cpu_blas_monoid_lse(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr]
 
 
 def _lower_cpu_blas_cce_bwd(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool:
-  """Lower a CPU ``cce_bwd`` :class:`~parakeet.syntax.ir.IndexTile` into bounded-memory
-  chunked ``@gemm`` / ``@gemm_acc`` calls (``BM x BN`` scratch tile, <= 8 MiB) paired with
+  """Lower a CPU `cce_bwd` `IndexTile` into bounded-memory
+  chunked `@gemm` / `@gemm_acc` calls (`BM x BN` scratch tile, <= 8 MiB) paired with
   parallel SIMD probability + O(1) target gradient updates."""
   plan = s.monoidal_tile
   if plan is None or plan.kind != "cce_bwd" or "_cpu_blas" not in plan.aux_exprs:
@@ -4188,10 +4188,10 @@ def _lower_cpu_blas_cce_bwd(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool:
 
 
 def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope) -> bool:
-  """Lower a CPU ``flash_monoid`` :class:`~parakeet.syntax.ir.IndexTile` into a single
-  outer ``ParLoop`` over ``(*batch, query_tile)`` running single-threaded L2-resident
-  ``@gemm_acc`` / ``@micro_gemm_acc`` tiles (``dot`` or exact-guarded ``sqdist``, optional
-  ``bias`` / ``score_post``, Law 5 affine tile-interval mask pruning, and paired load balancing)."""
+  """Lower a CPU `flash_monoid` `IndexTile` into a single
+  outer `ParLoop` over `(*batch, query_tile)` running single-threaded L2-resident
+  `@gemm_acc` / `@micro_gemm_acc` tiles (`dot` or exact-guarded `sqdist`, optional
+  `bias` / `score_post`, Law 5 affine tile-interval mask pruning, and paired load balancing)."""
   plan = s.monoidal_tile
   if (
     plan is None
@@ -4913,9 +4913,9 @@ def _lower_cpu_blas_flash_monoid(lp: Loops, s: ir.IndexTile, defs: dict[int, Exp
 
 
 def _lower_cpu_tiled_flash_bwd(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool:
-  """Lower a CPU ``flash_monoid_bwd`` :class:`~parakeet.syntax.ir.IndexTile` into a single
-  outer ``ParLoop`` over ``batch`` running L1-resident ``(BM=64, BN=64)`` tiled contractions
-  (via ``@gemm_acc`` when BLAS is enabled or compiled ``@micro_gemm_acc`` when ``blas=False``)
+  """Lower a CPU `flash_monoid_bwd` `IndexTile` into a single
+  outer `ParLoop` over `batch` running L1-resident `(BM=64, BN=64)` tiled contractions
+  (via `@gemm_acc` when BLAS is enabled or compiled `@micro_gemm_acc` when `blas=False`)
   with 2D mask-tile pruning and zero atomics."""
   plan = s.monoidal_tile
   if plan is None or plan.kind != "flash_monoid_bwd" or "_cpu_tiled" not in plan.aux_exprs:
@@ -5452,9 +5452,9 @@ def _lower_cpu_tiled_flash_bwd(lp: Loops, s: ir.IndexTile, owner: Scope) -> bool
 
 
 def _lower_cpu_tiled_pairwise_gemm(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope) -> bool:
-  """Lower a CPU ``pairwise_gemm`` :class:`~parakeet.syntax.ir.IndexTile` using chunk-hoisted
-  O(1) scratch buffers and single-threaded ``@gemm_acc`` / ``@micro_gemm_acc`` tiles (with exact
-  ``sqdist`` refinement) feeding the tile's arbitrary associative row fold."""
+  """Lower a CPU `pairwise_gemm` `IndexTile` using chunk-hoisted
+  O(1) scratch buffers and single-threaded `@gemm_acc` / `@micro_gemm_acc` tiles (with exact
+  `sqdist` refinement) feeding the tile's arbitrary associative row fold."""
   plan = s.monoidal_tile
   if plan is None or plan.kind != "pairwise_gemm" or "_cpu_tiled" not in plan.aux_exprs:
     return False
@@ -5738,8 +5738,8 @@ def _lower_cpu_tiled_pairwise_gemm(lp: Loops, s: ir.IndexTile, defs: dict[int, E
 
 
 def lower_tile(lp: Loops, s: ir.IndexTile, defs: dict[int, Expr], owner: Scope, target=None) -> None:
-  """Lower an N-dimensional :class:`~parakeet.syntax.ir.IndexTile` at any level
-  (``"cache"``, ``"shared"``, or ``"register"``)."""
+  """Lower an N-dimensional `IndexTile` at any level
+  (`"cache"`, `"shared"`, or `"register"`)."""
   if (target is None or not target.is_gpu) and (
     _lower_cpu_blas_monoid_lse(lp, s, defs, owner)
     or _lower_cpu_blas_cce_bwd(lp, s, owner)
@@ -5846,19 +5846,19 @@ PRIVATIZE_MIN_OPS_PER_BIN = 4  # require total >= nchunks * dsize * MIN_OPS_PER_
 
 
 def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
-  """Lower an :class:`~parakeet.syntax.ir.IndexScatter` (``ReduceByIndex``).
+  """Lower an `IndexScatter` (`ReduceByIndex`).
 
-  Supports both primitive hardware-accelerated ops (``add``, ``min``, ``max``,
-  ``mul``, bitwise ops) and arbitrary user-defined :class:`~parakeet.syntax.ir.Fold`
-  combiners (``op="fold"``). Associativity and commutativity come from general IR
-  analysis (:func:`~parakeet.transforms.algebraic_properties.analyze_combiner_ir`).
+  Supports both primitive hardware-accelerated ops (`add`, `min`, `max`,
+  `mul`, bitwise ops) and arbitrary user-defined `Fold`
+  combiners (`op="fold"`). Associativity and commutativity come from general IR
+  analysis (`analyze_combiner_ir`).
 
   On CUDA targets, associative & commutative scatters lower directly to a single
-  parallel loop using hardware atomics or lock-free ``atomicCAS`` loops (including
-  custom scalar ``Fold`` combiners) with zero scratch memory. On CPU targets,
+  parallel loop using hardware atomics or lock-free `atomicCAS` loops (including
+  custom scalar `Fold` combiners) with zero scratch memory. On CPU targets,
   associative & commutative scatters with a proven identity lower to
   thread-privatized parallel merge. Non-associative, non-commutative, or
-  order-dependent ``assign`` updates execute deterministically in index order."""
+  order-dependent `assign` updates execute deterministically in index order."""
   shape = tuple(lp.tmp(d, "sn") for d in s.shape)
   total = lp.tmp(iprod(shape), "total")
 
@@ -6319,8 +6319,8 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
   par = []
   sub = lp.sub(par)
   # When scattering multiple distinct channels of the same dtype to the same target index,
-  # pack per-thread private copies in interleaved AoS layout ``priv[(chunk * dsize + pos) * K + k]``
-  # so all K channel updates at ``pos`` touch a single cache line instead of K independent misses.
+  # pack per-thread private copies in interleaved AoS layout `priv[(chunk * dsize + pos) * K + k]`
+  # so all K channel updates at `pos` touch a single cache line instead of K independent misses.
   n_upd = len(unique_dests)
   use_aos = (
     not has_custom_targets
@@ -6642,7 +6642,7 @@ def _decompose_affine_index(
   facts,
   inner_uids: set[int],
 ) -> tuple[Expr, tuple[Expr, ...]] | None:
-  """Decompose index-width affine expression ``idx`` into ``(base, strides)`` over ``axes``."""
+  """Decompose index-width affine expression `idx` into `(base, strides)` over `axes`."""
   inlined = _inline_index_expr(idx, facts.defs, inner_uids)
   if inlined is None:
     return None
@@ -6677,9 +6677,9 @@ def _decompose_affine_index(
 
 
 def _leading_dim_guard(rows: Expr, cols: Expr, ld: Expr, facts) -> tuple[bool, Expr | None]:
-  """Verify leading dimension ``ld`` satisfies BLAS precondition ``rows <= 1 or ld >= max(cols, 1)``.
+  """Verify leading dimension `ld` satisfies BLAS precondition `rows <= 1 or ld >= max(cols, 1)`.
 
-  Returns ``(possible, runtime_guard)`` where ``runtime_guard is None`` means statically proven.
+  Returns `(possible, runtime_guard)` where `runtime_guard is None` means statically proven.
   """
   if facts.same_expr(rows, ONE) or facts.same_expr(ld, cols):
     return True, None
@@ -6725,7 +6725,7 @@ def _match_gemm_from_parts(
   parallel: bool,
   blas_ctx: _BlasCtx,
 ) -> _GemmSpec | None:
-  """Match a dense float32/float64 ``(+, *)`` contraction (1D matvec, 2D GEMM,
+  """Match a dense float32/float64 `(+, *)` contraction (1D matvec, 2D GEMM,
   or batched 3D+ GEMM) with optional pure epilogue for CPU BLAS dispatch."""
   if elt.name not in ("float32", "float64") or not out_shape:
     return None
@@ -7041,7 +7041,7 @@ def _match_gemm_index_map(s: ir.IndexMap, blas_ctx: _BlasCtx) -> _GemmSpec | Non
 
 
 def _unwrap_cache_tile_map(s: ir.IndexTile) -> ir.IndexMap | None:
-  """Reconstruct the original ``IndexMap`` wrapped by ``tiling.tiled``."""
+  """Reconstruct the original `IndexMap` wrapped by `tiling.tiled`."""
   if s.level != "cache" or s.stages or s.monoidal_tile is not None:
     return None
   c_body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
@@ -7176,8 +7176,8 @@ def _unwrap_cache_tile_map(s: ir.IndexTile) -> ir.IndexMap | None:
 
 
 def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx) -> tuple[_GemmSpec, Var] | None:
-  """Recognize an ``If(total > 0, ...)`` emitted by ``tiling.interchanged`` for a
-  strided-k matrix product (such as ``A.T @ B``) so CPU BLAS still dispatches it."""
+  """Recognize an `If(total > 0, ...)` emitted by `tiling.interchanged` for a
+  strided-k matrix product (such as `A.T @ B`) so CPU BLAS still dispatches it."""
   if s.orelse or not (isinstance(s.cond, ir.Prim) and s.cond.op == "gt" and len(s.cond.args) == 2):
     return None
   total_e, rhs_zero = s.cond.args
@@ -7185,7 +7185,7 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
     return None
   work_stmts = s.then
   # 1-D interchanged reductions also emit a split-K parallel branch ahead of the
-  # tile-parallel ``else`` branch:
+  # tile-parallel `else` branch:
   #   [Assign(nchunks, num_chunks), Assign(nchunks_k, num_chunks), If(split_k, ..., else=[Alloc, ParLoop, Release])]
   if (
     len(work_stmts) == 3
@@ -7609,7 +7609,7 @@ def _match_gemm_interchanged_if(s: If, defs: dict[int, Expr], blas_ctx: _BlasCtx
 
 
 def _row_major_batch_strides(shape: tuple[Expr, ...]) -> tuple[Expr, ...]:
-  """Row-major strides for the leading ``len(shape) - 2`` batch axes."""
+  """Row-major strides for the leading `len(shape) - 2` batch axes."""
   if len(shape) <= 2:
     return ()
   strides: list[Expr] = []
@@ -7628,10 +7628,10 @@ def _try_match_gemm_row_pipeline_fusion(
   idx: int,
   blas_ctx: _BlasCtx,
 ) -> tuple[ir.IndexMap, tuple[Expr, ...], list, int, bool] | None:
-  """If a CPU BLAS GEMM with epilogue ``spec`` is immediately followed (modulo
-  hoistable pure scalar/Alloc/Comment stmts) by a row-pipeline ``IndexMap(S)``
-  consuming its output strictly row-locally along ``K``, fuse the epilogue as a
-  leading row-slice ``IndexMap(K)`` inside the row pipeline to keep each row in L1."""
+  """If a CPU BLAS GEMM with epilogue `spec` is immediately followed (modulo
+  hoistable pure scalar/Alloc/Comment stmts) by a row-pipeline `IndexMap(S)`
+  consuming its output strictly row-locally along `K`, fuse the epilogue as a
+  leading row-slice `IndexMap(K)` inside the row pipeline to keep each row in L1."""
   if spec.pure_out is not None or not spec.parallel:
     return None
   if any(
@@ -7736,7 +7736,7 @@ def _try_match_gemm_row_pipeline_fusion(
 
 
 def _emit_cpu_blas_gemm(lp: Loops, spec: _GemmSpec, blas_ctx: _BlasCtx, fallback_fn, fused_rp=None) -> None:
-  """Emit CPU BLAS ``RtCall("gemm", ...)`` (plus optional vectorized epilogue and
+  """Emit CPU BLAS `RtCall("gemm", ...)` (plus optional vectorized epilogue and
   optional runtime stride guard with loop fallback)."""
   dbl = Const(1 if spec.elt.name == "float64" else 0, I)
   ta_c = Const(spec.ta, I)
@@ -8126,7 +8126,7 @@ def lower_block(
   blas_ctx: _BlasCtx | None = None,
   in_seq_loop: bool = False,
 ) -> list:
-  """``owner`` is the scope whose release covers buffers allocated in ``block``."""
+  """`owner` is the scope whose release covers buffers allocated in `block`."""
   out: list = []
   blas_active = blas_ctx is not None and blas_ctx.enabled and not blas_ctx.in_parallel
   par_ctx = blas_ctx.parallel_child() if blas_ctx is not None else None
@@ -8378,11 +8378,11 @@ def _count_var_in_stmts(stmts: list, uid: int) -> int:
 
 
 def sink_gpu_scalar_loads(fn: ir.Function, target=None) -> None:
-  """Move host scalar loads ``v = buf[idx]`` into consuming GPU ``ParLoop``s when
-  every use of ``v`` is inside those loops and ``buf`` is not mutated in between.
+  """Move host scalar loads `v = buf[idx]` into consuming GPU `ParLoop`s when
+  every use of `v` is inside those loops and `buf` is not mutated in between.
 
   Prevents unnecessary host-side buffer downloads for scalars like
-  ``g_tot = g_left[nbins - 1]`` or ``x - x[-1]``."""
+  `g_tot = g_left[nbins - 1]` or `x - x[-1]`."""
   from .analysis import BufferInfo
 
   # Fast-skip when no block has both a host scalar Load and a plain (non-coop) ParLoop.
@@ -8562,10 +8562,10 @@ def _emit_mask_tile_cls_stmts(
   use_warp_reduce: bool = True,
 ) -> tuple[list[ir.Stmt], Var, Var, Var]:
   """Build statements that classify every 32x32 sub-tile of a 2D boolean mask into a
-  2-bit bitwise-OR monoid table (``int32_t``): bit 0 = has_true, bit 1 = has_false.
+  2-bit bitwise-OR monoid table (`int32_t`): bit 0 = has_true, bit 1 = has_false.
   Values: 0=empty, 1=ALL_TRUE, 2=ALL_FALSE, 3=MIXED.
 
-  On CUDA/Metal, attaches a 1-warp-per-tile :class:`WarpRowReducePlan` (32 coalesced
+  On CUDA/Metal, attaches a 1-warp-per-tile `WarpRowReducePlan` (32 coalesced
   lanes per 32x32 tile, Direct PTX compatible) while keeping the scalar fallback body."""
   c31 = Const(31, I)
   c32 = Const(32, I)
@@ -8703,12 +8703,12 @@ def _emit_mask_tile_cls_stmts(
 
 def attach_mask_tile_cls(fn: ir.Function, target=None) -> bool:
   """Precompute and reuse compact 32x32 2-bit tile-classification tables for 2D
-  batch-invariant boolean masks used by GPU ``flash_monoid`` / ``flash_monoid_bwd``
+  batch-invariant boolean masks used by GPU `flash_monoid` / `flash_monoid_bwd`
   kernels, enabling zero-load skips of all-false tiles and branchless inner loops
   on all-true tiles for arbitrary user-supplied 2D masks.
 
-  When ``fn`` has outlined subfunctions (``fn.subfunctions``), read-only parameter
-  masks used inside subfunctions are hoisted to ``fn`` and passed as extra
+  When `fn` has outlined subfunctions (`fn.subfunctions`), read-only parameter
+  masks used inside subfunctions are hoisted to `fn` and passed as extra
   parameters so all repeated layers share a single precomputed table."""
   from .analysis import BufferInfo
 
@@ -8716,8 +8716,8 @@ def attach_mask_tile_cls(fn: ir.Function, target=None) -> bool:
   changed = False
 
   def _find_eligible_plans(stmt: ir.Stmt) -> list[ir.MonoidalTilePlan]:
-    """Return eligible MonoidalTilePlans owned directly by ``stmt`` (either a
-    ``ParLoop`` or a single-branch tile guard ``If(total_tiles > 0, [..., ParLoop], [])``)."""
+    """Return eligible MonoidalTilePlans owned directly by `stmt` (either a
+    `ParLoop` or a single-branch tile guard `If(total_tiles > 0, [..., ParLoop], [])`)."""
     cands: list[ParLoop] = []
     if isinstance(stmt, ParLoop):
       cands.append(stmt)
@@ -9022,7 +9022,7 @@ def lower(
   fast_math: bool = False,
   ctx=None,
 ) -> None:
-  """Replace every operator statement of ``fn`` by loops (and CPU BLAS GEMM when enabled)."""
+  """Replace every operator statement of `fn` by loops (and CPU BLAS GEMM when enabled)."""
   from .scalar_finalization import plan_scalar_results, promote_gpu_loop_scalars
 
   if target is not None and target.kind == "cuda":

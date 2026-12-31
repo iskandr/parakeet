@@ -23,10 +23,10 @@ from .analysis import IndexFacts, is_pure_expr
 class OutlineSummary:
   """Pre-lowering interprocedural summary of an outlined sub-function.
 
-  Captured immediately when ``outline_repeated_blocks`` builds ``sub_fn`` (before
-  middle-end passes lower ``sub_fn.body``) so ``IndexFacts`` and ``BufferInfo``
+  Captured immediately when `outline_repeated_blocks` builds `sub_fn` (before
+  middle-end passes lower `sub_fn.body`) so `IndexFacts` and `BufferInfo`
   in the caller preserve scalar definitions, checked shape equalities, and
-  read-only buffer param facts across ``CallSub`` boundaries.
+  read-only buffer param facts across `CallSub` boundaries.
   """
 
   out_exprs: tuple[ir.Expr | None, ...]
@@ -103,7 +103,7 @@ def _is_heavy(s: ir.Stmt) -> bool:
 
 
 def _slice_safe(stmts: list[ir.Stmt]) -> bool:
-  """True if ``stmts`` has no top-level control-flow escapes or external refcount ops."""
+  """True if `stmts` has no top-level control-flow escapes or external refcount ops."""
   local_allocs: set[int] = set()
   for s in stmts:
     if isinstance(s, (ir.Break, ir.Continue, ir.CallSub, ir.Incref, ir.ReleaseScope)):
@@ -178,7 +178,7 @@ def _mark_expr_vars(e: ir.Expr, idx: int, last_use: dict[int, int], last_non_inc
 
 
 def _compute_liveness(fn: ir.Function) -> tuple[dict[int, int], dict[int, int], dict[int, int]]:
-  """Single O(N) pass returning ``(last_use, last_non_incref_use, first_def)``."""
+  """Single O(N) pass returning `(last_use, last_non_incref_use, first_def)`."""
   last_use: dict[int, int] = {}
   last_non_incref: dict[int, int] = {}
   first_def: dict[int, int] = {}
@@ -249,7 +249,7 @@ def _compute_liveness(fn: ir.Function) -> tuple[dict[int, int], dict[int, int], 
 
 
 def _compute_last_uses(fn: ir.Function) -> tuple[dict[int, int], dict[int, int]]:
-  """Single O(N) pass returning ``(last_use, last_non_incref_use)``."""
+  """Single O(N) pass returning `(last_use, last_non_incref_use)`."""
   lu, lni, _ = _compute_liveness(fn)
   return lu, lni
 
@@ -272,7 +272,7 @@ def _slice_live_io(
   last_use: dict[int, int] | None = None,
   first_def: dict[int, int] | None = None,
 ) -> tuple[list[ir.Var], list[ir.Var], set[int], dict[int, ir.Var]] | None:
-  """Compute ``(escaping_vars, local_owned_vars, defined_uids, var_by_uid)`` for ``fn.body[start:end]`` in O(slice_len)."""
+  """Compute `(escaping_vars, local_owned_vars, defined_uids, var_by_uid)` for `fn.body[start:end]` in O(slice_len)."""
   stmts = fn.body[start:end]
   if not _slice_safe(stmts):
     return None
@@ -293,7 +293,7 @@ def _slice_live_io(
     if isinstance(s, ir.Assign) and isinstance(s.var.type, BufType) and isinstance(s.value, ir.Var):
       buf_aliases[s.var.uid].add(s.value.uid)
 
-  # Reject non-SSA slices that reassign a variable already defined before ``start`` (or in fn.params).
+  # Reject non-SSA slices that reassign a variable already defined before `start` (or in fn.params).
   # Treating such a variable as a local would leave reads before the reassignment uninitialized.
   if any(first_def.get(u, start) < start for u in defined_by_uid):
     return None
@@ -315,7 +315,7 @@ def _slice_live_io(
             top_defs.append(sub.var)
 
   # O(slice_len) live-out query using precomputed last_use table
-  # Reject if any variable defined strictly inside a nested operator is read after ``end``
+  # Reject if any variable defined strictly inside a nested operator is read after `end`
   if any(u not in top_def_uids and last_use.get(u, -1) >= end for u in defined_by_uid):
     return None
 
@@ -343,7 +343,7 @@ def _canonical_slice(
   escaping: list[ir.Var],
   local_owned: list[ir.Var],
 ) -> tuple[tuple, list[ir.Var]] | None:
-  """Return ``(canonical_key, free_vars)`` up to alpha-renaming of locals and free vars."""
+  """Return `(canonical_key, free_vars)` up to alpha-renaming of locals and free vars."""
   free: list[ir.Var] = []
   free_idx: dict[int, int] = {}
   local_idx: dict[int, int] = {}
@@ -623,7 +623,7 @@ def _stmt_written_bufs(
   s: ir.Stmt,
   cache: dict[int, tuple[ir.Stmt, tuple[frozenset[int], bool]]] | None = None,
 ) -> tuple[frozenset[int], bool]:
-  """Return ``(written_buf_uids, has_reduction)`` for a top-level operator statement."""
+  """Return `(written_buf_uids, has_reduction)` for a top-level operator statement."""
   if cache is not None:
     hit = cache.get(id(s))
     if hit is not None and hit[0] is s:
@@ -649,7 +649,7 @@ def _stmt_read_bufs(
   s: ir.Stmt,
   cache: dict[int, tuple[ir.Stmt, tuple[frozenset[int], frozenset[str]]]] | None = None,
 ) -> tuple[frozenset[int], frozenset[str]]:
-  """Return ``(read_buf_uids, fold_ops)`` for a top-level operator statement."""
+  """Return `(read_buf_uids, fold_ops)` for a top-level operator statement."""
   if cache is not None:
     hit = cache.get(id(s))
     if hit is not None and hit[0] is s:
@@ -679,7 +679,7 @@ def _cut_penalty(
   write_cache: dict[int, tuple[ir.Stmt, tuple[frozenset[int], bool]]] | None = None,
   read_cache: dict[int, tuple[ir.Stmt, tuple[frozenset[int], frozenset[str]]]] | None = None,
 ) -> int:
-  """Score how cleanly ``cut`` respects producer->consumer fusion boundaries (0 = ideal)."""
+  """Score how cleanly `cut` respects producer->consumer fusion boundaries (0 = ideal)."""
   n = len(stmts)
   penalty = 0
   # Strongly avoid splitting an Alloc just before its writing operator
@@ -693,7 +693,7 @@ def _cut_penalty(
         if pre_allocs & w_after:
           penalty += 200
 
-  # Penalize severing a local temporary buffer produced just before ``cut`` and consumed right after ``cut``
+  # Penalize severing a local temporary buffer produced just before `cut` and consumed right after `cut`
   win_lo = max(0, cut - 24)
   win_hi = min(next_end, cut + 24)
   pre_writes: dict[int, bool] = {}  # buf_uid -> is_contraction
@@ -725,7 +725,7 @@ def _cut_penalty(
         # Even when saved for backward, avoid cutting between Q/K/V projections and Attention!
         penalty += 40
   # Penalize severing sibling contractions that share an input buffer (e.g. Q vs K/V reading ln1)
-  # across ``cut``, which breaks horizontal shared-factor GEMM fusion!
+  # across `cut`, which breaks horizontal shared-factor GEMM fusion!
   pre_red_inputs: set[int] = set()
   for i in range(win_lo, cut):
     if _is_heavy(stmts[i]):
@@ -755,9 +755,9 @@ def _severs_monoid_chain(
   write_cache: dict[int, tuple[ir.Stmt, tuple[frozenset[int], bool]]] | None = None,
   read_cache: dict[int, tuple[ir.Stmt, tuple[frozenset[int], frozenset[str]]]] | None = None,
 ) -> bool:
-  """True if ``start`` or ``end`` cuts between a contraction (e.g. Q@K^T) and its downstream softmax/reduction."""
+  """True if `start` or `end` cuts between a contraction (e.g. Q@K^T) and its downstream softmax/reduction."""
   n = len(stmts)
-  # Check cut at ``start``: contraction before ``start``, max/add reduction inside ``[start:end)``
+  # Check cut at `start`: contraction before `start`, max/add reduction inside `[start:end)`
   pre_contraction_bufs: set[int] = set()
   for i in range(max(0, start - 20), start):
     if isinstance(stmts[i], ir.IndexMap):
@@ -770,7 +770,7 @@ def _severs_monoid_chain(
         rs, fold_ops = _stmt_read_bufs(stmts[j], read_cache)
         if (fold_ops & {"max", "add"}) and any(b in pre_contraction_bufs and last_use.get(b, n) < end for b in rs):
           return True
-  # Check cut at ``end``: contraction inside ``[start:end)``, max/add reduction after ``end``
+  # Check cut at `end`: contraction inside `[start:end)`, max/add reduction after `end`
   in_contraction_bufs: set[int] = set()
   for i in range(max(start, end - 20), end):
     if isinstance(stmts[i], ir.IndexMap):
@@ -846,7 +846,7 @@ def _expand_positions(
   n: int,
   max_drops: int = 2,
 ) -> list[list[tuple[int, int]]]:
-  """Expand ``positions`` left and right; also try dropping minority outlier positions when expansion stalls."""
+  """Expand `positions` left and right; also try dropping minority outlier positions when expansion stalls."""
   results: list[list[tuple[int, int]]] = []
   seen_pos: set[tuple[int, ...]] = set()
 
@@ -1026,7 +1026,7 @@ def _find_candidate_span_groups(
 
 
 def _build_outline_summary(sub_fn: ir.Function) -> OutlineSummary:
-  """Compute the immutable pre-lowering summary for ``sub_fn``."""
+  """Compute the immutable pre-lowering summary for `sub_fn`."""
   param_idx_by_uid = {p.uid: i for i, p in enumerate(sub_fn.params) if isinstance(p, ir.Var)}
   counts: dict[int, int] = {}
   values: dict[int, ir.Expr] = {}
@@ -1137,7 +1137,7 @@ def _build_outline_summary(sub_fn: ir.Function) -> OutlineSummary:
 
 
 def _reparent_sub_scopes(sub_body: list[ir.Stmt], cloner: clone.Cloner, old_root: ir.Scope, new_root: ir.Scope) -> None:
-  """Re-parent ALL nested scopes & home pointers recursively so nothing points back to ``old_root``."""
+  """Re-parent ALL nested scopes & home pointers recursively so nothing points back to `old_root`."""
   scope_map: dict[int, ir.Scope] = dict(cloner.scopes)
   scope_map[id(old_root)] = new_root
   cloned_scopes: list[ir.Scope] = []
@@ -1182,11 +1182,11 @@ def _reparent_sub_scopes(sub_body: list[ir.Stmt], cloner: clone.Cloner, old_root
 
 
 def prune_dead_subfunction_results(fn: ir.Function) -> bool:
-  """Drop ``CallSub`` result slots that are dead across every call site in ``fn``.
+  """Drop `CallSub` result slots that are dead across every call site in `fn`.
 
   Modular AD differentiates a repeated layer subfunction once in isolation, which
   can emit cotangent outputs for non-differentiated inputs (such as scalar attributes
-  like ``LayerNorm.eps``) whose caller outputs are discarded. Pruning universally dead
+  like `LayerNorm.eps`) whose caller outputs are discarded. Pruning universally dead
   result slots before subfunction optimization lets each callee's own DCE eliminate
   dead reductions, temporary allocations, and GPU-to-CPU partial syncs.
   """
@@ -1346,7 +1346,7 @@ def _optimize_subfunction_params(fn: ir.Function) -> None:
 
   Runs AFTER all outlining rounds finish (in earliest-call-site order) so dropping
   redundant args in a backward subfunction never perturbs forward-layer liveness during
-  outlining, while forward ``_outline_summary`` facts propagate cleanly into backward
+  outlining, while forward `_outline_summary` facts propagate cleanly into backward
   subfunctions.
   """
   if not fn.subfunctions:
@@ -1508,9 +1508,9 @@ def _optimize_subfunction_params(fn: ir.Function) -> None:
         fn.body[site_idx] = ir.CallSub(sub_idx, tuple(c.args[i] for i in keep_indices), c.outs, c.slot_base)
       calls = [fn.body[i] for i in sites]
 
-    # Propagate derived scalar parameter definitions (e.g. ``dim = B * T``, ``stride = T * C``,
-    # ``head_dim = C // H``) and product-guarded parameter equalities (e.g. ``(B*T) * wq_n1 == (B*T) * C``)
-    # that hold across all call sites so fusion & shared-factor passes inside ``sub_fn`` match un-outlined IR.
+    # Propagate derived scalar parameter definitions (e.g. `dim = B * T`, `stride = T * C`,
+    # `head_dim = C // H`) and product-guarded parameter equalities (e.g. `(B*T) * wq_n1 == (B*T) * C`)
+    # that hold across all call sites so fusion & shared-factor passes inside `sub_fn` match un-outlined IR.
     int_param_indices = [
       i
       for i, p in enumerate(sub_fn.params)
@@ -1576,8 +1576,8 @@ def _optimize_subfunction_params(fn: ir.Function) -> None:
       if param_defs:
         sub_fn._param_defs = param_defs  # type: ignore[attr-defined]
 
-      # Check product-guarded parameter equalities ``d * p_a == d * p_b`` (e.g. reshape Checks
-      # ``(B*T) * wq_n1 == (B*T) * C``) across all call sites.
+      # Check product-guarded parameter equalities `d * p_a == d * p_b` (e.g. reshape Checks
+      # `(B*T) * wq_n1 == (B*T) * C`) across all call sites.
       base_indices = [i for i in int_param_indices if i not in set(derived_indices)]
       param_eqs: list[tuple[ir.Expr, ir.Expr]] = []
       if derived_indices and len(base_indices) >= 2:
@@ -1588,7 +1588,7 @@ def _optimize_subfunction_params(fn: ir.Function) -> None:
           assert isinstance(dp, ir.Var)
           if dp.type.kind not in "iu":
             continue
-          # Group base params whose product with ``d_idx`` is proven equal across all calls
+          # Group base params whose product with `d_idx` is proven equal across all calls
           rep_by_base: dict[int, int] = {}
           for pos_a, ia in enumerate(base_indices):
             if ia in rep_by_base:
@@ -1613,8 +1613,8 @@ def _optimize_subfunction_params(fn: ir.Function) -> None:
               ):
                 rep_by_base[ib] = ia
                 param_eqs.append((ops.imul(dp, pa), ops.imul(dp, pb)))
-      # Also propagate exact-divisibility equalities ``d * p_num == d * (p_den * p_q)``
-      # when ``p_q = floordiv(p_num, p_den)`` (e.g. ``(B*T) * C == (B*T) * (H * head_dim)``).
+      # Also propagate exact-divisibility equalities `d * p_num == d * (p_den * p_q)`
+      # when `p_q = floordiv(p_num, p_den)` (e.g. `(B*T) * C == (B*T) * (H * head_dim)`).
       if param_defs and derived_indices:
         from ..syntax import ops
 
@@ -1670,15 +1670,15 @@ def _optimize_subfunction_params(fn: ir.Function) -> None:
 
 
 def _sink_exported_increfs(fn: ir.Function) -> bool:
-  """Sink top-level ``Incref(buf)`` statements for returned/unreleased buffers to the end
-  of ``fn.body`` (right before any trailing ``ReleaseScope``).
+  """Sink top-level `Incref(buf)` statements for returned/unreleased buffers to the end
+  of `fn.body` (right before any trailing `ReleaseScope`).
 
-  Tree-mapped updates (e.g. ``par.tree_map`` AdamW leaf updates) emit an ``Incref``
-  immediately after each leaf's ``IndexMap`` when returning from the leaf callable.
-  Those interleaved ``Incref``s fragment identical layer-level update blocks into tiny
-  3-4 statement pieces; sinking provably unreleased exported-result ``Incref``s exposes
-  the full repeated layer structure to ``outline_repeated_blocks`` without changing
-  refcount semantics (and avoids leaking returned buffers if a later ``Check`` fails).
+  Tree-mapped updates (e.g. `par.tree_map` AdamW leaf updates) emit an `Incref`
+  immediately after each leaf's `IndexMap` when returning from the leaf callable.
+  Those interleaved `Incref`s fragment identical layer-level update blocks into tiny
+  3-4 statement pieces; sinking provably unreleased exported-result `Incref`s exposes
+  the full repeated layer structure to `outline_repeated_blocks` without changing
+  refcount semantics (and avoids leaking returned buffers if a later `Check` fails).
   """
   body = fn.body
   if not any(isinstance(s, ir.Incref) for s in body):
@@ -1753,7 +1753,7 @@ def _sink_exported_increfs(fn: ir.Function) -> bool:
 
 
 def outline_repeated_blocks(fn: ir.Function, max_rounds: int = 8) -> bool:
-  """Outline homogeneous repeated top-level blocks into ``fn.subfunctions``.
+  """Outline homogeneous repeated top-level blocks into `fn.subfunctions`.
 
   Returns True if at least one repeated block was outlined.
   """

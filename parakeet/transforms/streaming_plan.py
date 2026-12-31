@@ -1,28 +1,28 @@
 """Data-parallel streaming analysis, predicate pushdown, and StreamPlan execution (#765).
 
-Classifies arbitrary ``@par.jit`` / IR functions operating over a
-:class:`~parakeet.transforms.algebraic_graph.StreamedAxis` purely from
-Parakeet's general :class:`~parakeet.transforms.algebraic_graph.AlgebraicGraph`
-and inferred :class:`~parakeet.transforms.algebraic_properties.CoupledGroupLaw`
+Classifies arbitrary `@par.jit` / IR functions operating over a
+`StreamedAxis` purely from
+Parakeet's general `AlgebraicGraph`
+and inferred `CoupledGroupLaw`
 witness lattice (never a fixed aggregation allowlist), decomposing streaming
-programs into ``(init, update_chunk, merge_states, finalize)`` plans:
+programs into `(init, update_chunk, merge_states, finalize)` plans:
 
-* **Chunk-local streaming** (``Map`` / ``Expand`` / ``Filter`` / inner-axis
-  ``Reduce`` & ``Recur``): ``O(chunk)`` RAM/VRAM.
-* **Associative monoid reductions, folds & scatters** (``Reduce`` / ``Scatter``
-  eliminating the streamed axis with ``Assoc`` / ``CommAssoc`` / ``CommAssocIdemp`` /
-  ``RescaledMonoid`` / ``WitnessedMonoid`` / ``Semiring``): ``O(1)`` GPU-resident
-  state (or VRAM-watermarked spillable ``GroupMap`` for dynamic-key grouped aggregations).
-* **Associative prefix scans** (``Recur`` with causal streamed axis and associative
-  combiner): GPU-resident running carry ``carry <- carry (+) chunk_scan(chunk_c)``.
+* **Chunk-local streaming** (`Map` / `Expand` / `Filter` / inner-axis
+  `Reduce` & `Recur`): `O(chunk)` RAM/VRAM.
+* **Associative monoid reductions, folds & scatters** (`Reduce` / `Scatter`
+  eliminating the streamed axis with `Assoc` / `CommAssoc` / `CommAssocIdemp` /
+  `RescaledMonoid` / `WitnessedMonoid` / `Semiring`): `O(1)` GPU-resident
+  state (or VRAM-watermarked spillable `GroupMap` for dynamic-key grouped aggregations).
+* **Associative prefix scans** (`Recur` with causal streamed axis and associative
+  combiner): GPU-resident running carry `carry <- carry (+) chunk_scan(chunk_c)`.
 * **Multi-pass vs. non-streamable static checks**: detects 2-pass statistics-then-map
-  queries (e.g. z-score) requiring ``source.rewind()`` (raising
-  :class:`NonRewindableStreamError` on one-shot pipes) and statically diagnoses
-  globally blocking ops (e.g. global ``sort``, cross-chunk gather, reversed/strided/shifted
-  views, or fixed-row scalar loads) via :class:`NonStreamableError`.
+  queries (e.g. z-score) requiring `source.rewind()` (raising
+  `NonRewindableStreamError` on one-shot pipes) and statically diagnoses
+  globally blocking ops (e.g. global `sort`, cross-chunk gather, reversed/strided/shifted
+  views, or fixed-row scalar loads) via `NonStreamableError`.
 * **Unified column projection & conservative row-group predicate pushdown**:
-  uses :mod:`parakeet.transforms.live_fields` to skip unread Parquet/Arrow columns
-  and extracts conservative min/max :class:`PredicateClause` filters proven
+  uses `parakeet.transforms.live_fields` to skip unread Parquet/Arrow columns
+  and extracts conservative min/max `PredicateClause` filters proven
   necessary for every observable output and effect.
 """
 
@@ -64,7 +64,7 @@ StreamMode = Literal[
 
 
 class NonStreamableError(ValueError):
-  """Raised statically when an operation cannot stream over a :class:`StreamedAxis`."""
+  """Raised statically when an operation cannot stream over a `StreamedAxis`."""
 
   def __init__(self, message: str, *, blocking_ops: Sequence[str] = ()) -> None:
     super().__init__(message)
@@ -85,8 +85,8 @@ class PredicateClause:
   """Conservative row-group min/max pruning predicate extracted from entry filter IR.
 
   Always evaluated conservatively against Parquet/Arrow row-group statistics:
-  ``may_match_stats(min_val, max_val)`` returns ``False`` ONLY when it is
-  mathematically impossible for any row in ``[min_val, max_val]`` to satisfy
+  `may_match_stats(min_val, max_val)` returns `False` ONLY when it is
+  mathematically impossible for any row in `[min_val, max_val]` to satisfy
   the clause.  The exact full predicate still executes inside the compiled kernel.
   """
 
@@ -101,11 +101,11 @@ class PredicateClause:
     *,
     has_nan: bool | None = None,
   ) -> bool:
-    """Return ``False`` only if a row group with ``[min_val, max_val]`` cannot match.
+    """Return `False` only if a row group with `[min_val, max_val]` cannot match.
 
-    For floating-point inequality (``op == "ne"``), a NaN element always
-    satisfies ``x != v``, so the group is pruned only when ``has_nan is False``
-    (or exact integer bounds prove no NaNs are possible when ``has_nan is None``).
+    For floating-point inequality (`op == "ne"`), a NaN element always
+    satisfies `x != v`, so the group is pruned only when `has_nan is False`
+    (or exact integer bounds prove no NaNs are possible when `has_nan is None`).
     """
     if min_val is None or max_val is None:
       return True
@@ -137,7 +137,7 @@ class PredicateClause:
 
 @dataclass(frozen=True)
 class StreamStageSpec:
-  """One decomposed streaming operator stage in a :class:`StreamPlan`."""
+  """One decomposed streaming operator stage in a `StreamPlan`."""
 
   node_id: str
   kind: Literal["map", "filter", "reduce", "scatter", "scan"]
@@ -150,7 +150,7 @@ class StreamStageSpec:
 
 @dataclass(frozen=True)
 class StreamPassSpec:
-  """One scheduled traversal pass over the :class:`StreamedAxis` (#845)."""
+  """One scheduled traversal pass over the `StreamedAxis` (#845)."""
 
   pass_index: int
   kind: Literal["count", "reduce", "emit"]
@@ -161,7 +161,7 @@ class StreamPassSpec:
 
 @dataclass(frozen=True)
 class StreamPlan:
-  """Analyzed data-parallel streaming plan over a :class:`StreamedAxis`."""
+  """Analyzed data-parallel streaming plan over a `StreamedAxis`."""
 
   mode: StreamMode
   num_passes: int
@@ -187,7 +187,7 @@ class StreamPlan:
 def _witness_label(
   law: CoupledGroupLaw | None, *, semiring: Any = None, fallback_op: str | None = None
 ) -> tuple[str, bool, bool]:
-  """Return ``(witness_name, is_streamable, uses_global_offset)`` from an inferred law."""
+  """Return `(witness_name, is_streamable, uses_global_offset)` from an inferred law."""
   if law is not None:
     if law.kind == "rescaled_monoid" and law.associative:
       return ("RescaledMonoid", True, False)
@@ -208,7 +208,7 @@ def _witness_label(
 
 
 def _extract_param_buf_names(fn: ir.Function, column_names: Sequence[str] | None = None) -> dict[int, str]:
-  """Map each input array buffer UID in ``fn.params`` to its logical column/parameter name."""
+  """Map each input array buffer UID in `fn.params` to its logical column/parameter name."""
   buf_to_col: dict[int, str] = {}
   arr_idx = 0
   for p in fn.params:
@@ -223,7 +223,7 @@ def _extract_param_buf_names(fn: ir.Function, column_names: Sequence[str] | None
 
 
 def _compute_live_columns(fn: ir.Function, buf_to_col: dict[int, str]) -> tuple[str, ...]:
-  """Compute live input columns via unified inter-procedural ``LiveFields`` plus metadata references."""
+  """Compute live input columns via unified inter-procedural `LiveFields` plus metadata references."""
   info = analyze_live_fields(fn)
   used_uids: set[int] = set()
   for st in ir.walk_stmts(fn.body):
@@ -284,8 +284,8 @@ _LOSSLESS_FLOAT_WIDEN: frozenset[tuple[str, str]] = frozenset(
 
 
 def _is_lossless_order_preserving_cast(src_type: Any, dst_type: Any) -> bool:
-  """Return True iff casting ``src_type -> dst_type`` is strictly lossless and order-preserving
-  over the entire domain of ``src_type``."""
+  """Return True iff casting `src_type -> dst_type` is strictly lossless and order-preserving
+  over the entire domain of `src_type`."""
   if not isinstance(src_type, ScalarType) or not isinstance(dst_type, ScalarType):
     return False
   s = src_type.strong
@@ -347,7 +347,7 @@ def _meet_guards(
   a: frozenset[PredicateClause] | None,
   b: frozenset[PredicateClause] | None,
 ) -> frozenset[PredicateClause] | None:
-  """Lattice meet over row-group guards (``None`` = independent of stream; ``frozenset`` = required clauses)."""
+  """Lattice meet over row-group guards (`None` = independent of stream; `frozenset` = required clauses)."""
   if a is None:
     return b
   if b is None:
@@ -360,10 +360,10 @@ def _extract_predicate_clauses(
   buf_to_col: dict[int, str],
   streamed_buf_uids: set[int] | None = None,
 ) -> tuple[PredicateClause, ...]:
-  """Extract conservative ``col <cmp> const`` clauses proven necessary for EVERY observable output and effect.
+  """Extract conservative `col <cmp> const` clauses proven necessary for EVERY observable output and effect.
 
-  Never extracts clauses from conditional value expressions (``IndexMap`` ``select`` /
-  ``np.where``), only propagates comparisons across strictly lossless order-preserving
+  Never extracts clauses from conditional value expressions (`IndexMap` `select` /
+  `np.where`), only propagates comparisons across strictly lossless order-preserving
   casts, and intersects the guard sets across every observable output and effect.
   """
   if streamed_buf_uids is None:
@@ -468,8 +468,8 @@ def _extract_predicate_clauses(
     loop_idx_uids: set[int],
     matching_filter_uids: dict[int, frozenset[PredicateClause]],
   ) -> frozenset[PredicateClause] | None:
-    """If ``index_expr`` addresses axis 0 through a matching ``IndexFilter`` index buffer,
-    return that filter's guard clauses; otherwise ``None``."""
+    """If `index_expr` addresses axis 0 through a matching `IndexFilter` index buffer,
+    return that filter's guard clauses; otherwise `None`."""
     found: list[frozenset[PredicateClause]] = []
 
     def _walk(e: ir.Expr, seen: frozenset[int]) -> None:
@@ -749,7 +749,7 @@ def _extract_predicate_clauses(
 
 
 def _index_stmt_combiner_laws(fn: ir.Function) -> dict[str, list[CoupledGroupLaw | None]]:
-  """Analyze user-defined ``ir.Fold`` / ``ir.ScatterUpdate`` combiners via :func:`analyze_combiner_ir`."""
+  """Analyze user-defined `ir.Fold` / `ir.ScatterUpdate` combiners via `analyze_combiner_ir`."""
   from .algebraic_graph import _analyze_fold_law
 
   by_stmt_kind: dict[str, list[CoupledGroupLaw | None]] = {"reduce": [], "scatter": [], "scan": []}
@@ -1000,7 +1000,7 @@ def _expr_has_nonfilter_load(
   valid_filters: dict[int, tuple[int, _Poly]],
   _seen: frozenset[int] = frozenset(),
 ) -> bool:
-  """Return True if ``expr`` transitively depends on any array ``Load`` other than a valid ``IndexFilter`` index."""
+  """Return True if `expr` transitively depends on any array `Load` other than a valid `IndexFilter` index."""
   if isinstance(expr, ir.Load):
     if isinstance(expr.buf, ir.Var) and expr.buf.uid in valid_filters:
       return _expr_has_nonfilter_load(expr.index, defs, valid_filters, _seen)
@@ -1018,7 +1018,7 @@ def _expr_has_nonfilter_load(
 
 @dataclass(frozen=True)
 class _StreamBufMeta:
-  """Symbolic axis-0 layout metadata for a streamed buffer inside an ``ir.Function``."""
+  """Symbolic axis-0 layout metadata for a streamed buffer inside an `ir.Function`."""
 
   buf_uid: int
   name: str
@@ -1039,9 +1039,9 @@ def _check_streamed_load(
   active_loops: dict[int, _Poly],
   valid_filters: dict[int, tuple[int, _Poly]],
 ) -> tuple[str | None, tuple[Any, ...] | None]:
-  """Verify a ``Load`` into streamed buffer ``meta`` accesses axis 0 locally with unit stride and zero shift.
+  """Verify a `Load` into streamed buffer `meta` accesses axis 0 locally with unit stride and zero shift.
 
-  Returns ``(error_msg_or_None, streamed_coord_atom_or_None)``.
+  Returns `(error_msg_or_None, streamed_coord_atom_or_None)`.
   """
   if _poly_has_opaque_load(idx_poly):
     return f"cross_chunk_gather({buf_name})", None
@@ -1130,7 +1130,7 @@ def _extract_store_stream_meta(
   streamed_extents: set[tuple[tuple[tuple[Any, ...], ...], int]],
   streamed_loop_coords: set[tuple[Any, ...]],
 ) -> _StreamBufMeta | None:
-  """Infer :class:`_StreamBufMeta` for a newly written intermediate buffer if it preserves a streamed axis."""
+  """Infer `_StreamBufMeta` for a newly written intermediate buffer if it preserves a streamed axis."""
   # Check which active loop var corresponds to a streamed coordinate (either original extent or filter nnz)
   cand_coords: list[tuple[tuple[Any, ...], _Poly]] = []
   filter_nnz_keys = {tuple(sorted(_poly_atom(("v", nnz_u)).items())) for nnz_u, _ in valid_filters.values()}
@@ -1177,7 +1177,7 @@ def _extract_store_stream_meta(
 
 
 def _extract_array_unit_flags_from_keys(keys: Any) -> list[tuple[bool, ...]]:
-  """Extract per-ArrayParam unit-dimension flags from ``Specialization.keys`` in leaf order (#847)."""
+  """Extract per-ArrayParam unit-dimension flags from `Specialization.keys` in leaf order (#847)."""
   flags: list[tuple[bool, ...]] = []
 
   def _walk(k: Any) -> None:
@@ -1237,7 +1237,7 @@ def _build_initial_stream_buf_meta(
   callee_meta: dict[int, _StreamBufMeta] | None = None,
   unit_dim_uids: set[int] | None = None,
 ) -> tuple[dict[int, _StreamBufMeta], set[int], set[int]]:
-  """Build initial ``(buf_uid -> _StreamBufMeta, stop_uids, streamed_len_uids)`` for ``fn.params``."""
+  """Build initial `(buf_uid -> _StreamBufMeta, stop_uids, streamed_len_uids)` for `fn.params`."""
   meta: dict[int, _StreamBufMeta] = {}
   stop_uids: set[int] = set()
   streamed_len_uids: set[int] = set()
@@ -1298,9 +1298,9 @@ def _analyze_ir_stream_locality_and_axes(
 ) -> tuple[list[str], dict[int, bool], dict[int, bool], dict[int, _StreamBufMeta]]:
   """Validate all streamed-buffer accesses & views (#778) and detect IR-level streamed-axis elimination/causality (#803).
 
-  Returns ``(blocking_ops, reduce_eliminates_stream, scan_causal_is_stream, final_buf_meta)``.
-  ``reduce_eliminates_stream`` maps ``id(IndexReduce)`` (and output buf/result UIDs) -> bool.
-  ``scan_causal_is_stream`` maps ``id(IndexScan/IndexWavefront)`` (and output buf/result UIDs) -> bool.
+  Returns `(blocking_ops, reduce_eliminates_stream, scan_causal_is_stream, final_buf_meta)`.
+  `reduce_eliminates_stream` maps `id(IndexReduce)` (and output buf/result UIDs) -> bool.
+  `scan_causal_is_stream` maps `id(IndexScan/IndexWavefront)` (and output buf/result UIDs) -> bool.
   """
   blocking: list[str] = []
   # Normalize initial_meta extents with streamed_len_uids (for callee_meta flat-Var params too)
@@ -1598,10 +1598,10 @@ def _is_stream_shape_tautology(
   defs: dict[int, ir.Expr],
   _depth: int = 0,
 ) -> bool:
-  """Return True if ``expr`` is identically True whenever all ``streamed_len_uids`` share one length ``N``.
+  """Return True if `expr` is identically True whenever all `streamed_len_uids` share one length `N`.
 
-  Distinguishes compiler-emitted input broadcast/mask shape-equality checks (e.g. ``x_n0 == y_n0``
-  or ``x_n0 == 0 or x_n0 == y_n0``) from user assertions that constrain the value of ``N`` (#824).
+  Distinguishes compiler-emitted input broadcast/mask shape-equality checks (e.g. `x_n0 == y_n0`
+  or `x_n0 == 0 or x_n0 == y_n0`) from user assertions that constrain the value of `N` (#824).
   """
   if _depth > 16 or not streamed_len_uids:
     return False
@@ -1635,8 +1635,8 @@ def _expr_uses_uids_in_data(
   *,
   filter_out_buf_uids: set[int] | None = None,
 ) -> bool:
-  """Return True if ``expr`` consumes any UID in ``target_uids`` (or loads a filter index buffer) as DATA,
-  ignoring index expressions inside ``Load(other_buf, index)`` buffer addressing (#822, #823)."""
+  """Return True if `expr` consumes any UID in `target_uids` (or loads a filter index buffer) as DATA,
+  ignoring index expressions inside `Load(other_buf, index)` buffer addressing (#822, #823)."""
   if isinstance(expr, ir.Var):
     return expr.uid in target_uids
   if isinstance(expr, ir.Const):
@@ -2291,7 +2291,7 @@ def _detect_two_pass_deps(
 
 
 def _resolve_operator_ir(fn_or_spec: Any) -> ir.Function:
-  """Accept either a pre-lowering ``ir.Function`` or a compiled :class:`Specialization`."""
+  """Accept either a pre-lowering `ir.Function` or a compiled `Specialization`."""
   if isinstance(fn_or_spec, ir.Function):
     return fn_or_spec
   # If passed a Specialization, re-elaborate pre-lowering operator IR when available
@@ -2339,7 +2339,7 @@ def _lift_function_graph(fn: ir.Function, column_names: Sequence[str] | None = N
 
 
 def _map_poly_uids(poly: _Poly, uid_map: dict[int, _Poly]) -> _Poly | None:
-  """Translate a caller polynomial into callee parameter UIDs via ``uid_map``."""
+  """Translate a caller polynomial into callee parameter UIDs via `uid_map`."""
   out: _Poly = {}
   for mon, coeff in poly.items():
     term_p = _poly_const(coeff)
@@ -2363,7 +2363,7 @@ def _build_callee_stream_meta(
   caller_stop_uids: set[int],
   caller_streamed_len_uids: set[int],
 ) -> tuple[dict[int, _StreamBufMeta], list[str]]:
-  """Map caller streamed buffers passed through ``call_stmt.args`` to ``sub_fn.params``."""
+  """Map caller streamed buffers passed through `call_stmt.args` to `sub_fn.params`."""
   callee_meta: dict[int, _StreamBufMeta] = {}
   violations: list[str] = []
 
@@ -2508,8 +2508,8 @@ def _analyze_fn_stream_plan(
   _array_unit_flags: Sequence[tuple[bool, ...]] | None = None,
   _extra_unit_dim_uids: set[int] | None = None,
 ) -> tuple[StreamPlan, tuple[str, ...]]:
-  """Internal stream-plan analyzer returning ``(plan, result_roles)`` where each result role is
-  ``'row_streamed'``, ``'reduced'``, or ``'independent'``."""
+  """Internal stream-plan analyzer returning `(plan, result_roles)` where each result role is
+  `'row_streamed'`, `'reduced'`, or `'independent'`."""
   graph = _lift_function_graph(fn, column_names=column_names)
   buf_to_col = _extract_param_buf_names(fn, column_names=column_names)
   live_cols = _compute_live_columns(fn, buf_to_col)
@@ -2995,11 +2995,11 @@ def analyze_stream_plan(
   raise_on_error: bool = True,
   unit_dim_uids: set[int] | None = None,
 ) -> StreamPlan:
-  """Classify ``fn`` over a :class:`StreamedAxis` into a data-parallel :class:`StreamPlan`.
+  """Classify `fn` over a `StreamedAxis` into a data-parallel `StreamPlan`.
 
   Infers associativity, commutativity, idempotence, rescaled monoids, witnessed
-  ``argmax``/``argmin``, and semirings strictly from :class:`AlgebraicGraph` and
-  :func:`analyze_combiner_ir` (never a hardcoded operator allowlist).
+  `argmax`/`argmin`, and semirings strictly from `AlgebraicGraph` and
+  `analyze_combiner_ir` (never a hardcoded operator allowlist).
   """
   ir_fn = _resolve_operator_ir(fn)
   keys = getattr(fn, "keys", None)
@@ -3024,7 +3024,7 @@ def analyze_stream_plan(
 
 @dataclass(frozen=True)
 class StreamingCombiner:
-  """General user-defined streaming monoid ``(init, update_chunk, merge_states, finalize)``."""
+  """General user-defined streaming monoid `(init, update_chunk, merge_states, finalize)`."""
 
   init: Callable[[], Any]
   update_chunk: Callable[[Any, Any, int], Any]
@@ -3033,7 +3033,7 @@ class StreamingCombiner:
 
 
 def welford_combiner(col: str | None = None) -> StreamingCombiner:
-  """Exact parallel associative Welford ``(count, mean, M2)`` variance/mean combiner."""
+  """Exact parallel associative Welford `(count, mean, M2)` variance/mean combiner."""
 
   def _init() -> tuple[int, float, float]:
     return (0, 0.0, 0.0)
@@ -3068,10 +3068,10 @@ def welford_combiner(col: str | None = None) -> StreamingCombiner:
 
 
 def logsumexp_combiner(col: str | None = None) -> StreamingCombiner:
-  """Rescaled-monoid streaming ``logsumexp`` combiner ``(max_val, scaled_sum)``.
+  """Rescaled-monoid streaming `logsumexp` combiner `(max_val, scaled_sum)`.
 
-  Exact across arbitrary chunk splits for finite values, ``-inf``, ``+inf``,
-  ``NaN``, and empty chunks (matching ``np.logaddexp.reduce``).
+  Exact across arbitrary chunk splits for finite values, `-inf`, `+inf`,
+  `NaN`, and empty chunks (matching `np.logaddexp.reduce`).
   """
 
   def _init() -> tuple[float, float]:
@@ -3152,11 +3152,11 @@ def _flat_element_offset(
 
 
 def global_argmax_combiner(col: str | None = None) -> StreamingCombiner:
-  """Exact global ``argmax`` witnessed monoid tracking ``(best_val, flat_element_offset + local_idx)``.
+  """Exact global `argmax` witnessed monoid tracking `(best_val, flat_element_offset + local_idx)`.
 
-  Preserves exact native integer precision (including 64-bit ``int64`` / ``uint64``),
+  Preserves exact native integer precision (including 64-bit `int64` / `uint64`),
   converts row offsets to C-order flattened element offsets for multi-dimensional chunks (#842),
-  and matches ``np.argmax`` NaN and lowest-index tie-breaking semantics across all splits.
+  and matches `np.argmax` NaN and lowest-index tie-breaking semantics across all splits.
   """
 
   def _init() -> tuple[Any, int, tuple[int, ...] | None]:
@@ -3218,7 +3218,7 @@ def _descending_order_key(vals: np.ndarray) -> np.ndarray:
 
 
 def _select_topk_exact(vals: np.ndarray, idxs: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
-  """Select up to ``k`` largest ``(val, idx)`` entries breaking ties by smallest ``idx`` (NaNs last)."""
+  """Select up to `k` largest `(val, idx)` entries breaking ties by smallest `idx` (NaNs last)."""
   n = vals.size
   if k <= 0 or n == 0:
     return (np.empty(0, dtype=vals.dtype), np.empty(0, dtype=np.int64))
@@ -3273,12 +3273,12 @@ def _select_topk_exact(vals: np.ndarray, idxs: np.ndarray, k: int) -> tuple[np.n
 
 
 def topk_combiner(k: int, col: str | None = None) -> StreamingCombiner:
-  """Bounded Top-K associative combiner keeping at most ``k`` largest ``(val, global_flat_idx)`` entries.
+  """Bounded Top-K associative combiner keeping at most `k` largest `(val, global_flat_idx)` entries.
 
-  Preserves exact native integer precision (including ``int64``, ``int64.min``, and
-  ``uint64``), handles arbitrary byte order (#843) and multi-dimensional chunks (#842),
+  Preserves exact native integer precision (including `int64`, `int64.min`, and
+  `uint64`), handles arbitrary byte order (#843) and multi-dimensional chunks (#842),
   and produces split-invariant results with deterministic lowest-index tie breaking for
-  finite values, ``±inf``, ``NaN``, and empty chunks.
+  finite values, `±inf`, `NaN`, and empty chunks.
   """
   k_int = max(0, int(k))
 
@@ -3325,7 +3325,7 @@ def topk_combiner(k: int, col: str | None = None) -> StreamingCombiner:
 
 
 def gram_matrix_combiner(x_cols: Sequence[str] | None = None, y_col: str | None = None) -> StreamingCombiner:
-  """Out-of-core ``X.T @ X`` (and optional ``X.T @ y``) semiring combiner in ``O(d^2)`` memory."""
+  """Out-of-core `X.T @ X` (and optional `X.T @ y`) semiring combiner in `O(d^2)` memory."""
 
   def _init() -> Any:
     return None
@@ -3363,7 +3363,7 @@ def stream_reduce(
   *,
   engine: Any = None,
 ) -> Any:
-  """Execute an associative :class:`StreamingCombiner` across ``source`` via 3-stage overlap."""
+  """Execute an associative `StreamingCombiner` across `source` via 3-stage overlap."""
   from ..runtime.engine import get_execution_engine
 
   eng = engine if engine is not None else get_execution_engine()
@@ -3383,7 +3383,7 @@ def stream_prefix_scan(
   apply_carry: Callable[[Any, Any], Any],
   extract_carry: Callable[[Any], Any],
 ) -> list[Any]:
-  """Stream an associative prefix scan (``carry <- carry (+) chunk_scan(chunk_c)``)."""
+  """Stream an associative prefix scan (`carry <- carry (+) chunk_scan(chunk_c)`)."""
   outputs: list[Any] = []
   carry: Any = None
   for item in source:
@@ -3404,7 +3404,7 @@ def stream_two_pass(
   pass2_chunk_map: Callable[[Any, Any, int], Any],
   engine: Any = None,
 ) -> list[Any]:
-  """Execute an explicit 2-pass streaming query (e.g. z-score) requiring ``source.rewind()``."""
+  """Execute an explicit 2-pass streaming query (e.g. z-score) requiring `source.rewind()`."""
   if not getattr(source, "rewindable", False):
     raise NonRewindableStreamError(
       "Two-pass streaming query requires a rewindable stream source, but `source.rewindable` is False.",

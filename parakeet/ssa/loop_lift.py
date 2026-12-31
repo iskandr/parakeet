@@ -1,23 +1,23 @@
 """SSA-native loop lifting directly over 5-op Value-Level SSA IR.
 
-Recognizes canonical :class:`~parakeet.ssa.ir.ForRange` loops carrying tensor
+Recognizes canonical `ForRange` loops carrying tensor
 and/or scalar SSA values and lifts them bottom-up into the 5 core SSA operators:
 
-1. **Elementwise fill (DOALL)** -> :class:`~parakeet.ssa.ir.Map` (including
+1. **Elementwise fill (DOALL)** -> `Map` (including
    1-D elementwise fills and N-D nested row/slice fills via bottom-up
-   ``SetSlice`` collapse).
-2. **Scalar / multi-accumulator / coupled reduction** -> :class:`~parakeet.ssa.ir.Reduce`
+   `SetSlice` collapse).
+2. **Scalar / multi-accumulator / coupled reduction** -> `Reduce`
    with associativity, commutativity, and identities inferred from general IR
-   analysis via :func:`~parakeet.transforms.algebraic_properties.analyze_combiner_ir`
+   analysis via `analyze_combiner_ir`
    (supporting arbitrary user-defined scalar combiners, multi-accumulators, and
-   ``argmin``/``argmax`` winner-carry patterns).
-3. **1-D prefix recurrence** -> 1-D :class:`~parakeet.ssa.ir.Recur`
-   (``offsets=((-1,),)``) for running-state prefix loops and self-referencing
-   ``out[i] = f(out[i - 1], x[i])`` recurrences.
-4. **2-D / N-D causal stencil** -> N-D :class:`~parakeet.ssa.ir.Recur`
+   `argmin`/`argmax` winner-carry patterns).
+3. **1-D prefix recurrence** -> 1-D `Recur`
+   (`offsets=((-1,),)`) for running-state prefix loops and self-referencing
+   `out[i] = f(out[i - 1], x[i])` recurrences.
+4. **2-D / N-D causal stencil** -> N-D `Recur`
    with strictly causal negative offsets for nested dynamic-programming and
    Gauss-Seidel stencil loops.
-5. **Indexed associative scatter** -> :class:`~parakeet.ssa.ir.Scatter`
+5. **Indexed associative scatter** -> `Scatter`
    for histogram and guarded indexed-accumulation loops.
 """
 
@@ -119,7 +119,7 @@ def _extract_const_offset(
   min_iv: int = 0,
   depth: int = 0,
 ) -> int | None:
-  """If ``coord`` is ``iv + c`` (unwrapping safe negative-wrap ``select`` and ``ssa.Const`` aliases), return ``c``."""
+  """If `coord` is `iv + c` (unwrapping safe negative-wrap `select` and `ssa.Const` aliases), return `c`."""
   if depth > 8:
     return None
   if isinstance(coord, ssa.Val) and const_defs and coord.uid in const_defs:
@@ -277,7 +277,7 @@ def _try_lift_doall(
   loop: ssa.ForRange,
   const_defs: dict[int, ir.Expr],
 ) -> list[ssa.Stmt] | None:
-  """Lift a tensor-carrying ``ssa.ForRange`` with zero cross-iteration dependences to ``ssa.Map`` (+ optional ``SetSlice``)."""
+  """Lift a tensor-carrying `ssa.ForRange` with zero cross-iteration dependences to `ssa.Map` (+ optional `SetSlice`)."""
   if not loop.carries or not _is_const_int(loop.step, 1):
     return None
   if not all(c.iter_arg.is_tensor for c in loop.carries):
@@ -488,7 +488,7 @@ def _ssa_stmt_to_ir_combiner(
   ssa_to_var: dict[int, ir.Var],
   out: list[ir.Stmt],
 ) -> bool:
-  """Translate a pure scalar SSA statement inside a reduction combiner into ``ir.Stmt`` for ``analyze_combiner_ir``."""
+  """Translate a pure scalar SSA statement inside a reduction combiner into `ir.Stmt` for `analyze_combiner_ir`."""
 
   def to_ir(e: ir.Expr) -> ir.Expr | None:
     if isinstance(e, ssa.Val):
@@ -552,7 +552,7 @@ def _try_lift_reduction(
   loop: ssa.ForRange,
   preceding_stmts: list[ssa.Stmt] | None = None,
 ) -> list[ssa.Stmt] | None:
-  """Lift a scalar-carrying ``ssa.ForRange`` into ``ssa.Reduce`` using general ``analyze_combiner_ir``."""
+  """Lift a scalar-carrying `ssa.ForRange` into `ssa.Reduce` using general `analyze_combiner_ir`."""
   if not loop.carries or not _is_const_int(loop.step, 1):
     return None
   if not all(c.iter_arg.is_scalar for c in loop.carries):
@@ -1054,7 +1054,7 @@ def _try_lift_1d_recur(
   *,
   for_ad: bool = False,
 ) -> list[ssa.Stmt] | None:
-  """Lift a canonical 1-D prefix recurrence loop into ``ssa.Recur(offsets=((-1,),))``."""
+  """Lift a canonical 1-D prefix recurrence loop into `ssa.Recur(offsets=((-1,),))`."""
   if not loop.carries or not _is_const_int(loop.step, 1):
     return None
   if _has_impure_or_control(loop.body):
@@ -1339,7 +1339,7 @@ def _try_lift_nd_stencil(
   *,
   for_ad: bool = False,
 ) -> list[ssa.Stmt] | None:
-  """Lift a nested causal stencil ``ForRange`` nest (rank >= 2) into N-D ``ssa.Recur``."""
+  """Lift a nested causal stencil `ForRange` nest (rank >= 2) into N-D `ssa.Recur`."""
   if len(outer.carries) != 1 or not outer.carries[0].iter_arg.is_tensor:
     return None
   if not _is_const_int(outer.step, 1):
@@ -1695,7 +1695,7 @@ def _try_lift_nd_stencil(
 
 
 def _try_lift_scatter(loop: ssa.ForRange) -> list[ssa.Stmt] | None:
-  """Lift ``for i in range(0, N): [if cond:] out[idx[i]] op= val`` into ``ssa.Scatter``."""
+  """Lift `for i in range(0, N): [if cond:] out[idx[i]] op= val` into `ssa.Scatter`."""
   if not loop.carries or not _is_const_int(loop.start, 0) or not _is_const_int(loop.step, 1):
     return None
   if not all(
@@ -1925,9 +1925,9 @@ def _try_lift_scatter(loop: ssa.ForRange) -> list[ssa.Stmt] | None:
 
 
 def lift_ssa_loops(fn: ssa.Function, *, for_ad: bool = False) -> bool:
-  """Lift canonical ``ssa.ForRange`` loops inside ``fn`` into 5-op SSA ops in place.
+  """Lift canonical `ssa.ForRange` loops inside `fn` into 5-op SSA ops in place.
 
-  Returns ``True`` if any loop was lifted.
+  Returns `True` if any loop was lifted.
   """
   const_defs: dict[int, ir.Expr] = {}
   lit_inits: dict[int, ir.Expr] = {}

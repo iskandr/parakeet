@@ -1,24 +1,24 @@
-"""Late bufferization of 5-op Value-Level SSA IR into verified ``ir.Function``.
+"""Late bufferization of 5-op Value-Level SSA IR into verified `ir.Function`.
 
 Key guarantees:
 * **View-across-mutation & Copy-On-Write (COW)**:
-  Exact backward liveness analysis with ``SliceView.view_of`` ancestor
-  propagation decides for every functional update (``SetItem``, ``SetSlice``,
-  ``ssa.Scatter``) whether the base buffer can be reused **in-place** (zero
+  Exact backward liveness analysis with `SliceView.view_of` ancestor
+  propagation decides for every functional update (`SetItem`, `SetSlice`,
+  `ssa.Scatter`) whether the base buffer can be reused **in-place** (zero
   extra allocation when the prior SSA version and all views rooted in it are
   dead and the backing buffer is writable) or requires a minimal **copy-on-write**
   allocation (when an earlier SSA value or view is still live past the mutation
   or the base is a read-only input parameter).
 * **5-op lowering**:
-  - ``ssa.Map`` -> ``Alloc`` + ``IndexMap``
-  - ``ssa.Reduce`` -> ``IndexReduce`` (preserving ``Fold`` + ``Carry`` + ``where``)
-  - ``ssa.Recur`` -> ``IndexScan`` when ``rank == 1`` and ``offsets == ((-1,),)``,
-    else ``IndexWavefront`` (negating causal offsets back to positive
+  - `ssa.Map` -> `Alloc` + `IndexMap`
+  - `ssa.Reduce` -> `IndexReduce` (preserving `Fold` + `Carry` + `where`)
+  - `ssa.Recur` -> `IndexScan` when `rank == 1` and `offsets == ((-1,),)`,
+    else `IndexWavefront` (negating causal offsets back to positive
     predecessor step vectors, preserving multi-field DP, boundaries, and band)
-  - ``ssa.Expand`` -> ``IndexFilter`` when ``is_filter=True``, else ``IndexExpand``
-    (preserving exact ``offsets`` and ``total``)
-  - ``ssa.Scatter`` -> ``IndexScatter`` (forcing ``parallel=False`` whenever
-    ``ordered=True`` or ``op == "assign"``)
+  - `ssa.Expand` -> `IndexFilter` when `is_filter=True`, else `IndexExpand`
+    (preserving exact `offsets` and `total`)
+  - `ssa.Scatter` -> `IndexScatter` (forcing `parallel=False` whenever
+    `ordered=True` or `op == "assign"`)
 """
 
 from __future__ import annotations
@@ -176,8 +176,8 @@ def _matches_pos_stride(
 
 
 def _flatten_distributed_add(e: ir.Expr) -> list[ir.Expr]:
-  """Flatten additive terms of ``e``, distributing ``mul`` over ``add`` so Horner forms
-  like ``((i * T + j) * C + k)`` expand cleanly to ``[i * T * C, j * C, k]``."""
+  """Flatten additive terms of `e`, distributing `mul` over `add` so Horner forms
+  like `((i * T + j) * C + k)` expand cleanly to `[i * T * C, j * C, k]`."""
   if isinstance(e, ir.Prim) and e.op == "add" and len(e.args) == 2:
     return _flatten_distributed_add(e.args[0]) + _flatten_distributed_add(e.args[1])
   if isinstance(e, ir.Prim) and e.op == "mul" and len(e.args) == 2:
@@ -204,9 +204,9 @@ def _simplify_euclidean_scatter_target(
   defs: dict[int, ir.Expr] | None = None,
   eq_map: dict[int, int] | None = None,
 ) -> ir.Expr:
-  """Simplify Euclidean reshape/unravel round-trips in a scatter ``target`` expression
-  (e.g. ``(si0 * M + si1) // M -> si0`` when ``0 <= si1 < M``, and ``(q * T + (x - q * T)) -> x``)
-  so bijective affine targets are recognized cleanly as ``IndexMap`` / ``IndexReduce``."""
+  """Simplify Euclidean reshape/unravel round-trips in a scatter `target` expression
+  (e.g. `(si0 * M + si1) // M -> si0` when `0 <= si1 < M`, and `(q * T + (x - q * T)) -> x`)
+  so bijective affine targets are recognized cleanly as `IndexMap` / `IndexReduce`."""
   idx_bounds = {iv.uid: dim for iv, dim in zip(indices, shape)}
   local_simp: dict[int, ir.Expr] = {}
 
@@ -324,8 +324,8 @@ def _decompose_bijective_scatter_target(
   defs: dict[int, ir.Expr] | None = None,
   eq_map: dict[int, int] | None = None,
 ) -> tuple[tuple[ir.Var, ...], tuple[ir.Expr, ...], tuple[ir.Var, ...], tuple[ir.Expr, ...]] | None:
-  """If ``target`` is a bijective row-major affine index over a subset of ``indices``
-  covering ``[0, dest_size)`` exactly, return ``(out_vars, out_shape, red_vars, red_shape)``.
+  """If `target` is a bijective row-major affine index over a subset of `indices`
+  covering `[0, dest_size)` exactly, return `(out_vars, out_shape, red_vars, red_shape)`.
   """
   idx_to_pos = {iv.uid: pos for pos, iv in enumerate(indices)}
   idx_uids = set(idx_to_pos)
@@ -492,7 +492,7 @@ class _BufferBinding:
 
 
 def _build_view_ancestors(fn: ssa.Function) -> dict[int, set[int]]:
-  """Map each ``SliceView`` (and tensor ``ssa.Phi``) result uid to all transitive ancestor ``ssa.Val`` uids it aliases."""
+  """Map each `SliceView` (and tensor `ssa.Phi`) result uid to all transitive ancestor `ssa.Val` uids it aliases."""
   ancestors: dict[int, set[int]] = {}
   for s in walk_ssa_stmts(fn.body):
     t = type(s)
@@ -539,7 +539,7 @@ def _build_view_ancestors(fn: ssa.Function) -> dict[int, set[int]]:
 
 
 def _collect_ssa_reads_stmt(s: ssa.Stmt) -> set[int]:
-  """Collect every ``ssa.Val.uid`` read anywhere inside ``s`` (including nested blocks)."""
+  """Collect every `ssa.Val.uid` read anywhere inside `s` (including nested blocks)."""
   reads: set[int] = set()
   val_t = ssa.Val
 
@@ -572,7 +572,7 @@ def _compute_block_last_use(
   exit_live_uids: set[int],
   ancestors: dict[int, set[int]],
 ) -> dict[int, int]:
-  """O(N) last-use index map for a block given ``exit_live_uids`` live at exit."""
+  """O(N) last-use index map for a block given `exit_live_uids` live at exit."""
   n = len(block)
   last_use: dict[int, int] = {}
 
@@ -598,7 +598,7 @@ def _live_after_pos(
   pos: int,
   exit_live: set[int],
 ) -> set[int]:
-  """Exact set of ``ssa.Val`` uids defined at or before ``block[pos]`` that are read after ``pos``."""
+  """Exact set of `ssa.Val` uids defined at or before `block[pos]` that are read after `pos`."""
   live = set(exit_live)
   for k in range(len(block) - 1, pos, -1):
     st = block[k]
@@ -629,11 +629,11 @@ def _fn_exit_live(fn: ssa.Function) -> set[int]:
 
 
 def _compute_last_use(fn: ssa.Function, ancestors: dict[int, set[int]]) -> dict[int, int]:
-  """Compute ``last_use[uid]`` = highest top-level stmt index reading ``uid`` (or
-  ``len(fn.body)`` if live at function exit), propagated through ``ancestors``.
+  """Compute `last_use[uid]` = highest top-level stmt index reading `uid` (or
+  `len(fn.body)` if live at function exit), propagated through `ancestors`.
 
-  In strict SSA form, a value ``u`` defined at or before top-level statement ``k``
-  is live after ``k`` iff ``last_use.get(u, -1) > k`` — exact backward liveness
+  In strict SSA form, a value `u` defined at or before top-level statement `k`
+  is live after `k` iff `last_use.get(u, -1) > k` — exact backward liveness
   in O(N) time and O(N) space without O(N^2) per-statement set copies.
   """
   return _compute_block_last_use(fn.body, _fn_exit_live(fn), ancestors)
@@ -893,7 +893,7 @@ class _Bufferizer:
     return e
 
   def _lower_legacy_stmt(self, s: ir.Stmt) -> ir.Stmt:
-    """Lower any ssa.Val expressions embedded inside an ``ssa.LegacyStmt`` back to pure ``ir.Expr``."""
+    """Lower any ssa.Val expressions embedded inside an `ssa.LegacyStmt` back to pure `ir.Expr`."""
     lx = self._lower_expr
     if isinstance(s, ir.Assign):
       return ir.Assign(s.var, lx(s.value))
@@ -1166,7 +1166,7 @@ class _Bufferizer:
     scope: ir.Scope,
     out: list[ir.Stmt],
   ) -> None:
-    """Emit an ``ir.IndexMap`` copying all elements of ``src`` into ``dst_buf``."""
+    """Emit an `ir.IndexMap` copying all elements of `src` into `dst_buf`."""
     rank = len(src.shape)
     if rank == 0:
       val = _cast_if_needed(ir.Load(src.buf_var, src.offset), dst_buf.type.elt)
@@ -1194,12 +1194,12 @@ class _Bufferizer:
   ) -> _BufferBinding:
     """Implement the View-Across-Mutation / Copy-On-Write buffer reuse rule.
 
-    Reuses ``base``'s buffer **in-place** iff:
-      1. ``not force_cow`` (no overlapping self-read on ``base`` during the update),
-      2. ``base`` (and every ``SliceView`` rooted in ``base``) has NO live
-         consumer after this statement (``last_use.get(base.uid, -1) <= stmt_idx``), AND
-      3. ``base``'s backing buffer is writable (not a read-only input param).
-    Otherwise allocates a fresh buffer and copies ``base`` into it before mutation.
+    Reuses `base`'s buffer **in-place** iff:
+      1. `not force_cow` (no overlapping self-read on `base` during the update),
+      2. `base` (and every `SliceView` rooted in `base`) has NO live
+         consumer after this statement (`last_use.get(base.uid, -1) <= stmt_idx`), AND
+      3. `base`'s backing buffer is writable (not a read-only input param).
+    Otherwise allocates a fresh buffer and copies `base` into it before mutation.
     """
     base_b = self.tensor_bindings[base.uid]
     lu = self.last_use if last_use_map is None else last_use_map
@@ -1257,12 +1257,12 @@ class _Bufferizer:
     loop_scope: ir.Scope,
     body: list[ir.Stmt],
   ) -> None:
-    """Emit parallel-assignment updates for all ``ForRange`` / ``While`` carries.
+    """Emit parallel-assignment updates for all `ForRange` / `While` carries.
 
-    Semantics of ``LoopCarry`` are simultaneous (e.g. ``u, nxt = nxt, u``).
+    Semantics of `LoopCarry` are simultaneous (e.g. `u, nxt = nxt, u`).
     - Scalar carries with read-after-write conflicts are staged through temps.
     - Host-level tensor buffer permutations among owned buffers (such as
-      Jacobi ping-pong ``u, nxt = nxt, u``) compile to O(1) zero-copy pointer
+      Jacobi ping-pong `u, nxt = nxt, u`) compile to O(1) zero-copy pointer
       swaps.
     - All other conflicting tensor updates snapshot read sources before
       overwriting destination slots.
@@ -2470,11 +2470,11 @@ class _Bufferizer:
   def _lower_recur_hyperplane(
     self, s: ssa.Recur, shape: tuple[ir.Expr, ...], scope: ir.Scope, out: list[ir.Stmt]
   ) -> None:
-    """Lower a tensor-returning or negative-normal ``ssa.Recur`` via hyperplane sweep.
+    """Lower a tensor-returning or negative-normal `ssa.Recur` via hyperplane sweep.
 
     Supports arbitrary rank (>= 1), arbitrary strictly-causal offsets (positive or
-    negative under ``s.normal``), multi-field state, boundary ``init_regions``,
-    and optional 2D diagonal ``band``.
+    negative under `s.normal`), multi-field state, boundary `init_regions`,
+    and optional 2D diagonal `band`.
     """
     from ..ndtypes import Bool
 
@@ -2599,8 +2599,8 @@ class _Bufferizer:
 
     # Single-axis recurrence (rank >= 2, unbanded): all non-pivot axes have zero
     # normal weight and zero offset across every dependency, so every lane along
-    # ``others`` is completely independent — hoist IndexMap(others) OUTSIDE the
-    # sequential scan loop along ``pivot`` for a single parallel launch.
+    # `others` is completely independent — hoist IndexMap(others) OUTSIDE the
+    # sequential scan loop along `pivot` for a single parallel launch.
     if (
       rank >= 2
       and band is None
@@ -2650,10 +2650,10 @@ class _Bufferizer:
     out.append(ir.If(nonempty, live_blk, []))
 
   def _lower_recur(self, s: ssa.Recur, scope: ir.Scope, out: list[ir.Stmt]) -> None:
-    """Lower ``ssa.Recur``:
-    * ``rank == 1`` and ``offsets == ((-1,),)`` -> ``ir.IndexScan`` (enabling 3-stage parallel chunk scan)
-    * N-D scalar-returning with non-negative normal -> ``ir.IndexWavefront`` (negating causal offsets)
-    * tensor-returning or negative-normal ``ssa.Recur`` -> hyperplane sweep storing into output buffers.
+    """Lower `ssa.Recur`:
+    * `rank == 1` and `offsets == ((-1,),)` -> `ir.IndexScan` (enabling 3-stage parallel chunk scan)
+    * N-D scalar-returning with non-negative normal -> `ir.IndexWavefront` (negating causal offsets)
+    * tensor-returning or negative-normal `ssa.Recur` -> hyperplane sweep storing into output buffers.
     """
     shape = tuple(self._lower_expr(d) for d in s.shape)
 
@@ -3419,7 +3419,7 @@ class _Bufferizer:
 
 
 def bufferize_ssa_to_ir(ssa_fn: ssa.Function, *, preserve_stop_grad: bool = False) -> ir.Function:
-  """Lower a verified 5-op :class:`~parakeet.ssa.ir.Function` into a verified ``ir.Function``."""
+  """Lower a verified 5-op `Function` into a verified `ir.Function`."""
   return _Bufferizer(ssa_fn, preserve_stop_grad=preserve_stop_grad).run()
 
 

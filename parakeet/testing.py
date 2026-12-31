@@ -18,9 +18,9 @@ _backends: list[str] | None = None
 
 
 def test_backends() -> list[str]:
-  """Backends exercised by :func:`expect` and :func:`check`: the CPU ones that
-  work on this machine, or the comma separated list in ``$PARAKEET_TEST_BACKENDS``
-  (e.g. ``cuda`` to push a whole test suite through a GPU)."""
+  """Backends exercised by `expect` and `check`: the CPU ones that
+  work on this machine, or the comma separated list in `$PARAKEET_TEST_BACKENDS`
+  (e.g. `cuda` to push a whole test suite through a GPU)."""
   global _backends
   if _backends is None:
     requested = [b.strip() for b in os.environ.get("PARAKEET_TEST_BACKENDS", "").split(",") if b.strip()]
@@ -59,7 +59,7 @@ def _copy(x):
 
 
 def expect(fn, args, expected, msg: str | None = None, valid_types=None, backends=None) -> None:
-  """Assert that ``fn(*args)`` compiled by Parakeet equals ``expected`` on
+  """Assert that `fn(*args)` compiled by Parakeet equals `expected` on
   every available CPU backend."""
   rtol = 1e-5
   if hasattr(expected, "dtype") and expected.dtype == "float16":
@@ -123,7 +123,7 @@ def same(actual, expected, rtol: float = 1e-6) -> str | None:
 
 
 def check(fn, *args, backends=None, rtol: float = 1e-6, **kwargs):
-  """Run ``fn`` in Python and compiled on every backend; results (including
+  """Run `fn` in Python and compiled on every backend; results (including
   their types) and any in-place changes to array arguments must agree."""
   py_fn = fn.fn if isinstance(fn, jit) else fn
   compiled = fn if isinstance(fn, jit) else jit(fn)
@@ -163,7 +163,7 @@ def assert_eq_arrays(numpy_result, parakeet_result, test_name: str | None = None
 
 
 def run_local_tests(namespace: dict | None = None) -> None:
-  """Run every ``test_*`` function of the calling module (handy in scripts)."""
+  """Run every `test_*` function of the calling module (handy in scripts)."""
   import inspect
 
   if namespace is None:

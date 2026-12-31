@@ -1,10 +1,10 @@
-"""Cooperative GPU kernel lowering onto unified typed :mod:`kernel_ir` (#761 Step 1A).
+"""Cooperative GPU kernel lowering onto unified typed `kernel_ir` (#761 Step 1A).
 
-Replaces legacy raw-string emitters ``slice_cuda.py`` (warp-striped split slice
-reductions) and ``coop_block_gpu.py`` (1-CTA-per-lane SMEM-resident cooperative
+Replaces legacy raw-string emitters `slice_cuda.py` (warp-striped split slice
+reductions) and `coop_block_gpu.py` (1-CTA-per-lane SMEM-resident cooperative
 blocks with anti-diagonal rolling-row 2-D DP wavefronts) by lowering directly
-into verified :class:`~parakeet.backends.kernel_ir.KernelFn` trees emitted via
-:mod:`parakeet.backends.kernel_emit_cuda`.
+into verified `KernelFn` trees emitted via
+`parakeet.backends.kernel_emit_cuda`.
 """
 
 from __future__ import annotations
@@ -55,7 +55,7 @@ BLOCK_RESIDENT_SMEM_BUDGET = 32768
 def _shuffle_combiner(loop: ir.ForRange, seed: ir.Stmt | None) -> tuple[ir.Var, ir.Var, ir.Expr] | None:
   """Recover a binary accumulation with a proven neutral seed for empty lanes.
 
-  Uses :func:`~parakeet.transforms.algebraic_properties.analyze_combiner_ir`
+  Uses `analyze_combiner_ir`
   directly — never checks against a hardcoded operator allowlist.
   """
   if not loop.simd or not loop.reduction or not isinstance(seed, ir.Assign) or not isinstance(seed.value, ir.Const):
@@ -100,7 +100,7 @@ def match_warp_slices_body(
   *,
   subgroup_size: int = 32,
 ) -> tuple[KernelStmt, ...] | None:
-  """Lower a split-slice ``ParLoop`` body into typed :mod:`kernel_ir` statements
+  """Lower a split-slice `ParLoop` body into typed `kernel_ir` statements
   using one subgroup (warp) per subrange when all feature loops are independent."""
   top = [s for s in body if isinstance(s, ir.ForRange)]
   if len(top) < 2 or any(not _unit_range(s) for s in top[:-1]):
@@ -209,7 +209,7 @@ def build_warp_slices_kernel_fn(
   stack_bufs: dict[int, int],
   target: TargetProfile | None = None,
 ) -> KernelFn | None:
-  """Lower an eligible split-slice ``ParLoop`` into a typed :class:`KernelFn`."""
+  """Lower an eligible split-slice `ParLoop` into a typed `KernelFn`."""
   subgroup_size = target.vector_width if (target is not None and target.is_gpu and target.vector_width > 0) else 32
   warp_stmts = match_warp_slices_body(gs_inner, subgroup_size=subgroup_size)
   if warp_stmts is None:
@@ -305,7 +305,7 @@ def generate_warp_slices_cuda_kernel(
   approx_math: bool = False,
   target: TargetProfile | None = None,
 ) -> KernelPlan | None:
-  """Build, statically verify, and emit a warp-striped split-slice CUDA kernel via ``KernelIR``."""
+  """Build, statically verify, and emit a warp-striped split-slice CUDA kernel via `KernelIR`."""
   fn = build_warp_slices_kernel_fn(
     loop,
     gs_iv=gs_iv,
@@ -362,7 +362,7 @@ class _WavefrontMatch:
 
 
 def _resolve_affine_j(e: ir.Expr, j_uid: int, local_defs: dict[int, ir.Expr], depth: int = 0) -> int | None:
-  """Return ``0`` if ``e`` equals ``j``, ``-1`` if ``e`` equals ``j - 1``, else ``None``."""
+  """Return `0` if `e` equals `j`, `-1` if `e` equals `j - 1`, else `None`."""
   if depth > 12:
     return None
   if isinstance(e, ir.Var):
@@ -403,7 +403,7 @@ def _resolve_affine_j(e: ir.Expr, j_uid: int, local_defs: dict[int, ir.Expr], de
 
 
 def _match_row_copy_map(st: ir.Stmt, curr_uid: int, prev_uid: int) -> bool:
-  """True iff ``st`` is an ``IndexMap`` copying ``curr[k] -> prev[k]``."""
+  """True iff `st` is an `IndexMap` copying `curr[k] -> prev[k]`."""
   if not isinstance(st, ir.IndexMap) or st.ordered or len(st.shape) != 1 or len(st.index) != 1:
     return False
   k_uid = st.index[0].uid
@@ -432,8 +432,8 @@ def _match_row_copy_map(st: ir.Stmt, curr_uid: int, prev_uid: int) -> bool:
 
 
 def match_rolling_row_wavefront(s: ir.ForRange, smem_uids: set[int]) -> _WavefrontMatch | None:
-  """Match a general 2-row rolling 2-D DP ``ForRange(i) -> [prefix, ForRange(j), copy(curr->prev)]``
-  whose cell recurrence only depends on ``(prev[j], prev[j-1], curr[j-1])``."""
+  """Match a general 2-row rolling 2-D DP `ForRange(i) -> [prefix, ForRange(j), copy(curr->prev)]`
+  whose cell recurrence only depends on `(prev[j], prev[j-1], curr[j-1])`."""
   if not (isinstance(s.step, ir.Const) and s.step.value == 1):
     return None
   inner_idx = -1
@@ -587,8 +587,8 @@ def match_rolling_row_wavefront(s: ir.ForRange, smem_uids: set[int]) -> _Wavefro
 def find_wavefront_extra_bufs(
   stmts: list[ir.Stmt], smem_uids: set[int], alloc_counts: dict[int, ir.Expr]
 ) -> list[tuple[ScalarType, ir.Expr]]:
-  """Return extra SMEM rolling buffers ``(elt, count_expr)`` needed by matched
-  rolling-row 2-D wavefront loops inside ``stmts``."""
+  """Return extra SMEM rolling buffers `(elt, count_expr)` needed by matched
+  rolling-row 2-D wavefront loops inside `stmts`."""
   extra: list[tuple[ScalarType, ir.Expr]] = []
   for st in ir.walk_stmts(stmts):
     if isinstance(st, ir.ForRange):
@@ -607,7 +607,7 @@ def build_block_resident_kernel_fn(
   *,
   target: TargetProfile | None = None,
 ) -> tuple[KernelFn, list[ir.Var], list[ir.Var], set[int]] | None:
-  """Lower a :class:`~parakeet.syntax.ir.BlockResidentPlan` into a typed :class:`KernelFn`."""
+  """Lower a `BlockResidentPlan` into a typed `KernelFn`."""
   plan = loop.block_resident
   if plan is None:
     return None
@@ -783,7 +783,7 @@ def generate_block_resident_cuda_kernel(
   *,
   target: TargetProfile | None = None,
 ) -> KernelPlan | None:
-  """Build, statically verify, and emit a 1-CTA-per-lane block-resident CUDA kernel via ``KernelIR``."""
+  """Build, statically verify, and emit a 1-CTA-per-lane block-resident CUDA kernel via `KernelIR`."""
   built = build_block_resident_kernel_fn(loop, free, target=target)
   if built is None:
     return None

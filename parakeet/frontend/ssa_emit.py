@@ -1,18 +1,18 @@
 """Direct Level-0 5-Op Value SSA emission from the Parakeet frontend.
 
-Instead of emitting flat pointer arithmetic (``Load(buf, off + i*s0 + j*s1)``)
-and later reverse-engineering N-D coordinates back out, :class:`DirectSSAEmitter`
+Instead of emitting flat pointer arithmetic (`Load(buf, off + i*s0 + j*s1)`)
+and later reverse-engineering N-D coordinates back out, `DirectSSAEmitter`
 captures exact frontend provenance on every concrete
-:class:`~parakeet.syntax.values.ArrayVal`, view (``remap`` / ``reshape``),
-``Load``, ``Store``, and data-parallel operator during elaboration, and emits a
-verified 5-op :class:`~parakeet.ssa.ir.Function` directly with zero stride
+`ArrayVal`, view (`remap` / `reshape`),
+`Load`, `Store`, and data-parallel operator during elaboration, and emits a
+verified 5-op `Function` directly with zero stride
 reverse-engineering.
 
-Pure data-parallel and structured functions emit zero ``LegacyStmt`` nodes
-(verified with ``allow_legacy=False``). Irreducible imperative statements
-(unstructured ``break``/``continue``, dynamic-shape buffer growth, opaque
-impure runtime calls such as ``@argsort``, or aliasing parameter loops) are
-isolated locally via ``BridgeToBuf`` + ``LegacyStmt`` + ``BridgeFromBuf``
+Pure data-parallel and structured functions emit zero `LegacyStmt` nodes
+(verified with `allow_legacy=False`). Irreducible imperative statements
+(unstructured `break`/`continue`, dynamic-shape buffer growth, opaque
+impure runtime calls such as `@argsort`, or aliasing parameter loops) are
+isolated locally via `BridgeToBuf` + `LegacyStmt` + `BridgeFromBuf`
 without losing direct 5-op SSA emission on surrounding data-parallel operators.
 """
 
@@ -128,8 +128,8 @@ def _strip_empty_release_scope(stmts: list[ir.Stmt]) -> list[ir.Stmt]:
 def _desugar_while_breaks(
   stmts: list[ir.Stmt], cont_var: ir.Var, *, allow_continue: bool = False
 ) -> list[ir.Stmt] | None:
-  """Rewrite guarded ``Break`` (and optionally ``Continue``) statements inside a loop
-  into structured nested ``If``s controlled by ``cont_var``."""
+  """Rewrite guarded `Break` (and optionally `Continue`) statements inside a loop
+  into structured nested `If`s controlled by `cont_var`."""
 
   def _has_own_jump(block: list[ir.Stmt]) -> bool:
     for x in block:
@@ -263,7 +263,7 @@ def _resolve_array_coords(
   *,
   flat: bool = False,
 ) -> tuple[ArrayVal, tuple[ir.Expr, ...]]:
-  """Walk ``arr.view_parent`` to the root concrete :class:`ArrayVal` and compute exact root N-D coordinates."""
+  """Walk `arr.view_parent` to the root concrete `ArrayVal` and compute exact root N-D coordinates."""
   cur = arr
   seen: set[int] = set()
   if flat:
@@ -305,9 +305,9 @@ def _resolve_array_coords(
 def _extract_setslice_spec(
   dest: ArrayVal,
 ) -> tuple[ArrayVal, tuple[ir.Expr, ...], tuple[ir.Expr, ...], tuple[ir.Expr, ...], tuple[int | None, ...]] | None:
-  """If ``dest`` is a positive-step monotonic slice view of its root array, return
-  ``(root, starts, stops, steps, axis_from_dest)`` where ``axis_from_dest[k]`` is
-  the dest axis index feeding root axis ``k`` (or ``None`` if root axis ``k`` is fixed).
+  """If `dest` is a positive-step monotonic slice view of its root array, return
+  `(root, starts, stops, steps, axis_from_dest)` where `axis_from_dest[k]` is
+  the dest axis index feeding root axis `k` (or `None` if root axis `k` is fixed).
   """
   if dest.view_parent is None or dest.view_spec is None:
     return None
@@ -419,7 +419,7 @@ class DirectSSAEmitter:
     self.bailout_hint: str | None = None
 
   def snapshot(self) -> tuple[Any, ...]:
-    """Capture mutable metadata state so ``Elaborator.trial()`` can roll it back cleanly."""
+    """Capture mutable metadata state so `Elaborator.trial()` can roll it back cleanly."""
     return (
       dict(self.alloc_meta),
       dict(self.array_meta),
@@ -433,7 +433,7 @@ class DirectSSAEmitter:
     )
 
   def restore(self, snap: tuple[Any, ...]) -> None:
-    """Restore metadata state captured by :meth:`snapshot`."""
+    """Restore metadata state captured by `snapshot`."""
     (
       self.alloc_meta,
       self.array_meta,
@@ -508,9 +508,9 @@ class DirectSSAEmitter:
     verify: bool = False,
     for_ad: bool = False,
   ) -> tuple[ssa.Function | None, str | None]:
-    """Build a verified pure 5-op :class:`~parakeet.ssa.ir.Function` directly from ``fn``.
+    """Build a verified pure 5-op `Function` directly from `fn`.
 
-    Returns ``(ssa_fn, None)`` on success, or ``(None, reason)`` if any construct
+    Returns `(ssa_fn, None)` on success, or `(None, reason)` if any construct
     requires fallback.
     """
     if self.bailout_hint is not None:
@@ -549,7 +549,7 @@ def _count_var_defs(fn: ir.Function) -> tuple[dict[int, int], dict[int, ir.Var]]
 
 
 def _find_gc_keep_bufs(fn: ir.Function) -> set[int]:
-  """Identify write-only GC retention slots (``keep_*``) used only in Release / LHS of Buf Assign."""
+  """Identify write-only GC retention slots (`keep_*`) used only in Release / LHS of Buf Assign."""
   used: set[int] = set()
   for p in fn.params:
     if isinstance(p, ir.ArrayParam):
@@ -627,10 +627,10 @@ def _analyze_buf_mutation_and_obs(
   emitter: DirectSSAEmitter,
 ) -> tuple[frozenset[int], dict[int, int], dict[int, int]]:
   """Precompute:
-  - ``mutated_bufs``: buffer UIDs that are written by ``Store``, ``IndexScatter``, or ``CallSub``.
-  - ``stmt_pos``: sequential preorder index for every ``ir.Stmt`` (by ``id``).
-  - ``last_obs``: last statement position where each buffer UID is observed (loaded, stored,
-    scattered, passed to ``CallSub``/``RtCall``, or returned/param -> ``1 << 60``).
+  - `mutated_bufs`: buffer UIDs that are written by `Store`, `IndexScatter`, or `CallSub`.
+  - `stmt_pos`: sequential preorder index for every `ir.Stmt` (by `id`).
+  - `last_obs`: last statement position where each buffer UID is observed (loaded, stored,
+    scattered, passed to `CallSub`/`RtCall`, or returned/param -> `1 << 60`).
   """
   mutated: set[int] = set()
   stmt_pos: dict[int, int] = {}
@@ -779,7 +779,7 @@ def _find_cond_escaping_scalars(
   param_scalars: set[int],
   pure_int_aliases: set[int],
 ) -> list[ir.Var]:
-  """Find non-parameter scalar variables defined only conditionally inside ``If``/``ForRange``/``While``
+  """Find non-parameter scalar variables defined only conditionally inside `If`/`ForRange`/`While`
   blocks and referenced outside their defining branch/loop (e.g. early-return result slots)."""
   result_uids: set[int] = set()
   for r in fn.results:
@@ -935,8 +935,8 @@ class _DirectFunctionBuilder:
         raise _DirectBailout("aliased_buf_mutation")
 
   def _mut_buf(self, uid: int) -> _DirectBufState:
-    """Copy-on-write accessor for mutating ``self.buf_states[uid]`` without deep-copying
-    all ``_DirectBufState`` records on every ``_snapshot()``."""
+    """Copy-on-write accessor for mutating `self.buf_states[uid]` without deep-copying
+    all `_DirectBufState` records on every `_snapshot()`."""
     st = self.buf_states[uid]
     if st._gen != self._buf_cow_gen:
       st = _DirectBufState(
@@ -1034,7 +1034,7 @@ class _DirectFunctionBuilder:
     self.legacy_buf_aliases = {k: set(v) for k, v in leg_aliases.items()}
 
   def _sync_buf(self, uid: int, out: list[ssa.Stmt]) -> None:
-    """Ensure concrete ``ir.Var`` buffer ``uid`` holds the latest SSA tensor value."""
+    """Ensure concrete `ir.Var` buffer `uid` holds the latest SSA tensor value."""
     bst = self.buf_states.get(uid)
     if bst is None:
       return
@@ -1071,7 +1071,7 @@ class _DirectFunctionBuilder:
     self.legacy_bufs.add(uid)
 
   def _rebridge_buf(self, uid: int, out: list[ssa.Stmt]) -> None:
-    """Import concrete ``ir.Var`` buffer ``uid`` into a fresh SSA tensor value after mutation."""
+    """Import concrete `ir.Var` buffer `uid` into a fresh SSA tensor value after mutation."""
     bst = self.buf_states.get(uid)
     if bst is None:
       return
@@ -1235,7 +1235,7 @@ class _DirectFunctionBuilder:
     return True
 
   def _resolve_store(self, st: ir.Store) -> tuple[ArrayVal | None, _DirectBufState, tuple[ir.Expr, ...]]:
-    """Return ``(dest_arr_or_None, root_buf_state, root_coords)`` for ``st`` with zero stride decomposition."""
+    """Return `(dest_arr_or_None, root_buf_state, root_coords)` for `st` with zero stride decomposition."""
     if st.atomic is not None:
       raise _DirectBailout("atomic_store")
     meta = self.emitter.store_meta.get(id(st))
@@ -1403,7 +1403,7 @@ class _DirectFunctionBuilder:
     *,
     bound: frozenset[int],
   ) -> int | None:
-    """Match ``Alloc+ [pure scalar Assign*] IndexMap`` writing every allocated tensor at ``s.index``."""
+    """Match `Alloc+ [pure scalar Assign*] IndexMap` writing every allocated tensor at `s.index`."""
     allocs: list[ir.Alloc] = []
     setup: list[ir.Assign] = []
     j = idx
@@ -1573,8 +1573,8 @@ class _DirectFunctionBuilder:
     *,
     bound: frozenset[int],
   ) -> int | None:
-    """Match ``Alloc+ [pure scalar Assign*] IndexScan`` (1-D) or
-    ``Alloc+ [pure scalar Assign*] IndexMap(lead) { [Assign*] IndexScan }`` (N-D axis scan)
+    """Match `Alloc+ [pure scalar Assign*] IndexScan` (1-D) or
+    `Alloc+ [pure scalar Assign*] IndexMap(lead) { [Assign*] IndexScan }` (N-D axis scan)
     storing each fold/carry output into the allocated result buffers."""
     allocs: list[ir.Alloc] = []
     setup: list[ir.Assign] = []
@@ -2479,7 +2479,7 @@ class _DirectFunctionBuilder:
     out.append(ssa.If(cond=cond, then=then_ssa, orelse=else_ssa, phis=tuple((*scalar_phis, *tensor_phis))))
 
   def _find_modified_state(self, stmts: list[ir.Stmt]) -> tuple[list[ir.Var], list[int]]:
-    """Find scalar vars and tracked buffers defined outside ``stmts`` and modified inside ``stmts``."""
+    """Find scalar vars and tracked buffers defined outside `stmts` and modified inside `stmts`."""
     scalar_uids: list[int] = []
     seen_s: set[int] = set()
     buf_uids: list[int] = []
@@ -2864,7 +2864,7 @@ class _DirectFunctionBuilder:
     )
 
   def _lift_modular_subfunction(self, sub_idx: int) -> ssa.Function:
-    """Lift a flat-Var modular ``ir.Function`` subfunction with ``SubABI`` once to value-level SSA."""
+    """Lift a flat-Var modular `ir.Function` subfunction with `SubABI` once to value-level SSA."""
     cached = self._lifted_modular_subs.get(sub_idx)
     if cached is not None:
       return cached
@@ -2960,7 +2960,7 @@ class _DirectFunctionBuilder:
     return sub_ssa
 
   def _emit_modular_callsub(self, s: ir.CallSub, out: list[ssa.Stmt], *, bound: frozenset[int]) -> None:
-    """Lift a modular ``ir.CallSub`` to a value-level ``ssa.CallSub`` targeting an ``ssa.Function``."""
+    """Lift a modular `ir.CallSub` to a value-level `ssa.CallSub` targeting an `ssa.Function`."""
     sub_ssa = self._lift_modular_subfunction(s.sub_idx)
     if len(s.args) != len(sub_ssa.params) or len(s.outs) != len(sub_ssa.results):
       raise _DirectBailout("modular_call_arity_mismatch")
@@ -3132,7 +3132,7 @@ class _DirectFunctionBuilder:
     out.append(ssa.CallSub(s.sub_idx, tuple(ssa_args), tuple(ssa_outs)))  # type: ignore[arg-type]
 
   def _inline_modular_callsub_fallback(self, s: ir.CallSub, out: list[ssa.Stmt], *, bound: frozenset[int]) -> None:
-    """Inline a modular ``ir.CallSub`` on the fly and emit its body directly to 5-op SSA."""
+    """Inline a modular `ir.CallSub` on the fly and emit its body directly to 5-op SSA."""
     from ..syntax import clone as _clone
 
     if not (0 <= s.sub_idx < len(self.fn.subfunctions)):
@@ -3435,7 +3435,7 @@ class _DirectFunctionBuilder:
     out.append(stmt)
 
   def _emit_inline_ad(self, rec: _InlineADRecord, out: list[ssa.Stmt], *, bound: frozenset[int]) -> None:
-    """Splice a pre-built pure value-level ``ad_ssa_fn`` from ``frontend_ad`` directly into ``out``."""
+    """Splice a pre-built pure value-level `ad_ssa_fn` from `frontend_ad` directly into `out`."""
     ad_fn = rec.ad_ssa_fn
     if len(ad_fn.params) != len(rec.param_actuals):
       raise _DirectBailout("inline_ad_param_mismatch")
@@ -3622,7 +3622,7 @@ class _DirectFunctionBuilder:
         raise _DirectBailout("inline_ad_compound_scalar_result")
 
   def _lift_legacy_expr(self, e: ir.Expr, *, no_subst: frozenset[int]) -> ir.Expr:
-    """Substitute read-only scalar SSA values into an expression inside a ``LegacyStmt``."""
+    """Substitute read-only scalar SSA values into an expression inside a `LegacyStmt`."""
     t = type(e)
     if t is ir.Const or t is ir.Null or t is ssa.Val:
       return e
@@ -3893,7 +3893,7 @@ class _DirectFunctionBuilder:
     bound: frozenset[int],
     after_stmts: list[ir.Stmt],
   ) -> None:
-    """Emit a single irreducible imperative statement as ``BridgeToBuf`` + ``ssa.LegacyStmt`` + ``BridgeFromBuf``."""
+    """Emit a single irreducible imperative statement as `BridgeToBuf` + `ssa.LegacyStmt` + `BridgeFromBuf`."""
     # 1. Collect inner-bound vars, referenced buffers, mutated buffers, and mutated scalars
     inner_bound: set[int] = set(bound)
     ref_bufs: list[ir.Var] = []
@@ -4702,7 +4702,7 @@ _PURE_NONTRAPPING_OPS = frozenset(
 
 
 def _is_nontrapping_pure_scalar_expr(e: ir.Expr) -> bool:
-  """Return True if ``e`` is a pure scalar expression that cannot trap or access memory."""
+  """Return True if `e` is a pure scalar expression that cannot trap or access memory."""
   t = type(e)
   if t is ir.Const or t is ir.Var or t is ssa.Val:
     return True
@@ -4716,7 +4716,7 @@ def _is_nontrapping_pure_scalar_expr(e: ir.Expr) -> bool:
 
 
 def _prune_dead_pure_consts(ssa_fn: ssa.Function) -> None:
-  """Remove dead pure scalar ``ssa.Const`` statements (such as unused buffer strides/counts)."""
+  """Remove dead pure scalar `ssa.Const` statements (such as unused buffer strides/counts)."""
 
   def _collect_used() -> tuple[set[int], set[int]]:
     used_ssa: set[int] = set()
@@ -4814,7 +4814,7 @@ def _prune_dead_pure_consts(ssa_fn: ssa.Function) -> None:
 
 
 def _compact_unused_ssa_subfunctions(ssa_fn: ssa.Function) -> None:
-  """Drop unreferenced subfunctions from ``ssa_fn.subfunctions`` and remap ``CallSub.sub_idx``."""
+  """Drop unreferenced subfunctions from `ssa_fn.subfunctions` and remap `CallSub.sub_idx`."""
   if not ssa_fn.subfunctions:
     return
   used: set[int] = set()

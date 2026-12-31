@@ -1,26 +1,26 @@
 """5-Op Value-Level SSA Optimization and Scheduling Passes.
 
 Provides value-level fusion, algebraic reassociation, and unified scheduling
-directly over Parakeet's 5 core SSA operators (:class:`~parakeet.ssa.ir.Map`,
-:class:`~parakeet.ssa.ir.Reduce`, :class:`~parakeet.ssa.ir.Recur`,
-:class:`~parakeet.ssa.ir.Expand`, :class:`~parakeet.ssa.ir.Scatter`):
+directly over Parakeet's 5 core SSA operators (`Map`,
+`Reduce`, `Recur`,
+`Expand`, `Scatter`):
 
-* :func:`ssa_attach_schedules`: attaches target-aware :class:`~parakeet.syntax.ir.OpSchedule`
-  and preliminary locality :class:`~parakeet.ssa.ir.IndexTileHint` annotations
+* `ssa_attach_schedules`: attaches target-aware `OpSchedule`
+  and preliminary locality `IndexTileHint` annotations
   across all 5 core SSA ops using algebraic combiner analysis.
-* :func:`ssa_fuse_vertical`: fuses single-use pure unordered ``ssa.Map``
-  producers directly into downstream ``Map``, ``Reduce``, ``Expand``,
-  ``Scatter``, and ``Recur`` consumers without buffer-alias analysis.
-* :func:`ssa_fuse_siblings`: merges independent same-shape sibling ``ssa.Map``s
-  into a multi-output ``ssa.Map`` and independent same-shape, same-mask sibling
-  ``ssa.Reduce``s into a multi-fold ``ssa.Reduce``.
-* :func:`ssa_algebraic_reassociate`: flattens nested associative reductions,
+* `ssa_fuse_vertical`: fuses single-use pure unordered `ssa.Map`
+  producers directly into downstream `Map`, `Reduce`, `Expand`,
+  `Scatter`, and `Recur` consumers without buffer-alias analysis.
+* `ssa_fuse_siblings`: merges independent same-shape sibling `ssa.Map`s
+  into a multi-output `ssa.Map` and independent same-shape, same-mask sibling
+  `ssa.Reduce`s into a multi-fold `ssa.Reduce`.
+* `ssa_algebraic_reassociate`: flattens nested associative reductions,
   hoists proven distributive factors and scalar homomorphisms out of
-  ``ssa.Reduce``, and eliminates terminal 1-D scan buffers
-  (``TensorGet(ssa.Recur(1D scan), (N - 1,)) -> ssa.Reduce``).
+  `ssa.Reduce`, and eliminates terminal 1-D scan buffers
+  (`TensorGet(ssa.Recur(1D scan), (N - 1,)) -> ssa.Reduce`).
 
 All associativity, commutativity, identity, equivalence, and distributivity
-proofs come from :mod:`parakeet.transforms.algebraic_properties`.
+proofs come from `parakeet.transforms.algebraic_properties`.
 """
 
 from __future__ import annotations
@@ -260,8 +260,8 @@ def _stmt_all_defined_ssa_uids(s: ssa.Stmt) -> set[int]:
 
 
 def _stmt_is_memory_barrier(s: ssa.Stmt) -> bool:
-  """True if ``s`` (or any nested statement) can mutate a bridged or legacy
-  buffer in memory (``BridgeToBuf``, ``LegacyStmt``, ``CallSub``)."""
+  """True if `s` (or any nested statement) can mutate a bridged or legacy
+  buffer in memory (`BridgeToBuf`, `LegacyStmt`, `CallSub`)."""
   for sub in walk_ssa_stmts([s]):
     if isinstance(sub, (ssa.LegacyStmt, ssa.CallSub, ssa.BridgeToBuf)):
       return True
@@ -269,7 +269,7 @@ def _stmt_is_memory_barrier(s: ssa.Stmt) -> bool:
 
 
 def _fold_is_associative(fold: ir.Fold) -> tuple[bool, bool, str | None]:
-  """Return ``(associative, commutative, canonical_op)`` inferred via ``analyze_combiner_ir``."""
+  """Return `(associative, commutative, canonical_op)` inferred via `analyze_combiner_ir`."""
   laws = classify_fold_laws(fold)
   if not laws:
     return False, False, None
@@ -451,8 +451,8 @@ def ssa_attach_schedules(
   allow_parallel: bool = True,
   attach_tile_hints: bool = True,
 ) -> ssa.Function:
-  """Attach target-aware :class:`OpSchedule` and preliminary :class:`IndexTileHint`
-  annotations across all 5 core SSA ops in ``fn`` without altering value semantics."""
+  """Attach target-aware `OpSchedule` and preliminary `IndexTileHint`
+  annotations across all 5 core SSA ops in `fn` without altering value semantics."""
   is_gpu = bool(target is not None and getattr(target, "is_gpu", False))
   cdefs, _ = _build_dim_context(fn, None, None)
 
@@ -647,7 +647,7 @@ def _analyze_consumer_uses(
   consumer: ssa.Stmt,
   prod: ssa.Map,
 ) -> tuple[bool, list[_VerticalUseInfo]]:
-  """Verify every occurrence of ``prod.results`` inside ``consumer`` is a spliceable ``TensorGet``."""
+  """Verify every occurrence of `prod.results` inside `consumer` is a spliceable `TensorGet`."""
   res_index = {r.uid: idx for idx, r in enumerate(prod.results)}
   res_uids = set(res_index)
   prod_rank = len(prod.shape)
@@ -656,8 +656,8 @@ def _analyze_consumer_uses(
   valid = True
 
   def _coords_may_amplify(coords: tuple[ir.Expr, ...]) -> bool:
-    """True when ``coords`` is many-to-one via quotient-only ``floordiv``
-    without a companion remainder coordinate (e.g. flattened broadcast ``(i // C, 0)``)."""
+    """True when `coords` is many-to-one via quotient-only `floordiv`
+    without a companion remainder coordinate (e.g. flattened broadcast `(i // C, 0)`)."""
     div_sources: set[int] = set()
     rem_sources: set[int] = set()
 
@@ -985,7 +985,7 @@ _VF_INLINE_NODE_LIMIT = 6
 
 
 def _ssa_expr_exceeds_nodes(e: ir.Expr, limit: int = _VF_INLINE_NODE_LIMIT) -> bool:
-  """True iff expression tree ``e`` has strictly more than ``limit`` AST nodes (bounded walk)."""
+  """True iff expression tree `e` has strictly more than `limit` AST nodes (bounded walk)."""
   n = 0
   stack = [e]
   while stack:
@@ -1297,8 +1297,8 @@ def _count_uses_in_stmt(stmt: ssa.Stmt, target_uids: set[int]) -> dict[int, int]
 
 
 def ssa_fuse_vertical(fn: ssa.Function) -> bool:
-  """Fuse single-use pure unordered ``ssa.Map`` producers into downstream ``Map``,
-  ``Reduce``, ``Expand``, ``Scatter``, and ``Recur`` consumers in place."""
+  """Fuse single-use pure unordered `ssa.Map` producers into downstream `Map`,
+  `Reduce`, `Expand`, `Scatter`, and `Recur` consumers in place."""
   result_uids = _collect_fn_result_uids(fn)
   any_changed = False
   counter = [0]
@@ -1476,7 +1476,7 @@ def _remap_fold_for_sibling(
   body_sm: dict[int, ir.Expr],
   suffix: str,
 ) -> ir.Fold:
-  """Clone ``f`` for sibling absorption, keeping ``f.result`` and ``c.result`` intact."""
+  """Clone `f` for sibling absorption, keeping `f.result` and `c.result` intact."""
   cloned = _clone_fold(f, {}, {}, body_vm, body_sm, suffix)
   new_carries = [
     ir.Carry(
@@ -1513,12 +1513,12 @@ def _fold_init_matches_proven_identity(f: ir.Fold) -> bool:
 
 
 def _reduces_seed_compatible(r1: ssa.Reduce, r2: ssa.Reduce) -> tuple[bool, bool]:
-  """Return ``(compatible, normalize_to_unseeded)`` for fusing two sibling ``ssa.Reduce``s.
+  """Return `(compatible, normalize_to_unseeded)` for fusing two sibling `ssa.Reduce`s.
 
-  Lowering requires every fold inside a single ``Reduce`` to agree on ``init is None``.
+  Lowering requires every fold inside a single `Reduce` to agree on `init is None`.
   A seeded reduction whose folds all start at their proven algebraic identity can fuse
   with an unseeded reduction that raises on empty input (normalizing all folds to
-  ``init=None`` when ``where is None``).
+  `init=None` when `where is None`).
   """
   s1 = all(f.init is not None for f in r1.folds)
   u1 = all(f.init is None for f in r1.folds)
@@ -1539,8 +1539,8 @@ def _reduces_seed_compatible(r1: ssa.Reduce, r2: ssa.Reduce) -> tuple[bool, bool
 
 
 def ssa_fuse_siblings(fn: ssa.Function) -> bool:
-  """Fuse independent same-shape sibling ``ssa.Map``s into a single multi-output ``ssa.Map``
-  and independent same-shape, same-mask sibling ``ssa.Reduce``s into a single multi-fold ``ssa.Reduce``."""
+  """Fuse independent same-shape sibling `ssa.Map`s into a single multi-output `ssa.Map`
+  and independent same-shape, same-mask sibling `ssa.Reduce`s into a single multi-fold `ssa.Reduce`."""
   _, _, _, _, same_shape = _make_dim_resolver(fn)
   counter = [0]
 
@@ -1764,8 +1764,8 @@ def _abstract_ssa_to_ir_vars(
   param_map: dict[int, ir.Var],
   reverse_map: dict[int, ir.Expr],
 ) -> ir.Expr | None:
-  """Replace ``placeholder_target`` with ``placeholder_var`` and any SSA ``Val``
-  references with fresh symbolic ``ir.Var`` parameters for ``infer_homomorphism_ir``."""
+  """Replace `placeholder_target` with `placeholder_var` and any SSA `Val`
+  references with fresh symbolic `ir.Var` parameters for `infer_homomorphism_ir`."""
   if e is placeholder_target:
     return placeholder_var
   if isinstance(e, ssa.Val):
@@ -1802,7 +1802,7 @@ def _abstract_ssa_to_ir_vars(
 
 
 def _is_multi_tensor_contraction_map(m: ssa.Map, inner_red: ssa.Reduce) -> bool:
-  """True when ``m`` is a rank >= 2 multi-tensor bilinear contraction (e.g. ``A @ B``)
+  """True when `m` is a rank >= 2 multi-tensor bilinear contraction (e.g. `A @ B`)
   that should stay intact for downstream contraction-marginal pushdown / tiled BLAS."""
   if len(m.shape) < 2:
     return False
@@ -1811,7 +1811,7 @@ def _is_multi_tensor_contraction_map(m: ssa.Map, inner_red: ssa.Reduce) -> bool:
 
 
 def _try_flatten_direct_nested_reduce(red: ssa.Reduce, counter: list[int]) -> ssa.Reduce | None:
-  """Flatten directly nested ``ssa.Reduce(..., body=[..., inner_red, ...])`` when combiners match."""
+  """Flatten directly nested `ssa.Reduce(..., body=[..., inner_red, ...])` when combiners match."""
   if red.where is not None or red.pre or len(red.folds) != 1 or red.folds[0].carries:
     return None
   fold_out = red.folds[0]
@@ -1914,7 +1914,7 @@ def _flatten_reduce_map_reduce_in_block(
   counter: list[int],
   use_counts_box: list[dict[int, int] | None] | None = None,
 ) -> bool:
-  """Flatten ``ssa.Reduce(ssa.Map(..., ssa.Reduce(...)))`` and directly nested ``ssa.Reduce(ssa.Reduce)``."""
+  """Flatten `ssa.Reduce(ssa.Map(..., ssa.Reduce(...)))` and directly nested `ssa.Reduce(ssa.Reduce)`."""
   if use_counts_box is None:
     use_counts_box = [None]
   changed = False
@@ -2038,7 +2038,7 @@ def _can_hoist_invariant_subexpr(
   red_idx_uids: set[int],
   red_local_defs: set[int],
 ) -> bool:
-  """True iff ``inv`` is a pure loop-invariant scalar expression safe to evaluate outside ``red``."""
+  """True iff `inv` is a pure loop-invariant scalar expression safe to evaluate outside `red`."""
   if not isinstance(inv.type, ScalarType):
     return False
   if _expr_uses_var_uids(inv, red_idx_uids) or _expr_uses_ssa_uids(inv, red_local_defs):
@@ -2061,9 +2061,9 @@ def _make_prim_fold(op: str, elt: ScalarType) -> ir.Fold:
 
 
 def _hom_needs_nonempty_guard(f_tmpl: ir.Expr, x_var: ir.Var, elt: ScalarType) -> bool:
-  """True if applying ``f_tmpl`` to a floating-point monoid identity on a
-  0-element reduction could produce ``NaN`` (e.g. ``0.0 * inf``, ``0.0 / 0.0``,
-  ``-inf + inf``)."""
+  """True if applying `f_tmpl` to a floating-point monoid identity on a
+  0-element reduction could produce `NaN` (e.g. `0.0 * inf`, `0.0 / 0.0`,
+  `-inf + inf`)."""
   if elt.kind != "f":
     return False
   for n in walk_ssa_expr(f_tmpl):
@@ -2087,11 +2087,11 @@ def _try_hoist_homomorphism_from_reduce(
   legacy_var_uids: set[int],
   in_map: bool = False,
 ) -> tuple[ssa.Reduce, ssa.Const] | None:
-  """Hoist a proven distributive loop-invariant factor or scalar homomorphism out of ``red``.
+  """Hoist a proven distributive loop-invariant factor or scalar homomorphism out of `red`.
 
   All distributivity and homomorphism laws are proved by
-  :func:`~parakeet.transforms.algebraic_properties.infer_homomorphism_ir`
-  (backed by :func:`~parakeet.transforms.algebraic_properties.analyze_combiner_ir`).
+  `infer_homomorphism_ir`
+  (backed by `analyze_combiner_ir`).
   """
   if len(red.folds) != 1 or red.folds[0].carries:
     return None
@@ -2285,7 +2285,7 @@ def _is_last_index_ssa(
   same_dim,
   depth: int = 0,
 ) -> bool:
-  """Recognize ``N - 1``, ``N + (-1)``, and negative-index wrap ``select(N - 1 < 0, (N - 1) + N, N - 1)``."""
+  """Recognize `N - 1`, `N + (-1)`, and negative-index wrap `select(N - 1 < 0, (N - 1) + N, N - 1)`."""
   if depth > 8:
     return False
   if isinstance(idx_expr, ssa.Val) and idx_expr.uid in const_defs:
@@ -2326,7 +2326,7 @@ def _is_last_index_ssa(
 
 
 def _recur_to_reduce_fold(rec: ssa.Recur) -> tuple[ir.Fold, bool] | None:
-  """Convert a 1-D single-field scan ``ssa.Recur`` into an equivalent ``ir.Fold`` + ``parallel`` flag."""
+  """Convert a 1-D single-field scan `ssa.Recur` into an equivalent `ir.Fold` + `parallel` flag."""
   if not rec.is_1d_scan or len(rec.results) != 1 or len(rec.fields) != 1:
     return None
   scan_val = rec.results[0]
@@ -2407,7 +2407,7 @@ def _eliminate_terminal_scans_in_block(
   is_top_level: bool,
   use_counts_box: list[dict[int, int] | None] | None = None,
 ) -> bool:
-  """Replace ``TensorGet(ssa.Recur(1D scan), (N - 1,))`` with ``ssa.Reduce`` when the scan tensor has no other uses."""
+  """Replace `TensorGet(ssa.Recur(1D scan), (N - 1,))` with `ssa.Reduce` when the scan tensor has no other uses."""
   if use_counts_box is None:
     use_counts_box = [None]
   changed = False
@@ -2548,9 +2548,9 @@ def _collect_legacy_var_uids(fn: ssa.Function) -> set[int]:
 def ssa_algebraic_reassociate(fn: ssa.Function, *, fast_math: bool = False) -> bool:
   """Run algebraic reassociation & simplification directly on 5-op SSA IR:
 
-  1. Flatten nested associative ``ssa.Reduce`` (both direct and ``Reduce(Map(..., Reduce))``).
-  2. Hoist pure loop-invariant distributive factors and scalar homomorphisms out of ``ssa.Reduce``.
-  3. Eliminate terminal 1-D scan buffers (``TensorGet(ssa.Recur(1D scan), (N - 1,)) -> ssa.Reduce``).
+  1. Flatten nested associative `ssa.Reduce` (both direct and `Reduce(Map(..., Reduce))`).
+  2. Hoist pure loop-invariant distributive factors and scalar homomorphisms out of `ssa.Reduce`.
+  3. Eliminate terminal 1-D scan buffers (`TensorGet(ssa.Recur(1D scan), (N - 1,)) -> ssa.Reduce`).
   """
   result_uids = _collect_fn_result_uids(fn)
   _, _, _, same_dim, same_shape = _make_dim_resolver(fn)

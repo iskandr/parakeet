@@ -1,8 +1,8 @@
-"""Thin stateless Apple Metal Shading Language emitter over verified :mod:`kernel_ir` (#761).
+"""Thin stateless Apple Metal Shading Language emitter over verified `kernel_ir` (#761).
 
-Reuses the shared C-family :func:`~parakeet.backends.kernel_emit_cuda.emit_cfamily_stmt`
-printer under ``dialect="metal"`` so CUDA and Metal lowerings share one verified
-:class:`~parakeet.backends.kernel_ir.KernelFn` representation.
+Reuses the shared C-family `emit_cfamily_stmt`
+printer under `dialect="metal"` so CUDA and Metal lowerings share one verified
+`KernelFn` representation.
 """
 
 from __future__ import annotations
@@ -22,7 +22,7 @@ def emit_metal_kernel(
   *,
   verify: bool = True,
 ) -> str:
-  """Verify ``fn`` via :func:`verify_kernel_ir` and print Apple Metal Shading Language source."""
+  """Verify `fn` via `verify_kernel_ir` and print Apple Metal Shading Language source."""
   if verify:
     verify_kernel_ir(fn)
 
@@ -77,7 +77,7 @@ def emit_metal_kernel_plan(
   extra: dict | None = None,
   verify: bool = True,
 ) -> KernelPlan:
-  """Verify and emit ``fn`` into a Metal :class:`KernelPlan`."""
+  """Verify and emit `fn` into a Metal `KernelPlan`."""
   source = emit_metal_kernel(fn, em, prelude, verify=verify)
   return KernelPlan(
     loop=loop,

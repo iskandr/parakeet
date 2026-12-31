@@ -1,11 +1,11 @@
 """Minimal, JIT-compilable optimizers for Parakeet models and parameter trees.
 
-Both functional update steps (:func:`sgd_step`, :func:`adam_step`) and a
-stateful :class:`Adam` helper are provided. Functional steps work identically
-in plain Python and inside ``@par.jit`` via :func:`parakeet.tree.tree_map_floating`,
+Both functional update steps (`sgd_step`, `adam_step`) and a
+stateful `Adam` helper are provided. Functional steps work identically
+in plain Python and inside `@par.jit` via `parakeet.tree.tree_map_floating`,
 leaving static module attributes and non-floating buffers (such as boolean
 masks or integer lookup tables) untouched while preserving each parameter's
-exact floating-point dtype (e.g. ``float32`` stays ``float32``).
+exact floating-point dtype (e.g. `float32` stays `float32`).
 """
 
 from __future__ import annotations
@@ -16,23 +16,23 @@ from .tree import tree_map_floating
 
 
 def sgd_step(params, grads, lr=1e-2):
-  """One SGD update step over floating parameter leaves (Python or inside ``@par.jit``)."""
+  """One SGD update step over floating parameter leaves (Python or inside `@par.jit`)."""
   return tree_map_floating(lambda p, g: (p - lr * g).astype(p.dtype), params, grads)
 
 
 def adam_init(params):
-  """Create zero-initialized ``(m, v)`` moment trees matching floating leaves of ``params``."""
+  """Create zero-initialized `(m, v)` moment trees matching floating leaves of `params`."""
   return tree_map_floating(np.zeros_like, params), tree_map_floating(np.zeros_like, params)
 
 
 def adam_step(params, grads, m, v, step, lr=3e-3, b1=0.9, b2=0.99, eps=1e-8):
-  """One standard Adam update step returning ``(new_params, new_m, new_v)``.
+  """One standard Adam update step returning `(new_params, new_m, new_v)`.
 
   Matches PyTorch and JAX Adam bias correction
-  (``(lr * m / (1 - b1**step)) / (sqrt(v / (1 - b2**step)) + eps)``),
-  preserves each parameter leaf's dtype (``float32`` stays ``float32``), and
-  works both in plain Python and inside ``@par.jit`` (e.g. fused with
-  ``par.value_and_grad`` for zero-round-trip GPU training steps).
+  (`(lr * m / (1 - b1**step)) / (sqrt(v / (1 - b2**step)) + eps)`),
+  preserves each parameter leaf's dtype (`float32` stays `float32`), and
+  works both in plain Python and inside `@par.jit` (e.g. fused with
+  `par.value_and_grad` for zero-round-trip GPU training steps).
   """
   m_next = tree_map_floating(lambda mi, g: (b1 * mi + (1.0 - b1) * g).astype(mi.dtype), m, grads)
   v_next = tree_map_floating(lambda vi, g: (b2 * vi + (1.0 - b2) * g * g).astype(vi.dtype), v, grads)
@@ -63,7 +63,7 @@ def adam_step_inplace(params, grads, m, v, step, lr=3e-3, b1=0.9, b2=0.99, eps=1
 
 
 class Adam:
-  """Stateful Pythonic Adam optimizer wrapping :func:`adam_step`."""
+  """Stateful Pythonic Adam optimizer wrapping `adam_step`."""
 
   def __init__(self, params, lr: float = 3e-3, betas: tuple[float, float] = (0.9, 0.99), eps: float = 1e-8):
     self.lr = lr

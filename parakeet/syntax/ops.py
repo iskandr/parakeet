@@ -160,7 +160,7 @@ def _fold(op: str, args: tuple[Const, ...], type: ScalarType) -> Const | None:
 
 
 def prim(op: str, args: tuple[Expr, ...], type: ScalarType) -> Expr:
-  """Build ``op(*args)`` of result type ``type``, folding and simplifying."""
+  """Build `op(*args)` of result type `type`, folding and simplifying."""
   if all(isinstance(a, Const) for a in args):
     folded = _fold(op, args, type)  # type: ignore[arg-type]
     if folded is not None:
@@ -205,7 +205,7 @@ def prim(op: str, args: tuple[Expr, ...], type: ScalarType) -> Expr:
 
 
 def retype(e: Expr, type: ScalarType) -> Expr:
-  """Reinterpret ``e`` as ``type`` when only the weak flag differs."""
+  """Reinterpret `e` as `type` when only the weak flag differs."""
   if e.type is type:
     return e
   assert e.type.name == type.name, (e.type, type)  # type: ignore[union-attr]
@@ -218,7 +218,7 @@ _I64_MIN, _I64_MAX = -(2**63), 2**63 - 1
 
 
 def cast(e: Expr, type: ScalarType) -> Expr:
-  """Convert ``e`` to ``type`` with C/NumPy cast semantics."""
+  """Convert `e` to `type` with C/NumPy cast semantics."""
   src = e.type
   assert isinstance(src, ScalarType), src
   if src is type:
@@ -259,7 +259,7 @@ def imul(a, b) -> Expr:
 
 
 def idiv(a, b) -> Expr:
-  """Floor division of index values (callers guarantee ``b != 0``)."""
+  """Floor division of index values (callers guarantee `b != 0`)."""
   return prim("floordiv", (_i(a), _i(b)), I)
 
 

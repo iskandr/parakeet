@@ -1,21 +1,21 @@
 """Unified KernelIR lowering for GPU reductions, scans, filters, and scatters (#761 Step 1B).
 
-Replaces legacy raw-string emitter ``monoid_reduce_gpu.py`` (-3,004 LOC) by lowering
+Replaces legacy raw-string emitter `monoid_reduce_gpu.py` (-3,004 LOC) by lowering
 all 7 generalized collective/scatter kernel families into verified
-:class:`~parakeet.backends.kernel_ir.KernelFn` trees emitted via
-:mod:`parakeet.backends.kernel_emit_cuda` and
-:mod:`parakeet.backends.kernel_emit_metal`:
+`KernelFn` trees emitted via
+`parakeet.backends.kernel_emit_cuda` and
+`parakeet.backends.kernel_emit_metal`:
 
-* Column reductions (``ColumnReducePlan``)
-* Warp / Metal simdgroup row-pipeline reductions (``WarpRowReducePlan`` — ONE shared builder for CUDA & Metal)
-* SMEM-privatized 2-D row-indexed atomic scatters (``generate_row_scatter_cuda_kernel``)
-* Single-pass decoupled look-back chained scans (``ChainedScanPlan``)
-* Multi-block coalesced grid-stride / ordered block reductions (``BlockReducePlan``)
-* Warp-ballot stream compaction filters (``BlockFilterPlan``)
-* Multi-target SMEM-privatized block scatters (``BlockScatterPlan``)
+* Column reductions (`ColumnReducePlan`)
+* Warp / Metal simdgroup row-pipeline reductions (`WarpRowReducePlan` — ONE shared builder for CUDA & Metal)
+* SMEM-privatized 2-D row-indexed atomic scatters (`generate_row_scatter_cuda_kernel`)
+* Single-pass decoupled look-back chained scans (`ChainedScanPlan`)
+* Multi-block coalesced grid-stride / ordered block reductions (`BlockReducePlan`)
+* Warp-ballot stream compaction filters (`BlockFilterPlan`)
+* Multi-target SMEM-privatized block scatters (`BlockScatterPlan`)
 
-All combiners are analyzed via :func:`~parakeet.transforms.tiling.analyze_fold_monoid`
-and :func:`~parakeet.transforms.algebraic_properties.analyze_combiner_ir` — never
+All combiners are analyzed via `analyze_fold_monoid`
+and `analyze_combiner_ir` — never
 restricted to hardcoded scalar operator allowlists.
 """
 
@@ -125,7 +125,7 @@ def _fold_init_combine_stmts(
   tag_prefix: str,
   bcast_uids: set[int] = frozenset(),  # type: ignore[assignment]
 ) -> tuple[list[KernelStmt], set[int]]:
-  """Build KernelIR statements applying non-trivial ``Fold.init`` and binding fold results."""
+  """Build KernelIR statements applying non-trivial `Fold.init` and binding fold results."""
   stmts: list[KernelStmt] = []
   bound_uids: set[int] = set()
   for fi, (f, info) in enumerate(zip(folds, infos, strict=True)):
@@ -196,7 +196,7 @@ def build_column_reduce_kernel_fn(
   *,
   target: TargetProfile | None = None,
 ) -> tuple[KernelFn, list[ir.Var], list[ir.Var], set[int]]:
-  """Lower a generalized ``ColumnReducePlan`` into a typed :class:`KernelFn`."""
+  """Lower a generalized `ColumnReducePlan` into a typed `KernelFn`."""
   plan = loop.column_reduce
   assert plan is not None
   red = plan.reduce
@@ -501,7 +501,7 @@ def generate_column_reduce_cuda_kernel(
   *,
   target: TargetProfile | None = None,
 ) -> KernelPlan:
-  """Generate a CUDA column-reduce kernel (all combiners) verified through ``KernelIR``."""
+  """Generate a CUDA column-reduce kernel (all combiners) verified through `KernelIR`."""
   fn, scalars, bufs, written = build_column_reduce_kernel_fn(loop, free, em, column_reduce_geometry, target=target)
   return emit_cuda_kernel_plan(
     loop,
@@ -526,7 +526,7 @@ def generate_column_reduce_cuda_kernel_general(
   *,
   target: TargetProfile | None = None,
 ) -> KernelPlan:
-  """Generalized CUDA column-reduce kernel lowered and verified through ``KernelIR``."""
+  """Generalized CUDA column-reduce kernel lowered and verified through `KernelIR`."""
   _ = emit_decl_locals
   fn, scalars, bufs, written = build_column_reduce_kernel_fn(
     loop, free, em, column_reduce_geometry_fn or column_reduce_geometry, target=target
@@ -559,11 +559,11 @@ def hoist_warp_reduce_plan(
   list[tuple[list[ir.Assign], list[ir.Stmt], list[ir.Expr], list[list[ir.Expr]]]],
   tuple[list[ir.Assign], list[ir.Stmt]] | None,
 ]:
-  """General warp-scope LICM + cross-stage CSE + alias/reciprocal hoisting for ``WarpRowReducePlan``.
+  """General warp-scope LICM + cross-stage CSE + alias/reciprocal hoisting for `WarpRowReducePlan`.
 
-  Hoists row-constant read-only ``Load``s, pure float/index expressions, and float32 loop-invariant
-  reciprocals out of every ``k`` reduction/epilogue loop so they execute once per row instead of
-  ``K / 32`` times. Shared by both CUDA C and direct PTX warp-reduce emitters.
+  Hoists row-constant read-only `Load`s, pure float/index expressions, and float32 loop-invariant
+  reciprocals out of every `k` reduction/epilogue loop so they execute once per row instead of
+  `K / 32` times. Shared by both CUDA C and direct PTX warp-reduce emitters.
   """
   all_written_bufs: set[int] = {
     s.buf.uid
@@ -787,7 +787,7 @@ def build_warp_reduce_kernel_fn(
   max_buffers: int = 28,
   target: TargetProfile | None = None,
 ) -> tuple[KernelFn, list[ir.Var], list[ir.Var], set[int]] | None:
-  """Lower ``WarpRowReducePlan`` into ONE shared :class:`KernelFn` targeting CUDA or Metal."""
+  """Lower `WarpRowReducePlan` into ONE shared `KernelFn` targeting CUDA or Metal."""
   plan = loop.warp_reduce
   if plan is None or not plan.stages:
     return None
@@ -1245,7 +1245,7 @@ def generate_warp_reduce_cuda_kernel(
   *,
   target: TargetProfile | None = None,
 ) -> KernelPlan | None:
-  """Generate a CUDA 1-warp-per-row coalesced row-pipeline kernel (all combiners) via ``KernelIR``."""
+  """Generate a CUDA 1-warp-per-row coalesced row-pipeline kernel (all combiners) via `KernelIR`."""
   built = build_warp_reduce_kernel_fn(loop, free, em, is_metal=False, target=target)
   if built is None:
     return None
@@ -1272,7 +1272,7 @@ def generate_warp_reduce_cuda_kernel_general(
   *,
   target: TargetProfile | None = None,
 ) -> KernelPlan | None:
-  """Generate a generalized CUDA 1-warp-per-row coalesced row-pipeline kernel via ``KernelIR``."""
+  """Generate a generalized CUDA 1-warp-per-row coalesced row-pipeline kernel via `KernelIR`."""
   _ = emit_decl_locals
   return generate_warp_reduce_cuda_kernel(loop, free, em, prelude, target=target)
 
@@ -1286,7 +1286,7 @@ def generate_warp_reduce_metal_kernel(
   max_buffers: int = 28,
   target: TargetProfile | None = None,
 ) -> KernelPlan | None:
-  """Generate a Metal 1-simdgroup-per-row coalesced row-pipeline kernel via ``KernelIR``."""
+  """Generate a Metal 1-simdgroup-per-row coalesced row-pipeline kernel via `KernelIR`."""
   built = build_warp_reduce_kernel_fn(loop, free, em, is_metal=True, max_buffers=max_buffers, target=target)
   if built is None:
     return None
@@ -1312,7 +1312,7 @@ def generate_warp_reduce_metal_kernel(
 def _extract_linear_col_index(
   idx: ir.Expr, col_uid: int, row_defined: set[int]
 ) -> tuple[ir.Expr, ir.Expr, ir.Expr | None] | None:
-  """Match ``base + dest_row * stride + col_var`` (commutatively)."""
+  """Match `base + dest_row * stride + col_var` (commutatively)."""
 
   def _uses(e: ir.Expr, uid: int) -> bool:
     return any(isinstance(x, ir.Var) and x.uid == uid for x in ir.walk_expr(e))
@@ -1363,7 +1363,7 @@ def _extract_linear_col_index(
 
 
 def _infer_row_bound(dest_row: ir.Expr, row_stmts: list[ir.Stmt], free_scalar_uids: set[int]) -> ir.Expr | None:
-  """Infer a loop-invariant upper bound ``V`` such that ``0 <= dest_row < V``."""
+  """Infer a loop-invariant upper bound `V` such that `0 <= dest_row < V`."""
   if not isinstance(dest_row, ir.Var):
     return None
   dr_uid = dest_row.uid
@@ -1423,7 +1423,7 @@ def generate_row_scatter_cuda_kernel(
   sm_count: int = 0,
   target: TargetProfile | None = None,
 ) -> KernelPlan | None:
-  """Lower an SMEM-privatized column-tiled 2-D row atomic scatter kernel via ``KernelIR``."""
+  """Lower an SMEM-privatized column-tiled 2-D row atomic scatter kernel via `KernelIR`."""
   from .cuda import match_grid_stride_map
 
   gs = match_grid_stride_map(loop)
@@ -1811,7 +1811,7 @@ def generate_chained_scan_cuda_kernel(
   *,
   target: TargetProfile | None = None,
 ) -> KernelPlan | None:
-  """Lower a single-pass decoupled look-back ``ChainedScanPlan`` via ``KernelIR``."""
+  """Lower a single-pass decoupled look-back `ChainedScanPlan` via `KernelIR`."""
   plan = loop.chained_scan
   if plan is None:
     return None
@@ -2201,7 +2201,7 @@ def generate_block_reduce_cuda_kernel(
   *,
   target: TargetProfile | None = None,
 ) -> KernelPlan | None:
-  """Lower a generalized multi-block ``BlockReducePlan`` via ``KernelIR``."""
+  """Lower a generalized multi-block `BlockReducePlan` via `KernelIR`."""
   plan = loop.block_reduce
   if plan is None:
     return None
@@ -2527,7 +2527,7 @@ def generate_block_filter_cuda_kernel(
   *,
   target: TargetProfile | None = None,
 ) -> KernelPlan | None:
-  """Lower a warp-ballot ``BlockFilterPlan`` (count or write mode) via ``KernelIR``."""
+  """Lower a warp-ballot `BlockFilterPlan` (count or write mode) via `KernelIR`."""
   plan = loop.block_filter
   if plan is None or not isinstance(plan.n, (ir.Const, ir.Var)):
     return None
@@ -2772,7 +2772,7 @@ def generate_block_scatter_cuda_kernel(
   *,
   target: TargetProfile | None = None,
 ) -> KernelPlan | None:
-  """Lower a multi-target SMEM-privatized ``BlockScatterPlan`` via ``KernelIR``."""
+  """Lower a multi-target SMEM-privatized `BlockScatterPlan` via `KernelIR`."""
   plan = loop.block_scatter
   if plan is None or not plan.updates:
     return None

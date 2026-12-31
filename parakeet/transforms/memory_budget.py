@@ -2,10 +2,10 @@
 
 Estimates peak live buffer bytes over operator/lowered IR (both input tensors
 and materialized intermediates) and uses proven algebraic properties from
-:mod:`parakeet.transforms.algebraic_properties` and
-:mod:`parakeet.transforms.algebraic_graph` to automatically strip-mine large
+`parakeet.transforms.algebraic_properties` and
+`parakeet.transforms.algebraic_graph` to automatically strip-mine large
 maps, associative reductions, and associative prefix scans into chunks that
-stay within ``parakeet.config.vram_budget_bytes``.
+stay within `parakeet.config.vram_budget_bytes`.
 """
 
 from __future__ import annotations
@@ -74,7 +74,7 @@ class FootprintReport:
 
 
 def _wrap_int(val: int, tp) -> int | None:
-  """Apply exact fixed-width integer/boolean wrap semantics for IR ``ScalarType`` ``tp``."""
+  """Apply exact fixed-width integer/boolean wrap semantics for IR `ScalarType` `tp`."""
   strong = getattr(tp, "strong", tp)
   kind = getattr(strong, "kind", "")
   if kind == "b":
@@ -237,8 +237,8 @@ def _eval_int_expr(e: ir.Expr, env: dict[int, int]) -> int | None:
 
 
 def _eval_alloc_count_upper_bound(e: ir.Expr, env: dict[int, int], chunk_upper: dict[int, int]) -> int | None:
-  """Evaluate a sound upper bound for an ``Alloc.count`` expression involving
-  exact scalars in ``env`` and/or ``@num_chunks`` runtime upper bounds in ``chunk_upper``."""
+  """Evaluate a sound upper bound for an `Alloc.count` expression involving
+  exact scalars in `env` and/or `@num_chunks` runtime upper bounds in `chunk_upper`."""
   exact = _eval_int_expr(e, env)
   if exact is not None:
     return exact
@@ -281,7 +281,7 @@ def _eval_alloc_count_upper_bound(e: ir.Expr, env: dict[int, int], chunk_upper: 
 
 
 def _num_chunks_upper_bound(total: int, max_device_chunks: int | None) -> int:
-  """Conservative upper bound matching ``parakeet_num_chunks`` in ``runtime_c.py``."""
+  """Conservative upper bound matching `parakeet_num_chunks` in `runtime_c.py`."""
   if total <= 0:
     return 0
   cpu_cap = max(1, int(config.num_threads) * 4)
@@ -295,7 +295,7 @@ def _num_chunks_upper_bound(total: int, max_device_chunks: int | None) -> int:
 
 
 def _eval_buf_expr_targets(e: ir.Expr, env: dict[int, int], buf_aliases: dict[int, set[int]]) -> set[int]:
-  """Resolve a ``BufType`` expression to the underlying allocation/buffer UIDs it may alias."""
+  """Resolve a `BufType` expression to the underlying allocation/buffer UIDs it may alias."""
   if isinstance(e, ir.Var):
     return set(buf_aliases.get(e.uid, {e.uid}))
   if isinstance(e, ir.Prim) and e.op == "select" and len(e.args) == 3:
@@ -311,7 +311,7 @@ def _eval_buf_expr_targets(e: ir.Expr, env: dict[int, int], buf_aliases: dict[in
 
 
 def _collect_buf_reads_in_stmt(s: ir.Stmt) -> set[int]:
-  """Collect all ``BufType`` ``Var.uid``s read, stored, incref'd, or released anywhere in ``s``."""
+  """Collect all `BufType` `Var.uid`s read, stored, incref'd, or released anywhere in `s`."""
   uids: set[int] = set()
   for sub_s in ir.walk_stmts([s]):
     if isinstance(sub_s, ir.Release):
@@ -336,7 +336,7 @@ def _collect_buf_uids_in_results(results: list) -> set[int]:
 
 
 def _is_bool_unit_inc(val: ir.Expr, target_uid: int) -> bool:
-  """Return True if ``val`` is ``target + Cast(Bool -> int)`` or ``target + Const(1)``."""
+  """Return True if `val` is `target + Cast(Bool -> int)` or `target + Const(1)`."""
   if not isinstance(val, ir.Prim) or val.op != "add" or len(val.args) != 2:
     return False
   a, b = val.args
@@ -420,10 +420,10 @@ def _find_bool_counter_uids(loop: ir.ForRange, init_zero_uids: set[int]) -> set[
 
 
 def _prove_parloop_filter_count_buf(s: ir.ParLoop, env: dict[int, int]) -> tuple[int, int, int] | None:
-  """Detect parallel ``IndexFilter`` count pass: ``ParLoop(total=n)`` storing per-chunk
-  0/1 survivor counts into ``starts[chunk]`` -> proves ``sum(starts) <= max(n, 0)``.
+  """Detect parallel `IndexFilter` count pass: `ParLoop(total=n)` storing per-chunk
+  0/1 survivor counts into `starts[chunk]` -> proves `sum(starts) <= max(n, 0)`.
 
-  Validates the reaching definition at the exact ``Store`` site and rejects any extra
+  Validates the reaching definition at the exact `Store` site and rejects any extra
   stores or nested control flow.
   """
   if not isinstance(s.nchunks, ir.Var):
@@ -493,10 +493,10 @@ def _prove_parloop_filter_count_buf(s: ir.ParLoop, env: dict[int, int]) -> tuple
 def _prove_prefix_sum_loop_upper(
   loop: ir.ForRange, pre_env: dict[int, int], buf_sum_upper: dict[int, tuple[int, int]]
 ) -> dict[int, int]:
-  """Detect ``ForRange(c, 0, nchunks, 1)`` summing a ``buf_sum_upper`` count buffer into ``running``.
+  """Detect `ForRange(c, 0, nchunks, 1)` summing a `buf_sum_upper` count buffer into `running`.
 
-  Tracks reaching definitions sequentially through ``loop.body`` so intervening
-  reassignments (e.g. ``t = 1024`` between ``t = counts[c]`` and ``running += t``) or
+  Tracks reaching definitions sequentially through `loop.body` so intervening
+  reassignments (e.g. `t = 1024` between `t = counts[c]` and `running += t`) or
   stores that modify the read element before loading conservatively invalidate the proof.
   """
   if not buf_sum_upper or not (isinstance(loop.step, ir.Const) and int(loop.step.value) == 1):
@@ -585,7 +585,7 @@ def _analyze_body_footprint(
   synth_counter: list[int] | None = None,
 ) -> tuple[int, list[BufferFootprint], list[int], list[int | None], list[str], dict[int, tuple[str, int]]]:
   """Analyze peak temp bytes, buffer footprints, escaping output sizes/values, unknown allocs,
-  and live-at-exit allocations (mutating ``env``, ``chunk_upper``, and ``buf_aliases`` in place)."""
+  and live-at-exit allocations (mutating `env`, `chunk_upper`, and `buf_aliases` in place)."""
   n_stmts = max(len(body), 1)
   alloc_bytes: dict[int, tuple[str, int, int]] = {}  # uid -> (name, nbytes, alloc_stmt_idx)
   last_use: dict[int, int] = {}
@@ -1208,7 +1208,7 @@ def _analyze_body_footprint(
 
 
 def _is_resident_cuda_leaf(lv: Any) -> bool:
-  """Return True if ``lv`` is already resident in CUDA VRAM (already reflected in cuMemGetInfo free)."""
+  """Return True if `lv` is already resident in CUDA VRAM (already reflected in cuMemGetInfo free)."""
   if getattr(lv, "__parakeet_device_array__", False):
     return getattr(lv, "device", None) == "cuda" and bool(getattr(lv, "on_device", False))
   if getattr(lv, "__parakeet_cuda_buffer__", False):
@@ -1222,10 +1222,10 @@ def _is_resident_cuda_leaf(lv: Any) -> bool:
 def estimate_peak_footprint(
   fn: ir.Function, leaves: list | None = None, *, max_device_chunks: int | None = None, _specialization=None
 ) -> FootprintReport:
-  """Estimate peak live buffer bytes (inputs + intermediates) for ``fn``.
+  """Estimate peak live buffer bytes (inputs + intermediates) for `fn`.
 
-  Uses exact runtime shapes when ``leaves`` are provided, falling back to
-  ``fn.dim_samples`` for offline inspection.
+  Uses exact runtime shapes when `leaves` are provided, falling back to
+  `fn.dim_samples` for offline inspection.
   """
   env: dict[int, int] = dict(fn.dim_samples)
   input_bufs: list[BufferFootprint] = []
@@ -1303,7 +1303,7 @@ def _spec_max_device_chunks(spec) -> int:
 
 
 def estimate_memory_footprint(fn, *args, backend: str | None = None) -> FootprintReport:
-  """Compile ``fn`` (without executing) for ``args`` and report its estimated peak live memory footprint."""
+  """Compile `fn` (without executing) for `args` and report its estimated peak live memory footprint."""
   from ..api import jit
 
   jfn = fn if isinstance(fn, jit) else jit(fn)
@@ -1436,7 +1436,7 @@ def _eval_ir_block_numpy(block: list[ir.Stmt], env: dict[int, Any], out_exprs: l
 
 
 def _const_matches_identity(expr: ir.Expr | None, ident_val: Any, op_hint: str | None) -> bool:
-  """True iff ``expr`` is None (unseeded) or a constant equal to the proven identity."""
+  """True iff `expr` is None (unseeded) or a constant equal to the proven identity."""
   if expr is None:
     return True
   if not isinstance(expr, ir.Const):
@@ -1471,10 +1471,10 @@ def _const_matches_identity(expr: ir.Expr | None, ident_val: Any, op_hint: str |
 
 
 def _compile_fold_combiner(fold: ir.Fold) -> tuple[Callable, bool, int] | None:
-  """Prove associativity of ``fold`` via ``analyze_combiner_ir`` and compile a vectorized
-  NumPy chunk-merge callable ``merge(left, right) -> merged``.
+  """Prove associativity of `fold` via `analyze_combiner_ir` and compile a vectorized
+  NumPy chunk-merge callable `merge(left, right) -> merged`.
 
-  Returns ``(merge_fn, is_exact_identity, arity)`` or ``None`` if not proven associative
+  Returns `(merge_fn, is_exact_identity, arity)` or `None` if not proven associative
   or not compilable.
   """
   from .algebraic_properties import analyze_combiner_ir
@@ -1553,7 +1553,7 @@ def _compile_fold_combiner(fold: ir.Fold) -> tuple[Callable, bool, int] | None:
 
 
 def _expr_uses_tainted_value(e: ir.Expr, tainted: set[int]) -> bool:
-  """True if ``e`` uses any uid in ``tainted`` as a data value (ignoring ``Load.index``)."""
+  """True if `e` uses any uid in `tainted` as a data value (ignoring `Load.index`)."""
   stack = [e]
   while stack:
     cur = stack.pop()
@@ -1571,17 +1571,17 @@ def _expr_uses_tainted_value(e: ir.Expr, tainted: set[int]) -> bool:
 
 
 def _normalize_slice_axes(slice_spec: list[bool] | list[int | None], axis: int = 0) -> list[int | None]:
-  """Convert either a legacy ``list[bool]`` mask (+ shared ``axis``) or per-arg ``list[int | None]``."""
+  """Convert either a legacy `list[bool]` mask (+ shared `axis`) or per-arg `list[int | None]`."""
   return [(axis if v else None) if isinstance(v, bool) else v for v in slice_spec]
 
 
 def _uses_axis_extent_or_coord_as_value(
   fn: ir.Function, slice_spec: list[bool] | list[int | None], axis: int = 0
 ) -> bool:
-  """True if the sliced axis extent ``N`` or axis coordinate flows into any data value or branch.
+  """True if the sliced axis extent `N` or axis coordinate flows into any data value or branch.
 
-  Prevents chunked streaming from silently altering functions like ``x + x.shape[axis]``,
-  ``x.mean(axis=axis)``, or ``x + np.arange(x.shape[axis])`` that depend on full ``N`` or global index.
+  Prevents chunked streaming from silently altering functions like `x + x.shape[axis]`,
+  `x.mean(axis=axis)`, or `x + np.arange(x.shape[axis])` that depend on full `N` or global index.
   """
   slice_axes = _normalize_slice_axes(slice_spec, axis)
   tainted: set[int] = set()
@@ -1595,7 +1595,7 @@ def _uses_axis_extent_or_coord_as_value(
     return False
 
   def _is_nonempty_axis_guard(cond: ir.Expr, cur_n_uids: set[int]) -> bool:
-    """Allow compiler-generated ``N > 0`` emptiness guards (e.g. from ``loop_lift``)."""
+    """Allow compiler-generated `N > 0` emptiness guards (e.g. from `loop_lift`)."""
     return (
       isinstance(cond, ir.Prim)
       and cond.op == "gt"
@@ -1841,7 +1841,7 @@ def _expr_has_load(e: ir.Expr) -> bool:
 def _shape_axis_stride_factors(
   shape: tuple[ir.Expr, ...], axis: int, scalar_defs: dict[int, ir.Expr]
 ) -> tuple[tuple, ...]:
-  """Canonical multiplicative factors of the C-contiguous stride along ``axis``: ``prod(shape[axis+1:])``."""
+  """Canonical multiplicative factors of the C-contiguous stride along `axis`: `prod(shape[axis+1:])`."""
   if axis + 1 >= len(shape):
     return ()
   factors: list[tuple] = []
@@ -1851,7 +1851,7 @@ def _shape_axis_stride_factors(
 
 
 def _normalize_mul_factors(factors: tuple[tuple, ...]) -> tuple[tuple, ...]:
-  """Fold integer constant factors so e.g. ``(3, 4)`` and ``(12,)`` compare equal."""
+  """Fold integer constant factors so e.g. `(3, 4)` and `(12,)` compare equal."""
   const_prod = 1
   non_const: list[tuple] = []
   for f in factors:
@@ -1887,8 +1887,8 @@ def _is_full_c_contiguous_result(
   *,
   expected_shape: tuple[ir.Expr, ...] | None = None,
 ) -> bool:
-  """Return True iff ``r`` has zero offset, standard positive C-contiguous
-  strides matching ``r.shape``, and (when given) exact ``expected_shape``."""
+  """Return True iff `r` has zero offset, standard positive C-contiguous
+  strides matching `r.shape`, and (when given) exact `expected_shape`."""
   if _expr_key(_resolve_scalar_expr(r.offset, scalar_defs)) != ("i", 0):
     return False
   if expected_shape is not None:
@@ -1904,7 +1904,7 @@ def _is_full_contiguous_or_fortran_result(
   r: ir.ArrayResult,
   scalar_defs: dict[int, ir.Expr],
 ) -> bool:
-  """Return True iff ``r`` has zero offset and exact C-contiguous or
+  """Return True iff `r` has zero offset and exact C-contiguous or
   Fortran-contiguous (e.g. transposed 2D VJP gradient) positive strides."""
   if _expr_key(_resolve_scalar_expr(r.offset, scalar_defs)) != ("i", 0):
     return False
@@ -1920,7 +1920,7 @@ def _is_exact_param_view_result(
   param: ir.ArrayParam,
   scalar_defs: dict[int, ir.Expr],
 ) -> bool:
-  """Return True iff ``r`` is the exact full, identity-layout view of ``param``."""
+  """Return True iff `r` is the exact full, identity-layout view of `param`."""
   if not (isinstance(r.buf, ir.Var) and r.buf.uid == param.buf.uid):
     return False
   if _expr_key(_resolve_scalar_expr(r.offset, scalar_defs)) != _expr_key(
@@ -1983,7 +1983,7 @@ def _is_exact_axis_index(
   *,
   outer_idx_uids: set[int] = frozenset(),
 ) -> bool:
-  """Strictly verify ``index_expr`` addresses exact coordinate ``iax_uid`` along ``info.axis``
+  """Strictly verify `index_expr` addresses exact coordinate `iax_uid` along `info.axis`
   (no reversal/shift/stride/wrap)."""
   resolved = _resolve_scalar_expr(index_expr, scalar_defs)
   terms = _flatten_add_terms(resolved)
@@ -2127,7 +2127,7 @@ def _stmt_touches_aligned(s: ir.Stmt, aligned: dict[int, _AlignedBufInfo]) -> bo
 
 
 def _is_aligned_buf_alias_assign(s: ir.Assign, aligned: dict[int, _AlignedBufInfo]) -> bool:
-  """True iff ``s`` is a pure ``BufType`` variable alias of a buffer in ``aligned``."""
+  """True iff `s` is a pure `BufType` variable alias of a buffer in `aligned`."""
   return isinstance(s.var.type, BufType) and isinstance(s.value, ir.Var) and s.value.uid in aligned
 
 
@@ -2140,8 +2140,8 @@ def _check_axis_map_stmt(
   *,
   allow_any_axis: bool = False,
 ) -> bool:
-  """Verify ``s`` is strictly independent along ``axis`` (or any single axis matching
-  ``nax_uids`` when ``allow_any_axis=True``), registering any written aligned bufs."""
+  """Verify `s` is strictly independent along `axis` (or any single axis matching
+  `nax_uids` when `allow_any_axis=True`), registering any written aligned bufs."""
   if s.ordered:
     return not _stmt_touches_aligned(s, aligned)
   if allow_any_axis:
@@ -2206,8 +2206,8 @@ def _check_axis_map_stmt(
 def _find_independent_output_axis(
   fn: ir.Function, slice_spec: list[bool] | list[int | None], axis: int = 0
 ) -> int | None:
-  """Sound static check: every output is strictly independent along a unique output axis ``out_ax``
-  whose extent matches the sliced input axis ``nax_uids``. Returns ``out_ax`` or ``None``."""
+  """Sound static check: every output is strictly independent along a unique output axis `out_ax`
+  whose extent matches the sliced input axis `nax_uids`. Returns `out_ax` or `None`."""
   aligned, nax_uids, scalar_defs = _init_axis_context(fn, slice_spec, axis=axis)
   if not aligned:
     return None
@@ -2259,7 +2259,7 @@ def _find_independent_output_axis(
 
 
 def _is_axis0_row_independent(fn: ir.Function, slice_spec: list[bool] | list[int | None]) -> bool:
-  """Sound static check: output row ``i`` depends exclusively on sliced inputs' row ``i``."""
+  """Sound static check: output row `i` depends exclusively on sliced inputs' row `i`."""
   return _find_independent_output_axis(fn, slice_spec, axis=0) == 0
 
 
@@ -2302,7 +2302,7 @@ def _is_float_scalar_type(tp) -> bool:
 
 
 def _is_lossless_add_cast(src_tp, dst_tp) -> bool:
-  """True iff ``cast(a) + cast(b) == cast(a + b)`` (identity or lossless widening;
+  """True iff `cast(a) + cast(b) == cast(a + b)` (identity or lossless widening;
   rejects float->int, narrowing, and widening from narrow wrapping integer types)."""
   s = getattr(src_tp, "strong", src_tp)
   d = getattr(dst_tp, "strong", dst_tp)
@@ -2356,7 +2356,7 @@ def _eval_n_degree(
   *,
   aligned: dict[int, _AlignedBufInfo] | None = None,
 ) -> Any:
-  """Evaluate strict homogeneity degree in ``N`` for ``e`` under ``(var_deg, buf_deg)``."""
+  """Evaluate strict homogeneity degree in `N` for `e` under `(var_deg, buf_deg)`."""
   if isinstance(e, ir.Const):
     v = e.value
     if not isinstance(v, (bool, np.bool_)) and isinstance(v, (int, float, np.integer, np.floating)):
@@ -2470,12 +2470,12 @@ def _match_linear_scaled_reduce_expr(
   *,
   forbidden_uids: set[int] | None = None,
 ) -> tuple[int, bool] | None:
-  """Match ``e`` as either a direct (or identity-cast) reference to a reduced var ``r in red_uids``,
-  OR a linear scalar scaling (with only lossless widening casts) of a single ``pure_add`` reduced
-  var (optionally divided once by a degree ``+1`` expression like ``float(N)`` or multiplied once
-  by ``1 / float(N)``).
+  """Match `e` as either a direct (or identity-cast) reference to a reduced var `r in red_uids`,
+  OR a linear scalar scaling (with only lossless widening casts) of a single `pure_add` reduced
+  var (optionally divided once by a degree `+1` expression like `float(N)` or multiplied once
+  by `1 / float(N)`).
 
-  Returns ``(red_uid, divided_by_n)`` or ``None`` if nonlinear / lossy / invalid.
+  Returns `(red_uid, divided_by_n)` or `None` if nonlinear / lossy / invalid.
   """
   if isinstance(e, ir.Var) and e.uid in red_uids:
     return e.uid, False
@@ -2548,7 +2548,7 @@ def _check_axis_map_degrees(
   *,
   map_ax: int | None,
 ) -> bool:
-  """Verify homogeneity degrees in ``N`` for an ``IndexMap`` and update ``buf_deg`` for written bufs."""
+  """Verify homogeneity degrees in `N` for an `IndexMap` and update `buf_deg` for written bufs."""
   local_deg = dict(var_deg)
   if map_ax is not None:
     local_deg[s.index[map_ax].uid] = _DEG_BAD
@@ -2726,10 +2726,10 @@ def _verify_batch_loop_body(
   var_deg: dict[int, Any] | None = None,
   buf_deg: dict[int, Any] | None = None,
 ) -> dict[int, tuple[Any, bool]] | None:
-  """Verify a batch ``ForRange(0, N, 1)`` accumulates purely additively into zeroed output buffer(s)
+  """Verify a batch `ForRange(0, N, 1)` accumulates purely additively into zeroed output buffer(s)
   with zero cross-row dependencies or loop-carried scalar state.
 
-  Returns ``{buf_uid: (elt_type, is_weighted_mean)}`` or ``None``.
+  Returns `{buf_uid: (elt_type, is_weighted_mean)}` or `None`.
   """
   iax_uid = loop.var.uid
   batch_assigned: set[int] = set()
@@ -2955,8 +2955,8 @@ def _verify_batch_accum_tile(
   var_deg: dict[int, Any] | None = None,
   buf_deg: dict[int, Any] | None = None,
 ) -> dict[int, tuple[Any, bool]] | None:
-  """Verify an ``IndexTile`` (or top-level ``ForRange``) accumulates purely additively over
-  the sliced axis ``nax_uids`` into zeroed output buffer(s) (e.g. fused MLP VJP ``ep_dk``/``ep_dv``)."""
+  """Verify an `IndexTile` (or top-level `ForRange`) accumulates purely additively over
+  the sliced axis `nax_uids` into zeroed output buffer(s) (e.g. fused MLP VJP `ep_dk`/`ep_dv`)."""
   local_defs = dict(scalar_defs)
   if isinstance(stmt, ir.IndexTile):
     if stmt.stages or any(_expr_mentions_any(d, nax_uids) for d in stmt.shape):
@@ -3052,7 +3052,7 @@ def _try_propagate_linear_add_map(
   scalar_out_map: dict[int, tuple[int, int]],
 ) -> list[tuple[int, Any, bool]] | None:
   """Recognize a pure linear copy or unscaled sum-reduction of a single additive reduced buffer
-  (e.g. ``for i: arr[i] = sum(dep_ext[i, k] for k in range(1))`` emitted by bias-grad unbroadcast)."""
+  (e.g. `for i: arr[i] = sum(dep_ext[i, k] for k in range(1))` emitted by bias-grad unbroadcast)."""
   if s.ordered or any(_expr_mentions_any(d, nax_uids) for d in s.shape):
     return None
   if _stmt_touches_aligned(s, aligned):
@@ -3134,9 +3134,9 @@ def _verify_reduce_stmt_general(
   var_deg: dict[int, Any] | None = None,
   buf_deg: dict[int, Any] | None = None,
 ) -> list[tuple[list[ir.Var], Callable, bool, bool]] | None:
-  """Verify ``red`` is a sound unmasked, exact-identity associative reduction along ``nax_uids``.
+  """Verify `red` is a sound unmasked, exact-identity associative reduction along `nax_uids`.
 
-  Returns ``[(result_vars_for_fold, merge_fn, is_pure_add, is_weighted_mean), ...]`` or ``None``.
+  Returns `[(result_vars_for_fold, merge_fn, is_pure_add, is_weighted_mean), ...]` or `None`.
   """
   if red.where is not None or red.pre or not red.folds or not red.shape:
     return None
@@ -3226,11 +3226,11 @@ def _analyze_streamable_reduce(
   *,
   track_n_degree: bool = False,
 ) -> _ReduceStreamPlan | None:
-  """Verify ``fn`` is strictly independent along ``axis`` upstream of 1+ associative
-  reductions or zeroed batch accumulations (scalar or coupled ``Fold``+``Carry``,
-  ``IndexMap(IndexReduce)``, fused ``IndexTile`` VJP accumulations like ``ep_dk``/``ep_dv``,
-  ``mean`` / ``par.grad(mean)`` weighted-mean reductions, single or multi-output tuple,
-  axis 0, non-0 axis like vocab ``V``, or cross-axis K-contractions)."""
+  """Verify `fn` is strictly independent along `axis` upstream of 1+ associative
+  reductions or zeroed batch accumulations (scalar or coupled `Fold`+`Carry`,
+  `IndexMap(IndexReduce)`, fused `IndexTile` VJP accumulations like `ep_dk`/`ep_dv`,
+  `mean` / `par.grad(mean)` weighted-mean reductions, single or multi-output tuple,
+  axis 0, non-0 axis like vocab `V`, or cross-axis K-contractions)."""
   aligned, nax_uids, scalar_defs = _init_axis_context(fn, slice_spec, axis=axis)
   if not aligned or not fn.results:
     return None
@@ -3721,7 +3721,7 @@ def _verify_scan_stmt_general(
   out_shape: tuple[ir.Expr, ...],
   outer_idx_uids: set[int] = frozenset(),
 ) -> tuple[list[int], Callable] | None:
-  """Verify ``sc`` is an associative prefix scan along ``nax_uids`` (1D or batched ND, scalar or coupled)."""
+  """Verify `sc` is an associative prefix scan along `nax_uids` (1D or batched ND, scalar or coupled)."""
   if not (isinstance(sc.n, ir.Var) and sc.n.uid in nax_uids):
     return None
   fold = sc.fold
@@ -3787,8 +3787,8 @@ def _verify_scan_stmt_general(
 def _analyze_streamable_scan(
   fn: ir.Function, slice_spec: list[bool] | list[int | None], axis: int = 0
 ) -> _ScanStreamPlan | None:
-  """Verify ``fn`` is strictly independent along ``axis`` upstream of a single associative
-  1D or batched 2D/ND prefix scan (scalar or coupled ``Fold``+``Carry``)."""
+  """Verify `fn` is strictly independent along `axis` upstream of a single associative
+  1D or batched 2D/ND prefix scan (scalar or coupled `Fold`+`Carry`)."""
   slice_axes = _normalize_slice_axes(slice_spec, axis)
   if any(ax is not None and ax != axis for ax in slice_axes):
     return None
@@ -3926,7 +3926,7 @@ def _make_binop_merge(op: str, elt_type) -> Callable:
 
 
 def _scatter_identity_matches(init_expr: ir.Expr | None, op: str) -> bool:
-  """True iff ``init_expr`` (``None`` for ``Alloc(zero=True)``) is the exact identity of ``op``."""
+  """True iff `init_expr` (`None` for `Alloc(zero=True)`) is the exact identity of `op`."""
   if op in ("add", "bitor", "bitxor"):
     if init_expr is None:
       return True
@@ -3949,9 +3949,9 @@ def _compile_scatter_fold_combiner(
   buf_init_exprs: list[ir.Expr | None],
   buf_elts: list[Any],
 ) -> tuple[Callable, int] | None:
-  """Analyze a custom ``IndexScatter`` ``ir.Fold`` combiner via ``analyze_combiner_ir``.
+  """Analyze a custom `IndexScatter` `ir.Fold` combiner via `analyze_combiner_ir`.
 
-  Returns ``(merge_fn, arity)`` iff the combiner is proven associative and commutative,
+  Returns `(merge_fn, arity)` iff the combiner is proven associative and commutative,
   every fresh buffer's initialization matches its proven two-sided identity, and the
   combiner compiles cleanly to a vectorized NumPy chunk-merge callable.
   """
@@ -4010,7 +4010,7 @@ class _ScatterStreamPlan:
 
 
 def _match_const_fill_map(s: ir.IndexMap) -> tuple[int, ir.Expr] | None:
-  """Match ``IndexMap(shape=..., body=[Store(dst, flat_idx, Const(v))])``."""
+  """Match `IndexMap(shape=..., body=[Store(dst, flat_idx, Const(v))])`."""
   if s.ordered:
     return None
   stores = [sub for sub in s.body if isinstance(sub, ir.Store)]
@@ -4031,7 +4031,7 @@ def _match_const_fill_map(s: ir.IndexMap) -> tuple[int, ir.Expr] | None:
 def _match_full_copy_map(
   s: ir.IndexMap, param_info: dict[int, tuple[int, ir.ArrayParam]], scalar_defs: dict[int, ir.Expr]
 ) -> tuple[int, int] | None:
-  """Match ``IndexMap`` copying an entire un-sliced ``ArrayParam`` into freshly allocated ``dst``."""
+  """Match `IndexMap` copying an entire un-sliced `ArrayParam` into freshly allocated `dst`."""
   if s.ordered:
     return None
   stores = [sub for sub in s.body if isinstance(sub, ir.Store)]
@@ -4062,14 +4062,14 @@ def _match_full_copy_map(
 def _analyze_streamable_scatter(
   fn: ir.Function, slice_spec: list[bool] | list[int | None], axis: int = 0
 ) -> _ScatterStreamPlan | None:
-  """Verify ``fn`` computes output(s) via ``IndexScatter`` over an independent sliced input axis.
+  """Verify `fn` computes output(s) via `IndexScatter` over an independent sliced input axis.
 
   Supports:
-  - Fresh identity-initialized targets (``np.zeros`` / ``par.scatter_add`` / ``scatter_reduce``
-    with ``add``, ``mul``, ``min``, ``max``, ``bitand``, ``bitor``, ``bitxor``) merged via
+  - Fresh identity-initialized targets (`np.zeros` / `par.scatter_add` / `scatter_reduce`
+    with `add`, `mul`, `min`, `max`, `bitand`, `bitor`, `bitxor`) merged via
     the exact associative+commutative combiner.
-  - Passed-target copy-and-scatter (``out = h.copy(); np.add.at(out, idx, vals); return out``)
-    or in-place scatter (``np.add.at(h, idx, vals); return h``), including ``assign``, by
+  - Passed-target copy-and-scatter (`out = h.copy(); np.add.at(out, idx, vals); return out`)
+    or in-place scatter (`np.add.at(h, idx, vals); return h`), including `assign`, by
     chaining chunks sequentially so the initial target is applied exactly once.
   - Strictly rejects non-identity fresh initializations and global-index/extent dependencies.
   """
@@ -4431,9 +4431,9 @@ class _ConcatStreamPlan:
 def _analyze_streamable_filter(
   fn: ir.Function, slice_spec: list[bool] | list[int | None], axis: int = 0
 ) -> _ConcatStreamPlan | None:
-  """Verify ``fn`` performs an axis-0 ``IndexFilter`` followed by value gather(s) along axis 0.
+  """Verify `fn` performs an axis-0 `IndexFilter` followed by value gather(s) along axis 0.
 
-  Strictly rejects returning raw filter indices (e.g. ``np.nonzero``) since chunk-local
+  Strictly rejects returning raw filter indices (e.g. `np.nonzero`) since chunk-local
   indices would be shifted without an offset.
   """
   if axis != 0:
@@ -4634,8 +4634,8 @@ def _derive_expand_per_elem_upper(
   scalar_defs: dict[int, ir.Expr],
   buf_to_arg_idx: dict[int, int],
 ) -> Callable[[tuple], int | None] | None:
-  """Derive a sound per-input-element upper bound callable ``upper_fn(args) -> int | None``
-  for ``IndexExpand.count`` so chunk memory stays strictly within budget."""
+  """Derive a sound per-input-element upper bound callable `upper_fn(args) -> int | None`
+  for `IndexExpand.count` so chunk memory stays strictly within budget."""
   count_defs = dict(scalar_defs)
   count_defs.update(_collect_single_def_scalars(s.count_body))
   resolved = _strip_int_cast(_resolve_scalar_expr(s.count, count_defs))
@@ -4681,7 +4681,7 @@ def _derive_expand_per_elem_upper(
 def _analyze_streamable_expand(
   fn: ir.Function, slice_spec: list[bool] | list[int | None], axis: int = 0
 ) -> _ConcatStreamPlan | None:
-  """Verify ``fn`` performs an axis-0 ``IndexExpand`` (e.g. ``par.flatmap``) with bounded per-element
+  """Verify `fn` performs an axis-0 `IndexExpand` (e.g. `par.flatmap`) with bounded per-element
   emission count and no global coordinate / extent dependence."""
   if axis != 0:
     return None
@@ -4807,7 +4807,7 @@ def _analyze_streamable_expand(
 
 
 def _replace_floordiv_by_k(e: ir.Expr, i_out_uid: int, k_key: tuple, synth_var: ir.Var) -> ir.Expr:
-  """Replace ``floordiv(i_out, k)`` subexpressions with ``synth_var`` for repeat-index verification."""
+  """Replace `floordiv(i_out, k)` subexpressions with `synth_var` for repeat-index verification."""
   if (
     isinstance(e, ir.Prim)
     and e.op == "floordiv"
@@ -4831,8 +4831,8 @@ def _replace_floordiv_by_k(e: ir.Expr, i_out_uid: int, k_key: tuple, synth_var: 
 def _analyze_streamable_repeat(
   fn: ir.Function, slice_spec: list[bool] | list[int | None], axis: int = 0
 ) -> _ConcatStreamPlan | None:
-  """Verify ``fn`` performs fixed-factor axis-0 expansion (e.g. ``np.repeat(x, k)`` or
-  ``np.repeat(x, k, axis=0)``) whose output has shape ``(N * k, *tail)``."""
+  """Verify `fn` performs fixed-factor axis-0 expansion (e.g. `np.repeat(x, k)` or
+  `np.repeat(x, k, axis=0)`) whose output has shape `(N * k, *tail)`."""
   if axis != 0:
     return None
   slice_axes = _normalize_slice_axes(slice_spec, axis)
@@ -5067,14 +5067,14 @@ def _budget_error(fn_name: str, report: FootprintReport, budget: int, reason: st
 
 
 def _identify_stream_candidates(args: tuple) -> list[tuple[int, int, list[int | None]]]:
-  """Return candidate ``(axis, extent, slice_axes)`` tuples across the largest input array.
+  """Return candidate `(axis, extent, slice_axes)` tuples across the largest input array.
 
-  - Always puts ``axis == 0`` first (when ``shape[0] > 1``), followed by non-0 axes
-    ordered by descending extent (e.g. vocab axis ``V`` in ``(B, V)`` or contraction axis ``K``).
-  - Supports per-argument ``slice_axes: list[int | None]`` so cross-axis contractions like
-    ``A(M, K) @ B(K, N)`` propose ``[1, 0]`` (slicing ``A`` on axis 1 and ``B`` on axis 0).
+  - Always puts `axis == 0` first (when `shape[0] > 1`), followed by non-0 axes
+    ordered by descending extent (e.g. vocab axis `V` in `(B, V)` or contraction axis `K`).
+  - Supports per-argument `slice_axes: list[int | None]` so cross-axis contractions like
+    `A(M, K) @ B(K, N)` propose `[1, 0]` (slicing `A` on axis 1 and `B` on axis 0).
   - Also proposes single-array slices when multiple inputs coincidentally share an extent
-    (e.g. pairwise ``Q(N, D)`` and ``R(N, D)``).
+    (e.g. pairwise `Q(N, D)` and `R(N, D)`).
   """
   arr_entries = [(i, a) for i, a in enumerate(args) if isinstance(a, np.ndarray) and a.ndim >= 1]
   if not arr_entries:
@@ -5196,8 +5196,8 @@ def _choose_chunk_size(
   allowed_unknown_prefixes: frozenset[str] = frozenset(),
   allowed_unknown_count: int = 0,
 ) -> int | None:
-  """Select the largest chunk size along ``slice_spec`` whose estimated peak live bytes stay within
-  ``budget`` with zero unbounded/unknown allocations."""
+  """Select the largest chunk size along `slice_spec` whose estimated peak live bytes stay within
+  `budget` with zero unbounded/unknown allocations."""
   slice_axes = _normalize_slice_axes(slice_spec, axis)
   if full_peak <= 0:
     sample_args = _slice_args_axes(args, slice_axes, 0, extent)
@@ -5243,7 +5243,7 @@ def _choose_chunk_size_2d(
   *,
   max_device_chunks: int | None = None,
 ) -> tuple[int, int] | None:
-  """Select balanced 2D tile extents ``(chunk0, chunk1)`` keeping peak working set <= ``budget``."""
+  """Select balanced 2D tile extents `(chunk0, chunk1)` keeping peak working set <= `budget`."""
   if full_peak > budget > 0:
     scale = math.sqrt((budget / full_peak) * 0.85)
     c0 = max(1, min(extent0, int(extent0 * scale)))
@@ -5277,8 +5277,8 @@ def _find_2d_map_plan(
   full_peak: int,
   max_dev_chunks: int | None,
 ) -> _Map2DStreamPlan | None:
-  """Find two independent output axes ``(out_ax0, out_ax1)`` and balanced 2D tile sizes
-  ``(chunk0, chunk1)`` that keep peak live memory strictly within ``budget``."""
+  """Find two independent output axes `(out_ax0, out_ax1)` and balanced 2D tile sizes
+  `(chunk0, chunk1)` that keep peak live memory strictly within `budget`."""
   single_cands: list[tuple[int, list[int | None]]] = []
   seen_sa: set[tuple[int | None, ...]] = set()
   for i, a in enumerate(args):
@@ -5361,7 +5361,7 @@ _LEAF_SLOT = object()
 
 
 def _is_static_record_leaf(val: Any) -> bool:
-  """True for static dataclass metadata fields (e.g. ``str`` or ``None``) that carry zero runtime array leaves."""
+  """True for static dataclass metadata fields (e.g. `str` or `None`) that carry zero runtime array leaves."""
   return val is None or isinstance(val, str)
 
 
@@ -5383,9 +5383,9 @@ def _flatten_runtime_result(val: Any) -> list[Any]:
 
 
 def _structure_template(val: Any) -> Any:
-  """Return a container skeleton (tuples/dataclasses) with runtime leaves replaced by ``_LEAF_SLOT``
+  """Return a container skeleton (tuples/dataclasses) with runtime leaves replaced by `_LEAF_SLOT`
   so retaining a template across streaming chunks never pins DeviceArray / GPU allocations while
-  preserving static metadata fields (like ``RaggedArray.arrow_format``)."""
+  preserving static metadata fields (like `RaggedArray.arrow_format`)."""
   if isinstance(val, tuple):
     return tuple(_structure_template(item) for item in val)
   if is_dataclass(val) and not isinstance(val, type):
@@ -5459,7 +5459,7 @@ def _infer_chunk_output_specs(
   fn: ir.Function,
   chunk_args: tuple,
 ) -> list[tuple[tuple[int, ...], np.dtype, bool]] | None:
-  """Infer exact ``(shape, dtype, is_scalar)`` output specs for ``fn`` on ``chunk_args``."""
+  """Infer exact `(shape, dtype, is_scalar)` output specs for `fn` on `chunk_args`."""
   if not fn.results:
     return None
   env: dict[int, int] = dict(getattr(fn, "dim_samples", {}) or {})
@@ -5526,7 +5526,7 @@ def _write_leaf_to_staging_dptr(
   stream: int,
   keepalive: list[np.ndarray],
 ) -> None:
-  """Copy a computed chunk output leaf into ``dst_dptr`` on ``stream`` for async D2H."""
+  """Copy a computed chunk output leaf into `dst_dptr` on `stream` for async D2H."""
   if nbytes <= 0 or dst_dptr == 0:
     return
   dev = getattr(pipe, "_device", None)
@@ -5575,9 +5575,9 @@ def _run_map_two_stream(
   adapt_chunk_sz_fn: Callable[..., tuple[int, int]],
   estimate_chunk_peak_fn: Callable[[int], int] | None = None,
 ) -> tuple[bool, Any]:
-  """Execute an independent chunked CUDA ``map`` through :class:`TwoStreamChunkPipeline`.
+  """Execute an independent chunked CUDA `map` through `TwoStreamChunkPipeline`.
 
-  Returns ``(True, result)`` when executed through the pipeline, or ``(False, None)``
+  Returns `(True, result)` when executed through the pipeline, or `(False, None)`
   to fall back cleanly to the 1-stream sequential loop.
   """
   from ..backends import cuda as _cuda_backend
@@ -5780,9 +5780,9 @@ def _run_reduce_two_stream(
   adapt_chunk_sz_fn: Callable[..., tuple[int, int]],
   estimate_chunk_peak_fn: Callable[[int], int] | None = None,
 ) -> tuple[bool, Any]:
-  """Execute an independent chunked CUDA ``reduce`` through :class:`TwoStreamChunkPipeline`.
+  """Execute an independent chunked CUDA `reduce` through `TwoStreamChunkPipeline`.
 
-  Returns ``(True, result)`` when executed through the pipeline, or ``(False, None)``
+  Returns `(True, result)` when executed through the pipeline, or `(False, None)`
   to fall back cleanly to the 1-stream sequential loop.
   """
   from ..backends import cuda as _cuda_backend
@@ -5996,11 +5996,11 @@ def _run_reduce_two_stream(
 
 
 def _alloc_relevant_scalar_indices(spec: Any) -> frozenset[int] | None:
-  """Return parameter indices of scalar ``int``/``bool`` args that can affect memory footprint.
+  """Return parameter indices of scalar `int`/`bool` args that can affect memory footprint.
 
-  Computed once and cached on ``spec._alloc_relevant_scalar_indices``. Returns ``None`` if
+  Computed once and cached on `spec._alloc_relevant_scalar_indices`. Returns `None` if
   the specialization has no IR function to inspect (callers conservatively key on all
-  ``int``/``bool`` args).
+  `int`/`bool` args).
   """
   cached = getattr(spec, "_alloc_relevant_scalar_indices", None)
   if cached is not None:
@@ -6135,12 +6135,12 @@ def _alloc_relevant_scalar_indices(spec: Any) -> frozenset[int] | None:
 def auto_footprint_cache_key(args: tuple, spec: Any = None) -> tuple | None:
   """Build a sound cache key capturing all array shapes/dtypes, residency, and alloc-relevant scalars.
 
-  Scalar ``int``/``bool`` arguments proven by :func:`_alloc_relevant_scalar_indices` not to
+  Scalar `int`/`bool` arguments proven by `_alloc_relevant_scalar_indices` not to
   influence any allocation size, branch-guarded allocation, loop bound affecting allocations,
   or vendor workspace dimension (e.g., an Adam step counter) are keyed only by type so warm
   training loops do not suffer per-step footprint cache misses.
 
-  Returns ``None`` if any argument is an unguarded container (list, dict, dataclass, etc.)
+  Returns `None` if any argument is an unguarded container (list, dict, dataclass, etc.)
   whose inner dimensions could vary across calls.
   """
   rel_indices: frozenset[int] | None = None
@@ -6208,7 +6208,7 @@ def _record_cached_direct_plan(
   free_vram: int,
   total_vram: int,
 ) -> None:
-  """Refresh ``ExecutionEngine.last_plan`` in O(1) on a warm direct cache hit."""
+  """Refresh `ExecutionEngine.last_plan` in O(1) on a warm direct cache hit."""
   global _DIRECT_PLAN_DEPS
   deps = _DIRECT_PLAN_DEPS
   if deps is None:
@@ -6262,7 +6262,7 @@ def _record_cached_direct_plan(
 
 
 def _live_cuda_budget(safety_ratio: float = 0.80) -> tuple[int, int, int] | None:
-  """Return ``(budget_bytes, free_bytes, total_bytes)`` from live ``cuMemGetInfo``, or None."""
+  """Return `(budget_bytes, free_bytes, total_bytes)` from live `cuMemGetInfo`, or None."""
   from ..backends.cuda import query_cuda_mem_info
 
   info = query_cuda_mem_info()
@@ -6275,7 +6275,7 @@ def _live_cuda_budget(safety_ratio: float = 0.80) -> tuple[int, int, int] | None
 
 
 def _bind_kwargs_to_positional(fn, args: tuple, kwargs: dict) -> tuple | None:
-  """Bind ``(args, kwargs)`` to positional ``args`` if all parameters are positional-bindable."""
+  """Bind `(args, kwargs)` to positional `args` if all parameters are positional-bindable."""
   if not kwargs:
     return args
   import inspect
@@ -6300,17 +6300,17 @@ def run_with_vram_budget(
   auto_mode: bool = False,
   mem_info: tuple[int, int] | None = None,
 ):
-  """Execute ``jfn(*args, **kwargs)`` honoring ``config.memory_budget`` / ``config.vram_budget_bytes``.
+  """Execute `jfn(*args, **kwargs)` honoring `config.memory_budget` / `config.vram_budget_bytes`.
 
   - Fits within budget: executes directly with zero chunking overhead (and zero
-    arena eviction in ``auto_mode`` so CUDA Graphs and warm arenas stay hot).
+    arena eviction in `auto_mode` so CUDA Graphs and warm arenas stay hot).
   - Exceeds budget & algebraically streamable (1D/2D independent maps, associative
-    reductions & weighted-mean ``mean``/``grad(mean)`` reductions along axis 0, non-0
-    axes, or cross-axis ``K`` contractions, associative 1D/ND prefix scans,
-    ``IndexScatter``, ``IndexFilter``, ``IndexExpand``/``repeat``): automatically
+    reductions & weighted-mean `mean`/`grad(mean)` reductions along axis 0, non-0
+    axes, or cross-axis `K` contractions, associative 1D/ND prefix scans,
+    `IndexScatter`, `IndexFilter`, `IndexExpand`/`repeat`): automatically
     streams chunks keeping peak working set within budget, re-checking live
-    ``cuMemGetInfo`` between chunks in ``auto_mode`` to adapt to external VRAM pressure.
-  - Exceeds budget & unstreamable: raises a clear diagnostic :class:`MemoryError`.
+    `cuMemGetInfo` between chunks in `auto_mode` to adapt to external VRAM pressure.
+  - Exceeds budget & unstreamable: raises a clear diagnostic `MemoryError`.
   """
   from ..api import _PYTHON_FALLBACK, _run_with_fixups
 

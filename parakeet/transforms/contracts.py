@@ -2,27 +2,27 @@
 and static compiler invariant audits.
 
 Production compilation and execution pay **zero overhead** when disabled (the default):
-:func:`pipeline.run` executes a single boolean check on ``config.verify_contracts``
-(or ``PARAKEET_VERIFY_CONTRACTS=1``). When enabled in tests, CI, or debugging, every
+`pipeline.run` executes a single boolean check on `config.verify_contracts`
+(or `PARAKEET_VERIFY_CONTRACTS=1`). When enabled in tests, CI, or debugging, every
 SSA and middle-end pass is bracketed by a fast single-pass abstract interpreter that
-checks the pass's declared :class:`PassContract`:
+checks the pass's declared `PassContract`:
 
-1. **Signed-integer interval & non-zero domain** (:class:`SignedInterval`): tracks
-   unknown signed integers as ``(-inf, +inf)`` (never conflating them with non-negative
-   shape bounds), narrows on ``Check`` / ``If`` / operator extents, and detects newly
+1. **Signed-integer interval & non-zero domain** (`SignedInterval`): tracks
+   unknown signed integers as `(-inf, +inf)` (never conflating them with non-negative
+   shape bounds), narrows on `Check` / `If` / operator extents, and detects newly
    introduced unguarded potentially-zero integer divisions/modulos.
-2. **Buffer initialization & alias lattice** (:class:`BufState`): tracks fresh
-   ``Alloc(zero=False)`` vs ``zero=True`` vs written vs external buffers through alias
-   ``Assign`` chains, catching newly introduced reads/accumulations of uninitialized
+2. **Buffer initialization & alias lattice** (`BufState`): tracks fresh
+   `Alloc(zero=False)` vs `zero=True` vs written vs external buffers through alias
+   `Assign` chains, catching newly introduced reads/accumulations of uninitialized
    buffers and silently dropped writes to result or writable-parameter buffers.
 3. **Observable-effect & ordering preservation**: checks signature preservation,
-   impure ``RtCall`` preservation, check exception-class preservation, monotonic
-   ``dim_guards`` commitment, and strict ordering invariants (e.g. never marking
-   ``ordered=True`` ops or ``assign`` / non-associative scatters ``parallel=True``).
-4. **Offline static audits** (:func:`audit_compiler_invariants`): verifies 100% pass
-   contract coverage, checks ``ir.*`` / ``ssa.*`` attribute accesses via Python AST,
-   bans unsafe ``dim_info(...)[0].lo >= 0`` / ``.lo == 0`` non-negativity traps, and
-   verifies unique negative :class:`~parakeet.backends.device.DeviceHook` IDs.
+   impure `RtCall` preservation, check exception-class preservation, monotonic
+   `dim_guards` commitment, and strict ordering invariants (e.g. never marking
+   `ordered=True` ops or `assign` / non-associative scatters `parallel=True`).
+4. **Offline static audits** (`audit_compiler_invariants`): verifies 100% pass
+   contract coverage, checks `ir.*` / `ssa.*` attribute accesses via Python AST,
+   bans unsafe `dim_info(...)[0].lo >= 0` / `.lo == 0` non-negativity traps, and
+   verifies unique negative `DeviceHook` IDs.
 """
 
 from __future__ import annotations
@@ -334,7 +334,7 @@ ALL_PASS_CONTRACTS: dict[str, PassContract] = {
 
 @dataclass(frozen=True, slots=True)
 class SignedInterval:
-  """Sound signed integer interval ``[lo, hi]`` where ``None`` means unbounded ``±inf``."""
+  """Sound signed integer interval `[lo, hi]` where `None` means unbounded `±inf`."""
 
   lo: int | None = None
   hi: int | None = None
@@ -440,7 +440,7 @@ class BufState:
 
 @dataclass(frozen=True, slots=True)
 class IRAbstractState:
-  """Compact sound abstract summary of an :class:`~parakeet.syntax.ir.Function`."""
+  """Compact sound abstract summary of an `Function`."""
 
   param_sig: tuple[tuple[str, bool], ...]
   result_sig: tuple[tuple[str, int], ...]
@@ -457,7 +457,7 @@ class IRAbstractState:
 
 
 class _IRAbstractInterpreter:
-  """Single-pass lightweight abstract interpreter over ``ir.Function``."""
+  """Single-pass lightweight abstract interpreter over `ir.Function`."""
 
   def __init__(self, fn: ir.Function):
     self.fn = fn
@@ -554,7 +554,7 @@ class _IRAbstractInterpreter:
           return a.add(b)
         if op == "sub":
           res_iv = a.sub(b)
-          # Algebraic identity: ``max(x, b) - b >= 0`` and ``max(b, x) - b >= 0`` for all integers!
+          # Algebraic identity: `max(x, b) - b >= 0` and `max(b, x) - b >= 0` for all integers!
           if not res_iv.is_nonneg and isinstance(e.args[1], ir.Var):
             a_arg = e.args[0]
             a_def = self.defs.get(a_arg.uid, a_arg) if isinstance(a_arg, ir.Var) else a_arg
@@ -595,12 +595,12 @@ class _IRAbstractInterpreter:
     return False
 
   def _narrow_positive_product(self, e: ir.Expr, env: dict[int, SignedInterval], nz: set[int], depth: int = 0) -> None:
-    """When ``e > 0`` holds, soundly propagate positivity/non-zero facts into subexpressions:
+    """When `e > 0` holds, soundly propagate positivity/non-zero facts into subexpressions:
 
-    * ``a * b != 0 ==> a != 0 and b != 0`` (and ``>= 1`` if provably non-negative)
-    * ``min(a, b) > 0 ==> a > 0 and b > 0``
-    * ``(0 + x) > 0 ==> x > 0``
-    * ``((b + c) - b) > 0 ==> c > 0`` (coalesced ParLoop sub-range guards)
+    * `a * b != 0 ==> a != 0 and b != 0` (and `>= 1` if provably non-negative)
+    * `min(a, b) > 0 ==> a > 0 and b > 0`
+    * `(0 + x) > 0 ==> x > 0`
+    * `((b + c) - b) > 0 ==> c > 0` (coalesced ParLoop sub-range guards)
     """
     if depth > 10:
       return
@@ -632,8 +632,8 @@ class _IRAbstractInterpreter:
         elif self._eval_iv(b, env, nz).exact == 0:
           self._narrow_positive_product(a, env, nz, depth + 1)
       elif e.op == "floordiv":
-        # ``ceil_div(x, B)`` written as ``(x + (B - 1)) // B > 0`` OR ``((x + B) - 1) // B > 0``
-        # with ``B >= 1`` and ``x >= 0`` proves ``x >= 1`` (since at ``x = 0`` it equals ``(B - 1) // B == 0``).
+        # `ceil_div(x, B)` written as `(x + (B - 1)) // B > 0` OR `((x + B) - 1) // B > 0`
+        # with `B >= 1` and `x >= 0` proves `x >= 1` (since at `x = 0` it equals `(B - 1) // B == 0`).
         b_iv = self._eval_iv(b, env, nz)
         if b_iv.is_pos:
           a_r = self.defs.get(a.uid, a) if isinstance(a, ir.Var) else a
@@ -674,15 +674,15 @@ class _IRAbstractInterpreter:
         if b_iv.exact == 0:
           self._narrow_positive_product(a, env, nz, depth + 1)
         else:
-          # ``a - b > 0`` implies ``a >= b.lo + 1`` whenever ``b`` has a finite lower bound
-          # (e.g. ``max(x - 1, 0) > 0 ==> x - 1 > 0 ==> x >= 2``).
+          # `a - b > 0` implies `a >= b.lo + 1` whenever `b` has a finite lower bound
+          # (e.g. `max(x - 1, 0) > 0 ==> x - 1 > 0 ==> x >= 2`).
           if isinstance(a, ir.Var) and b_iv.lo is not None:
             cur = env.get(a.uid, SIGNED_TOP)
             env[a.uid] = cur.meet(SignedInterval(b_iv.lo + 1, None))
             if b_iv.lo + 1 >= 1:
               nz.add(a.uid)
-          # ``sub(min(stop, off_k), off_prev) > 0`` where ``off_k = off_prev + total_k``
-          # implies ``min(stop, off_k) > off_prev``, hence ``off_k > off_prev``, hence ``total_k > 0``.
+          # `sub(min(stop, off_k), off_prev) > 0` where `off_k = off_prev + total_k`
+          # implies `min(stop, off_k) > off_prev`, hence `off_k > off_prev`, hence `total_k > 0`.
           a_resolved = self.defs.get(a.uid, a) if isinstance(a, ir.Var) else a
           cands = list(a_resolved.args) if isinstance(a_resolved, ir.Prim) and a_resolved.op == "min" else [a_resolved]
           b_uid = b.uid if isinstance(b, ir.Var) else None
@@ -943,7 +943,7 @@ class _IRAbstractInterpreter:
             tl = t_by_k.get(kind, [])
             el = e_by_k.get(kind, [])
             self.uninit_reads.extend(tl if len(tl) >= len(el) else el)
-        # If the then-branch unconditionally breaks or raises (Check(False)), narrow ``not cond``!
+        # If the then-branch unconditionally breaks or raises (Check(False)), narrow `not cond`!
         then_terminates = bool(s.then) and (
           isinstance(s.then[-1], ir.Break)
           or any(isinstance(t, ir.Check) and isinstance(t.cond, ir.Const) and t.cond.value is False for t in s.then)
@@ -985,10 +985,10 @@ class _IRAbstractInterpreter:
           nz.discard(u)
       elif isinstance(s, ir.While):
         reassigned = {t.var.uid for t in ir.walk_stmts(s.body) if isinstance(t, ir.Assign)}
-        # Entry-guard theorem: if the first statement is ``if (v >= stop) break;`` (or ``v > stop``)
-        # where ``stop`` is loop-invariant and ``v`` has pre-loop interval ``>= 0``, then reaching
+        # Entry-guard theorem: if the first statement is `if (v >= stop) break;` (or `v > stop`)
+        # where `stop` is loop-invariant and `v` has pre-loop interval `>= 0`, then reaching
         # any statement past the break on ANY iteration implies iteration 0 did not break, so
-        # ``pre_env[v] < stop`` (hence ``stop >= 1``) holds as a sound loop invariant!
+        # `pre_env[v] < stop` (hence `stop >= 1`) holds as a sound loop invariant!
         w_env = dict(env)
         w_nz = set(nz)
         if (
@@ -1146,7 +1146,7 @@ class _IRAbstractInterpreter:
             self.buf_state[ov.uid] = BufState.WRITTEN
 
   def _apply_committed_dim_guard(self, uid: int) -> None:
-    """Seed interval/non-zero bounds from runtime-committed ``fn.dim_guards``."""
+    """Seed interval/non-zero bounds from runtime-committed `fn.dim_guards`."""
     entry = self.fn.dim_facts.get(uid)
     if entry is None:
       return
@@ -1231,7 +1231,7 @@ class _IRAbstractInterpreter:
 
 
 def abstract_interpret_ir(fn: ir.Function) -> IRAbstractState:
-  """Compute a sound lightweight abstract summary of ``fn``."""
+  """Compute a sound lightweight abstract summary of `fn`."""
   return _IRAbstractInterpreter(fn).run()
 
 
@@ -1241,7 +1241,7 @@ def check_ir_contract(
   after: IRAbstractState,
   fn: ir.Function,
 ) -> None:
-  """Verify ``contract`` relationally between ``before`` and ``after`` abstract states."""
+  """Verify `contract` relationally between `before` and `after` abstract states."""
   violations: list[str] = []
 
   if contract.preserves_signature:
@@ -1311,7 +1311,7 @@ def check_ir_contract(
 
 @dataclass(frozen=True, slots=True)
 class SSAAbstractState:
-  """Compact sound abstract summary of an :class:`~parakeet.ssa.ir.Function`."""
+  """Compact sound abstract summary of an `Function`."""
 
   result_sig: tuple[str, ...]
   impure_calls: tuple[tuple[str, int], ...]
@@ -1377,7 +1377,7 @@ def check_ssa_contract(
   after: SSAAbstractState,
   fn: ssa.Function,
 ) -> None:
-  """Verify ``contract`` relationally between ``before`` and ``after`` SSA abstract states."""
+  """Verify `contract` relationally between `before` and `after` SSA abstract states."""
   violations: list[str] = []
 
   if contract.preserves_signature and before.result_sig != after.result_sig:
@@ -1415,7 +1415,7 @@ _ABSTRACT_IR_BASES = frozenset({"Expr", "Stmt", "ValueType", "Type"})
 
 
 def _get_src(py_file: Path, ast_cache: dict[Path, tuple[str, ast.AST | None]] | None = None) -> str:
-  """Read ``py_file`` once, reusing ``ast_cache`` without parsing until needed."""
+  """Read `py_file` once, reusing `ast_cache` without parsing until needed."""
   if ast_cache is not None:
     hit = ast_cache.get(py_file)
     if hit is not None:
@@ -1427,7 +1427,7 @@ def _get_src(py_file: Path, ast_cache: dict[Path, tuple[str, ast.AST | None]] | 
 
 
 def _get_ast(py_file: Path, ast_cache: dict[Path, tuple[str, ast.AST | None]] | None = None) -> tuple[str, ast.AST]:
-  """Read and parse ``py_file`` once, reusing ``ast_cache`` across static audits."""
+  """Read and parse `py_file` once, reusing `ast_cache` across static audits."""
   if ast_cache is not None:
     hit = ast_cache.get(py_file)
     if hit is not None and hit[1] is not None:
@@ -1460,14 +1460,14 @@ def _ir_class_valid_attrs(mod: Any) -> dict[str, frozenset[str]]:
 
 
 def _extract_isinstance_narrowing(test: ast.expr, known_classes: dict[str, frozenset[str]]) -> dict[str, set[str]]:
-  """Extract ``var_name -> {ClassName, ...}`` from ``isinstance(x, (ir.Cast, ...))`` conditions."""
+  """Extract `var_name -> {ClassName, ...}` from `isinstance(x, (ir.Cast, ...))` conditions."""
   narrowed: dict[str, set[str]] = {}
 
   def _cls_names(node: ast.expr) -> set[str]:
     if isinstance(node, ast.Name) and node.id in known_classes:
       return {node.id}
     if isinstance(node, ast.Attribute) and node.attr in known_classes:
-      # Never confuse Python ``ast.While`` / ``ast.If`` with ``ir.While`` / ``ir.If``.
+      # Never confuse Python `ast.While` / `ast.If` with `ir.While` / `ir.If`.
       if isinstance(node.value, ast.Name) and node.value.id in ("ast", "pyast", "types", "np"):
         return set()
       return {node.attr}
@@ -1502,9 +1502,9 @@ def audit_ir_attribute_accesses(
   *,
   _ast_cache: dict[Path, tuple[str, ast.AST | None]] | None = None,
 ) -> list[str]:
-  """Statically audit ``parakeet/transforms`` and ``parakeet/ssa`` for invalid IR node
-  attribute accesses inside ``isinstance(x, ir.Node)`` blocks (e.g. ``Cast.value`` instead
-  of ``Cast.arg``, ``If.else_`` instead of ``If.orelse``)."""
+  """Statically audit `parakeet/transforms` and `parakeet/ssa` for invalid IR node
+  attribute accesses inside `isinstance(x, ir.Node)` blocks (e.g. `Cast.value` instead
+  of `Cast.arg`, `If.else_` instead of `If.orelse`)."""
   pkg_root = root_dir or Path(__file__).resolve().parents[1]
   ir_attrs = _ir_class_valid_attrs(ir)
   ssa_attrs = _ir_class_valid_attrs(ssa)
@@ -1561,7 +1561,7 @@ def audit_ir_attribute_accesses(
             _check_expr_attrs(st, env, rel)
 
       def _check_expr_attrs(node: ast.AST, env: dict[str, set[str]], rel: str, *, skip_body: bool = False) -> None:
-        # Handle inline ``isinstance(x, Cast) and x.arg`` narrowing inside BoolOp(And)
+        # Handle inline `isinstance(x, Cast) and x.arg` narrowing inside BoolOp(And)
         if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.And):
           cur_env = dict(env)
           for val in node.values:
@@ -1595,8 +1595,8 @@ def audit_dim_info_hygiene(
   *,
   _ast_cache: dict[Path, tuple[str, ast.AST | None]] | None = None,
 ) -> list[str]:
-  """Statically audit ``parakeet/transforms`` and ``parakeet/ssa`` for unsafe
-  ``dim_info(...)[0].lo >= 0`` / ``.lo == 0`` checks that falsely treat ``DIM_TOP``
+  """Statically audit `parakeet/transforms` and `parakeet/ssa` for unsafe
+  `dim_info(...)[0].lo >= 0` / `.lo == 0` checks that falsely treat `DIM_TOP`
   (unknown signed integers) as non-negative."""
   pkg_root = root_dir or Path(__file__).resolve().parents[1]
   errors: list[str] = []
@@ -1610,7 +1610,7 @@ def audit_dim_info_hygiene(
         continue
       _, tree = _get_ast(py_file, _ast_cache)
       rel = str(py_file.relative_to(pkg_root))
-      # Track variables assigned from ``x, _ = *.dim_info(...)`` or ``x = *.dim_info(...)[0]``
+      # Track variables assigned from `x, _ = *.dim_info(...)` or `x = *.dim_info(...)[0]`
       dim_info_vars: set[str] = set()
       for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
@@ -1656,7 +1656,7 @@ def audit_dim_info_hygiene(
 
 
 def audit_pass_contract_coverage() -> list[str]:
-  """Verify every pass in ``pipeline.PASSES`` and every SSA/post stage has a registered ``PassContract``."""
+  """Verify every pass in `pipeline.PASSES` and every SSA/post stage has a registered `PassContract`."""
   from . import pipeline
 
   errors: list[str] = []
@@ -1673,7 +1673,7 @@ def audit_pass_contract_coverage() -> list[str]:
 
 
 def audit_device_hooks() -> list[str]:
-  """Verify :class:`~parakeet.backends.device.DeviceHook` IDs are strictly negative and unique."""
+  """Verify `DeviceHook` IDs are strictly negative and unique."""
   from ..backends.device import DeviceHook
 
   errors: list[str] = []
@@ -1689,9 +1689,9 @@ def audit_device_hooks() -> list[str]:
 
 
 def audit_ir_visitor_completeness() -> list[str]:
-  """Fast (<50 ms) reflection-driven synthetic probe suite verifying that every ``ir.Stmt``
-  visitor (``stmt_exprs``, ``sub_blocks``, ``stmt_defs``, ``Cloner``, ``buffer_liveness``,
-  ``_buf_read_in_stmt``, ``dead_code``, ``Loops.unravel``, and ``IndexFacts`` signed-vs-shape
+  """Fast (<50 ms) reflection-driven synthetic probe suite verifying that every `ir.Stmt`
+  visitor (`stmt_exprs`, `sub_blocks`, `stmt_defs`, `Cloner`, `buffer_liveness`,
+  `_buf_read_in_stmt`, `dead_code`, `Loops.unravel`, and `IndexFacts` signed-vs-shape
   lattice) covers every expression, block, and buffer field without silent omissions."""
   import dataclasses
 
@@ -1990,10 +1990,10 @@ def audit_ir_visitor_completeness() -> list[str]:
 
 
 def audit_ssa_visitor_completeness() -> list[str]:
-  """Fast (<50 ms) reflection-driven synthetic probe suite verifying that every ``ssa.Stmt``
-  visitor (``walk_ssa_stmts``, ``ssa_stmt_reads``, ``ssa_stmt_defs``, ``ssa_sub_blocks``,
-  ``clone_ssa_block``, ``subst_ssa_expr``, and ``count_ssa_uses``) covers every expression,
-  sub-block, and ``ssa.Val`` operand without silent omissions."""
+  """Fast (<50 ms) reflection-driven synthetic probe suite verifying that every `ssa.Stmt`
+  visitor (`walk_ssa_stmts`, `ssa_stmt_reads`, `ssa_stmt_defs`, `ssa_sub_blocks`,
+  `clone_ssa_block`, `subst_ssa_expr`, and `count_ssa_uses`) covers every expression,
+  sub-block, and `ssa.Val` operand without silent omissions."""
   import dataclasses
 
   from ..ndtypes import Bool as _Bool
@@ -2321,8 +2321,8 @@ def audit_prim_op_coverage(
   *,
   _ast_cache: dict[Path, tuple[str, ast.AST | None]] | None = None,
 ) -> list[str]:
-  """Verify every floating-point ``ir.Prim`` op emitted anywhere in Parakeet or declared in
-  ``CFamilyEmitter._C_MATH`` is handled by ``HostEmitter``, ``CudaEmitter``, ``MetalEmitter``
+  """Verify every floating-point `ir.Prim` op emitted anywhere in Parakeet or declared in
+  `CFamilyEmitter._C_MATH` is handled by `HostEmitter`, `CudaEmitter`, `MetalEmitter`
   (except Metal's explicit unsupported MSL math list), and SSA autodiff."""
   from ..backends import cfamily
   from ..backends.c import HostEmitter
@@ -2426,9 +2426,9 @@ def audit_prim_op_coverage(
 
 
 def audit_backend_stmt_coverage() -> list[str]:
-  """Reflectively verify every concrete ``ir.Stmt`` subclass is either in ``ir.OPERATORS``
-  (guaranteed lowered away before ``LoweringLevel.LOWERED_LOOPS``) or handled directly by
-  ``CFamilyEmitter.stmt``."""
+  """Reflectively verify every concrete `ir.Stmt` subclass is either in `ir.OPERATORS`
+  (guaranteed lowered away before `LoweringLevel.LOWERED_LOOPS`) or handled directly by
+  `CFamilyEmitter.stmt`."""
   import dataclasses
 
   from ..backends.cfamily import CFamilyEmitter
@@ -2470,9 +2470,9 @@ def audit_rtcall_runtime_symbols(
   *,
   _ast_cache: dict[Path, tuple[str, ast.AST | None]] | None = None,
 ) -> list[str]:
-  """Statically verify every literal ``ir.RtCall`` / ``ops.rtcall`` symbol emitted in the
-  compiler has a corresponding ``parakeet_<name>`` runtime symbol or emitter handler in
-  ``parakeet/backends/*.py`` (excluding frontend-stripped AD markers)."""
+  """Statically verify every literal `ir.RtCall` / `ops.rtcall` symbol emitted in the
+  compiler has a corresponding `parakeet_<name>` runtime symbol or emitter handler in
+  `parakeet/backends/*.py` (excluding frontend-stripped AD markers)."""
   pkg_root = root_dir or Path(__file__).resolve().parents[1]
   errors: list[str] = []
   frontend_markers = frozenset({"__pk_stop_grad", "__pk_stop_grad_buf"})
@@ -2511,11 +2511,11 @@ def audit_rtcall_runtime_symbols(
 
 def audit_ad_partials_soundness() -> list[str]:
   """Pure-Python symbolic + finite-difference verifier (<25 ms, zero C compiler needed)
-  checking every single entry in ``derivatives.PARTIALS`` (via ``ssa.autodiff._ssa_partials``):
-  1. Verifies ``derivatives._USES_RESULT`` matches the exact set of ops whose rule reads ``r``;
-  2. Evaluates each symbolic partial ``ir.Expr`` across domain-safe float64 points (including all
-     3 reflection/recurrence/asymptotic regions of ``_digamma_expr``) and asserts agreement with
-     central finite differences ``(f(x+h) - f(x-h)) / (2h)``."""
+  checking every single entry in `derivatives.PARTIALS` (via `ssa.autodiff._ssa_partials`):
+  1. Verifies `derivatives._USES_RESULT` matches the exact set of ops whose rule reads `r`;
+  2. Evaluates each symbolic partial `ir.Expr` across domain-safe float64 points (including all
+     3 reflection/recurrence/asymptotic regions of `_digamma_expr`) and asserts agreement with
+     central finite differences `(f(x+h) - f(x-h)) / (2h)`."""
   import math
 
   from ..ndtypes import Float64 as _F64
@@ -2748,12 +2748,12 @@ def audit_delayed_roots_and_cost(
   *,
   _ast_cache: dict[Path, tuple[str, ast.AST | None]] | None = None,
 ) -> list[str]:
-  """Statically audit ``parakeet/lib/*.py`` for ``el.delayed(...)`` calls that:
-  1. Read array elements (``el.elem(...)``) without passing ``roots=`` (aliasing hazard
+  """Statically audit `parakeet/lib/*.py` for `el.delayed(...)` calls that:
+  1. Read array elements (`el.elem(...)`) without passing `roots=` (aliasing hazard
      if a source array is mutated before materialization), unless immediately wrapped in
-     ``el.as_concrete(...)`` / ``el.materialize(...)``; or
-  2. Embed loop constructs (``ForRange``, ``While``, ``IndexReduce``, ``for_range``,
-     ``_searchsorted_scalar``) while specifying a constant ``cost <= CHEAP_COST``
+     `el.as_concrete(...)` / `el.materialize(...)`; or
+  2. Embed loop constructs (`ForRange`, `While`, `IndexReduce`, `for_range`,
+     `_searchsorted_scalar`) while specifying a constant `cost <= CHEAP_COST`
      (which silently duplicates the entire loop on multi-use)."""
   from ..syntax.values import CHEAP_COST
 
@@ -2853,10 +2853,10 @@ def audit_id_memo_pinning(
   *,
   _ast_cache: dict[Path, tuple[str, ast.AST | None]] | None = None,
 ) -> list[str]:
-  """Statically audit ``parakeet/{transforms,ssa,frontend,backends,lib}`` for shared
-  ``memo[id(expr)] = val`` (or ``k = id(expr); memo[k] = val``) caches inside
-  expression-rebuilding modules where ``expr`` is not pinned in ``val`` (preventing
-  Python allocator ``id()`` reuse bugs when temporary rebuilt IR nodes are collected)."""
+  """Statically audit `parakeet/{transforms,ssa,frontend,backends,lib}` for shared
+  `memo[id(expr)] = val` (or `k = id(expr); memo[k] = val`) caches inside
+  expression-rebuilding modules where `expr` is not pinned in `val` (preventing
+  Python allocator `id()` reuse bugs when temporary rebuilt IR nodes are collected)."""
   pkg_root = root_dir or Path(__file__).resolve().parents[1]
   errors: list[str] = []
   node_ctors = frozenset({"Prim", "Cast", "Load", "TensorGet"})
@@ -2889,7 +2889,7 @@ def audit_id_memo_pinning(
         memo_params = {p for p in param_names if any(tok in p for tok in memo_names)}
         if not memo_params:
           continue
-        # Track simple local aliases ``k = id(expr)``
+        # Track simple local aliases `k = id(expr)`
         id_aliases: dict[str, str] = {}
         for node in ast.walk(fn):
           if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
@@ -2935,10 +2935,10 @@ def audit_id_memo_pinning(
 
 def audit_bounds_and_algebra_soundness() -> list[str]:
   """Offline bounded model checker (<150 ms, no C compiler needed) verifying:
-  1. Soundness of ``normalize.py`` affine/interval bounds proofs (``_proven_in_range_inner``,
-     ``_proven_nonneg_inner``, ``_proven_lt_bound_inner``) across 2-var and 3-var structured
+  1. Soundness of `normalize.py` affine/interval bounds proofs (`_proven_in_range_inner`,
+     `_proven_nonneg_inner`, `_proven_lt_bound_inner`) across 2-var and 3-var structured
      stencils, tiles, triangular nests, adversarial OOB cases, and 120 randomized affine probes;
-  2. Concrete witness soundness of ``algebraic_properties.analyze_combiner_ir`` across
+  2. Concrete witness soundness of `algebraic_properties.analyze_combiner_ir` across
      scalar, bitwise, coupled-carry (argmax/online-LSE), affine-pair, and random combiners."""
   import math
   import random

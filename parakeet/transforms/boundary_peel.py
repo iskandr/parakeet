@@ -1,15 +1,15 @@
-"""Inter-procedural boundary peeling across modular ``CallSub`` boundaries.
+"""Inter-procedural boundary peeling across modular `CallSub` boundaries.
 
-Uses :class:`~parakeet.transforms.algebraic_graph.BoundaryProfile` and
-:func:`~parakeet.transforms.algebraic_graph.classify_call_boundary` to resolve
-the phase-ordering tension between modular compilation (``O(1)`` compile time
-in model depth ``L``) and cross-boundary fusion / algebraic cancellation:
+Uses `BoundaryProfile` and
+`classify_call_boundary` to resolve
+the phase-ordering tension between modular compilation (`O(1)` compile time
+in model depth `L`) and cross-boundary fusion / algebraic cancellation:
 
 * **Inert boundaries** stay untouched and outlined.
-* **Peelable exit/entry ``IndexMap`` skins** (such as a trailing ``+ residual``
-  feeding a downstream ``LayerNorm`` or adjacent layer's entry ``Map``) are
+* **Peelable exit/entry `IndexMap` skins** (such as a trailing `+ residual`
+  feeding a downstream `LayerNorm` or adjacent layer's entry `Map`) are
   peeled into the caller while the heavy interior remains outlined.
-* **Cancelling boundaries** (such as ``log(exp(...))``, ``Normalized -> Reduce``,
+* **Cancelling boundaries** (such as `log(exp(...))`, `Normalized -> Reduce`,
   or inferred homomorphism/semiring pushdowns) selectively inline at that call
   site so downstream algebraic rewrites and vertical fusion cancel them.
 """
@@ -69,7 +69,7 @@ def _map_written_buf_uids(m: ir.IndexMap) -> set[int]:
 
 
 def _stmt_read_vars(s: ir.Stmt) -> list[ir.Var]:
-  """Return ordered unique ``ir.Var``s read by ``s`` outside its own local definitions."""
+  """Return ordered unique `ir.Var`s read by `s` outside its own local definitions."""
   local_defs: set[int] = set()
   for sub in ir.walk_stmts([s]):
     for dv in ir.stmt_defs(sub):
@@ -125,7 +125,7 @@ def _inline_callsub(
   s: ir.CallSub,
   sub_fn: ir.Function,
 ) -> list[ir.Stmt] | None:
-  """Inline ``sub_fn`` cleanly at CallSub site ``s``, binding local results directly to ``s.outs``."""
+  """Inline `sub_fn` cleanly at CallSub site `s`, binding local results directly to `s.outs`."""
   if not _sub_is_unlowered(sub_fn):
     return None
   if len(s.args) != len(sub_fn.params) or len(s.outs) != len(sub_fn.results):
@@ -180,7 +180,7 @@ def _inline_callsub(
 
 
 def _find_peelable_exit_map(sub_fn: ir.Function, out_k: int) -> tuple[int, int, list[ir.Var]] | None:
-  """Locate ``(alloc_idx, map_idx, extra_outs)`` for peeling exit port ``out_k`` out of ``sub_fn``."""
+  """Locate `(alloc_idx, map_idx, extra_outs)` for peeling exit port `out_k` out of `sub_fn`."""
   if not _sub_is_unlowered(sub_fn) or len(sub_fn.body) <= 2:
     return None
   r_out = sub_fn.results[out_k]
@@ -272,7 +272,7 @@ def _build_exit_peeled_sub(
   extra_outs: list[ir.Var],
   new_idx: int,
 ) -> ir.Function:
-  """Clone ``sub_fn`` with ``alloc_idx`` & ``map_idx`` removed and ``extra_outs`` appended to results."""
+  """Clone `sub_fn` with `alloc_idx` & `map_idx` removed and `extra_outs` appended to results."""
   sub_scope = ir.Scope("function")
   new_params = [ir.Var(p.name, p.type) for p in sub_fn.params if isinstance(p, ir.Var)]
   subst: dict[int, ir.Expr] = {p.uid: np for p, np in zip(sub_fn.params, new_params) if isinstance(p, ir.Var)}
@@ -319,7 +319,7 @@ def _build_exit_peeled_sub(
 
 
 def _find_peelable_entry_map(sub_fn: ir.Function, param_idx: int) -> tuple[list[int], int, int, ir.Var] | None:
-  """Locate ``(pre_assign_indices, alloc_idx, map_idx, mid_buf)`` for peeling entry param ``param_idx``."""
+  """Locate `(pre_assign_indices, alloc_idx, map_idx, mid_buf)` for peeling entry param `param_idx`."""
   if not _sub_is_unlowered(sub_fn) or len(sub_fn.body) <= 2:
     return None
   p_in = sub_fn.params[param_idx]
@@ -407,7 +407,7 @@ def _build_entry_peeled_sub(
   mid_buf: ir.Var,
   new_idx: int,
 ) -> ir.Function:
-  """Clone ``sub_fn`` with ``alloc_idx`` & ``map_idx`` removed and ``mid_buf`` added as a parameter."""
+  """Clone `sub_fn` with `alloc_idx` & `map_idx` removed and `mid_buf` added as a parameter."""
   sub_scope = ir.Scope("function")
   new_params = [ir.Var(p.name, p.type) for p in sub_fn.params if isinstance(p, ir.Var)]
   p_mid = ir.Var(f"pe_{mid_buf.name}", mid_buf.type)
@@ -456,7 +456,7 @@ def _build_entry_peeled_sub(
 
 
 def _compact_unused_subfunctions(fn: ir.Function) -> None:
-  """Drop unreferenced subfunctions from ``fn.subfunctions`` and compact ``CallSub.sub_idx``."""
+  """Drop unreferenced subfunctions from `fn.subfunctions` and compact `CallSub.sub_idx`."""
   if not fn.subfunctions:
     return
   used: set[int] = set()
@@ -522,7 +522,7 @@ def _inline_single_call_compact_modular_subs(fn: ir.Function) -> bool:
 
 
 def peel_call_boundaries(fn: ir.Function, options, ctx=None) -> bool:
-  """Inspect every ``CallSub`` via :func:`classify_call_boundary` and peel/inline non-inert edges."""
+  """Inspect every `CallSub` via `classify_call_boundary` and peel/inline non-inert edges."""
   if not fn.subfunctions or not getattr(options, "fusion", True):
     return False
   if getattr(fn, "_is_subfunction", False):

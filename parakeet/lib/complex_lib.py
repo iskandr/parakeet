@@ -1,9 +1,9 @@
 """Unboxed complex64 / complex128 arithmetic, math, linear algebra, and array ops.
 
-Complex values lower cleanly onto pairs of real ``float32`` / ``float64``
-arrays or scalar expressions (``ComplexArray`` / ``ComplexScalar``) so every
+Complex values lower cleanly onto pairs of real `float32` / `float64`
+arrays or scalar expressions (`ComplexArray` / `ComplexScalar`) so every
 backend (CPU C, multicore, CUDA, Apple Metal) and automatic differentiation
-(Wirtinger ``grad`` / ``jvp`` / ``vjp``) work natively without IR or backend
+(Wirtinger `grad` / `jvp` / `vjp`) work natively without IR or backend
 changes.
 """
 
@@ -109,7 +109,7 @@ def _cast_part(el, v, elt: ScalarType):
 
 
 def to_parts(el, v, elt: ScalarType) -> tuple[ArrayVal | Expr, ArrayVal | Expr]:
-  """Extract ``(re, im)`` cast to ``elt`` from any complex or real scalar/array."""
+  """Extract `(re, im)` cast to `elt` from any complex or real scalar/array."""
   if isinstance(v, ComplexArray):
     return _cast_part(el, v.re, elt), _cast_part(el, v.im, elt)
   if isinstance(v, ComplexScalar):

@@ -59,7 +59,7 @@ def _new_vals(el, val_type: ScalarType, cap: int = 8) -> VecVal:
 
 
 def key_schema_of(el, item):
-  """Return ``(key_mode, key_types)`` for a runtime dict key, or raise if unsupported."""
+  """Return `(key_mode, key_types)` for a runtime dict key, or raise if unsupported."""
   if byte_keys.is_bytes(item):
     return ("bytes", (I,))
   keys = item if isinstance(item, tuple) else (item,)
@@ -90,7 +90,7 @@ def new(el, origin, schema=None) -> LocalDict:
 
 
 def promote_from_static(el, d: dict, key, value=_MISSING, *, default=_MISSING) -> None:
-  """Record a runtime dict schema hint for empty local dict ``d`` and restart elaboration."""
+  """Record a runtime dict schema hint for empty local dict `d` and restart elaboration."""
   origin = el._dict_origins.get(id(d))
   if origin is None:
     raise el.error(

@@ -95,11 +95,11 @@ class _BorrowedCudaBuffer(NativeDeviceBuffer):
 class CudaDLPackBuffer(DeviceArray):
   """A borrowed CUDA allocation paired with a pooled virtual host shadow.
 
-  Pooling power-of-2 virtual ``np.empty(bucket)`` shadow buffers avoids
-  per-call Linux ``mmap``/``munmap`` syscalls and TLB shootdowns while
+  Pooling power-of-2 virtual `np.empty(bucket)` shadow buffers avoids
+  per-call Linux `mmap`/`munmap` syscalls and TLB shootdowns while
   guaranteeing a valid positive 48-bit host address (safe if a small loop
-  below ``device_threshold`` syncs back to CPU, and round-tripping cleanly
-  through signed ``int64_t`` return descriptors).
+  below `device_threshold` syncs back to CPU, and round-tripping cleanly
+  through signed `int64_t` return descriptors).
   """
 
   __slots__ = ("_shadow", "_shadow_owner")
@@ -168,7 +168,7 @@ class CudaDLPackBuffer(DeviceArray):
     device_id: int | None = None,
     check_device: bool = True,
   ):
-    """Borrow a CUDA tensor directly from ``data_ptr()`` without DLPack or CuPy overhead."""
+    """Borrow a CUDA tensor directly from `data_ptr()` without DLPack or CuPy overhead."""
     if device_id is not None and check_device:
       cp = getattr(getattr(device, "driver", None), "cp", None)
       if cp is None:

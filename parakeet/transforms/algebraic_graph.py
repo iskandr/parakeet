@@ -1,25 +1,25 @@
-"""Core data-parallel operator graph (``AlgebraicGraph``) lifted from Parakeet's ``Index*`` IR.
+"""Core data-parallel operator graph (`AlgebraicGraph`) lifted from Parakeet's `Index*` IR.
 
 Provides a unified, finite, hierarchical representation of numerical programs
 aligned 1-to-1 with Parakeet's core index operators:
 
-* :class:`InputNode` — external scalar or tensor parameter leaf
-* :class:`CoordNode` — first-class index coordinate (``arange``, ``imap(\\i. i**2)``, masks)
-* :class:`MapExpr` — independent functor over rectangular or segmented axes
-* :class:`ReduceExpr` — associative contraction / marginal over eliminated axes
-* :class:`ScatterExpr` — indexed / grouped contraction into destination buckets
-* :class:`ExpandExpr` — 1-to-K ragged domain expansion (``IndexFilter`` is the 0/1 case)
-* :class:`RecurrenceExpr` — causal dependence over any acyclic offset cone
-  (unifying 1D ``IndexScan``, order-k IIR, and multi-D ``IndexWavefront``)
-* :class:`CallNode` — hierarchical subfunction call (``CallSub``) with
-  :class:`BoundaryProfile` and sound boundary-peeling classification
-* :class:`CondExpr` / :class:`LoopExpr` / :class:`OpaqueOp` — structured control
+* `InputNode` — external scalar or tensor parameter leaf
+* `CoordNode` — first-class index coordinate (`arange`, `imap(\\i. i**2)`, masks)
+* `MapExpr` — independent functor over rectangular or segmented axes
+* `ReduceExpr` — associative contraction / marginal over eliminated axes
+* `ScatterExpr` — indexed / grouped contraction into destination buckets
+* `ExpandExpr` — 1-to-K ragged domain expansion (`IndexFilter` is the 0/1 case)
+* `RecurrenceExpr` — causal dependence over any acyclic offset cone
+  (unifying 1D `IndexScan`, order-k IIR, and multi-D `IndexWavefront`)
+* `CallNode` — hierarchical subfunction call (`CallSub`) with
+  `BoundaryProfile` and sound boundary-peeling classification
+* `CondExpr` / `LoopExpr` / `OpaqueOp` — structured control
   flow, iterative loops, and explicit semantic boundaries
 
-Cross-statement and cross-output relations (:class:`SharedInputs`,
-:class:`EqualReduction`, :class:`Normalized`, :class:`Separable`) are
-maintained incrementally in ``O(deg)`` on :class:`AlgebraicGraphState` so
-optimization passes and :func:`parakeet.inspect_algebraic_properties` share a
+Cross-statement and cross-output relations (`SharedInputs`,
+`EqualReduction`, `Normalized`, `Separable`) are
+maintained incrementally in `O(deg)` on `AlgebraicGraphState` so
+optimization passes and `parakeet.inspect_algebraic_properties` share a
 single source of truth.
 """
 
@@ -67,7 +67,7 @@ class SegmentedAxis:
 
 @dataclass(frozen=True)
 class StreamedAxis:
-  """Unbounded outer axis delivered in variable-length chunks ``n_c`` until EOF (#765)."""
+  """Unbounded outer axis delivered in variable-length chunks `n_c` until EOF (#765)."""
 
   chunk_extent: str = "n_c"
   rewindable: bool = True
@@ -83,7 +83,7 @@ Axis = Extent | SegmentedAxis | StreamedAxis
 
 
 class BoundaryAction(StrEnum):
-  """Sound optimization action classified at a :class:`CallNode` boundary."""
+  """Sound optimization action classified at a `CallNode` boundary."""
 
   INERT = "inert"
   PEEL_ENTRY = "peel_entry"
@@ -118,7 +118,7 @@ class FrontierPort:
 
 @dataclass(frozen=True)
 class BoundaryProfile:
-  """Inter-procedural boundary summary for a reusable subfunction subgraph ``G_S``."""
+  """Inter-procedural boundary summary for a reusable subfunction subgraph `G_S`."""
 
   entry_frontier: tuple[FrontierPort, ...]
   exit_frontier: tuple[FrontierPort, ...]
@@ -138,7 +138,7 @@ class BoundaryProfile:
 
 @dataclass(frozen=True)
 class InputNode:
-  """External scalar or tensor parameter leaf in an :class:`AlgebraicGraph`."""
+  """External scalar or tensor parameter leaf in an `AlgebraicGraph`."""
 
   node_id: str
   path: str
@@ -148,7 +148,7 @@ class InputNode:
 
 @dataclass(frozen=True)
 class CoordNode:
-  """Index-only coordinate reference (zero array inputs, e.g. ``imap(lambda i: i**2, (N,))``)."""
+  """Index-only coordinate reference (zero array inputs, e.g. `imap(lambda i: i**2, (N,))`)."""
 
   axis_name: str
   extent: str
@@ -205,7 +205,7 @@ class ScatterExpr:
 
 @dataclass(frozen=True)
 class ExpandExpr:
-  """1-to-K ragged expansion (``IndexFilter`` is the ``is_filter=True`` 0/1 case)."""
+  """1-to-K ragged expansion (`IndexFilter` is the `is_filter=True` 0/1 case)."""
 
   node_id: str
   src_axis: Axis
@@ -217,7 +217,7 @@ class ExpandExpr:
 
 @dataclass(frozen=True)
 class RecurrenceExpr:
-  """Causal dependence over an acyclic offset cone (unifies 1D ``IndexScan`` and multi-D ``IndexWavefront``)."""
+  """Causal dependence over an acyclic offset cone (unifies 1D `IndexScan` and multi-D `IndexWavefront`)."""
 
   node_id: str
   causal_axes: tuple[Axis, ...]
@@ -233,7 +233,7 @@ class RecurrenceExpr:
 
 @dataclass(frozen=True)
 class CallNode:
-  """Hierarchical subfunction call (``CallSub``) exposing its :class:`BoundaryProfile`."""
+  """Hierarchical subfunction call (`CallSub`) exposing its `BoundaryProfile`."""
 
   node_id: str
   sub_idx: int
@@ -249,7 +249,7 @@ class CallNode:
 
 @dataclass(frozen=True)
 class CondExpr:
-  """Structured conditional branch (``If``) merging ``then_nodes`` and ``else_nodes``."""
+  """Structured conditional branch (`If`) merging `then_nodes` and `else_nodes`."""
 
   node_id: str
   cond_sources: tuple[str, ...]
@@ -259,7 +259,7 @@ class CondExpr:
 
 @dataclass(frozen=True)
 class LoopExpr:
-  """Structured iterative loop (``for`` or ``while``) carrying explicit state dependencies."""
+  """Structured iterative loop (`for` or `while`) carrying explicit state dependencies."""
 
   node_id: str
   kind: str  # "for" | "while"
@@ -290,7 +290,7 @@ AlgExpr = (
   | LoopExpr
   | OpaqueOp
 )
-"""Union of all node types that can appear in an :class:`AlgebraicGraph`."""
+"""Union of all node types that can appear in an `AlgebraicGraph`."""
 
 
 # ---------------------------------------------------------------------------
@@ -318,7 +318,7 @@ class EqualReduction:
 
 @dataclass(frozen=True)
 class Normalized:
-  """Derived tensor whose reduction along ``axis`` under ``op`` equals ``constant``."""
+  """Derived tensor whose reduction along `axis` under `op` equals `constant`."""
 
   target: str
   source: str
@@ -329,7 +329,7 @@ class Normalized:
 
 @dataclass(frozen=True)
 class Separable:
-  """Tensor expression factoring across disjoint axis subsets via ``combine_op``."""
+  """Tensor expression factoring across disjoint axis subsets via `combine_op`."""
 
   target: str
   combine_op: str
@@ -337,7 +337,7 @@ class Separable:
 
 
 AlgebraicRelation = SharedInputs | EqualReduction | Normalized | Separable
-"""Union of cross-statement and cross-output algebraic relations inferred across an :class:`AlgebraicGraph`."""
+"""Union of cross-statement and cross-output algebraic relations inferred across an `AlgebraicGraph`."""
 
 
 @dataclass(frozen=True)
@@ -444,8 +444,8 @@ def _inline_unary_load_expr(
   val: ir.Expr,
   local_defs: dict[int, ir.Expr],
 ) -> tuple[ir.Expr, ir.Var] | None:
-  """If ``val`` is a pure unary scalar expression over a single ``Load`` (with optional scalar constants),
-  return ``(expr_in_x, x_var)``; otherwise ``None``."""
+  """If `val` is a pure unary scalar expression over a single `Load` (with optional scalar constants),
+  return `(expr_in_x, x_var)`; otherwise `None`."""
   loads: list[ir.Load] = []
   x_var_holder: list[ir.Var] = []
   seen_uids: set[int] = set()
@@ -509,7 +509,7 @@ def _probe_unary_expr_homomorphisms(expr_in_x: ir.Expr, x_var: ir.Var) -> tuple[
 
 
 def _infer_map_homomorphisms(val: ir.Expr, local_defs: dict[int, ir.Expr]) -> tuple[tuple[str, str], ...]:
-  """Infer monoid homomorphism pairs ``(in_op, out_op)`` for a map expression via general IR analysis."""
+  """Infer monoid homomorphism pairs `(in_op, out_op)` for a map expression via general IR analysis."""
   extracted = _inline_unary_load_expr(val, local_defs)
   if extracted is not None:
     expr_in_x, x_var = extracted
@@ -584,10 +584,10 @@ _MarginalSig = tuple[str, str, tuple[int, ...], ir.Fold]
 
 
 def _extract_nd_axis_coords(expr: ir.Expr, coord_uids: set[int], rank: int) -> dict[int, set[int]]:
-  """Map each axis ``0..rank-1`` of a row-major ``Load`` index to the coordinate uids addressing it.
+  """Map each axis `0..rank-1` of a row-major `Load` index to the coordinate uids addressing it.
 
-  Handles both flat strided sums ``(((i_0*s_0) + i_1*s_1) + ... + i_{R-1})`` emitted by
-  ``Elaborator.index_expr`` and nested Horner expressions ``((i_0*d_1 + i_1)*d_2 + i_2)``.
+  Handles both flat strided sums `(((i_0*s_0) + i_1*s_1) + ... + i_{R-1})` emitted by
+  `Elaborator.index_expr` and nested Horner expressions `((i_0*d_1 + i_1)*d_2 + i_2)`.
   """
   if rank <= 0:
     return {}
@@ -652,7 +652,7 @@ def _detect_eliminated_source_axes(
   uid_to_direct: Any,
   param_rank: Any,
 ) -> tuple[tuple[str, tuple[int, ...]], ...]:
-  """Determine which source-array axes are contracted by ``red_indices`` for arbitrary rank."""
+  """Determine which source-array axes are contracted by `red_indices` for arbitrary rank."""
   red_uids = {v.uid for v in red_indices}
   map_uids = {v.uid for v in map_indices}
   all_exprs = list(fold_exprs)
@@ -678,7 +678,7 @@ def _detect_eliminated_source_axes(
 
 @dataclass
 class _StmtLiftRecord:
-  """Cached lifting delta for a single top-level statement in ``fn.body``."""
+  """Cached lifting delta for a single top-level statement in `fn.body`."""
 
   stmt_id: int
   stmt: ir.Stmt
@@ -696,7 +696,7 @@ class _StmtLiftRecord:
 
 
 def _stmt_rw_uids(stmt: ir.Stmt) -> tuple[frozenset[int], frozenset[int], frozenset[int]]:
-  """Return ``(sub_stmt_ids, read_uids, def_uids)`` across ``stmt``'s subtree."""
+  """Return `(sub_stmt_ids, read_uids, def_uids)` across `stmt`'s subtree."""
   sub_ids: set[int] = set()
   reads: set[int] = set()
   defs: set[int] = set()
@@ -729,10 +729,10 @@ def _deterministic_node_id(
 ) -> str:
   """Generate a deterministic node ID independent of surrounding statement order.
 
-  Output buffers/vars keep their canonical output path (e.g. ``"out_0"``).
-  Internal nodes anchor to ``(prefix, uid, id(stmt_obj))`` so inserting,
+  Output buffers/vars keep their canonical output path (e.g. `"out_0"`).
+  Internal nodes anchor to `(prefix, uid, id(stmt_obj))` so inserting,
   deleting, or fusing unrelated statements never shifts node IDs of clean
-  statements and always matches a fresh ``lift_algebraic_graph()`` rebuild.
+  statements and always matches a fresh `lift_algebraic_graph()` rebuild.
   """
   if uid is not None and uid in output_paths_by_uid:
     return output_paths_by_uid[uid]
@@ -1381,7 +1381,7 @@ def _result_uids(fn: ir.Function) -> tuple[int, ...]:
 
 
 class _ScopedOwnerView:
-  """Read-only view resolving a map at statement position ``pos_limit`` in ``O(1)`` common case."""
+  """Read-only view resolving a map at statement position `pos_limit` in `O(1)` common case."""
 
   __slots__ = ("_active", "_owners", "_pos_map", "_records_by_id", "_input_map", "_attr", "_pos_limit")
 
@@ -1444,11 +1444,11 @@ _SENTINEL = object()
 
 
 class AlgebraicGraphState:
-  """True ``O(deg)`` incrementally patchable lifting state backing :class:`AlgebraicGraph`.
+  """True `O(deg)` incrementally patchable lifting state backing `AlgebraicGraph`.
 
   Supports in-place statement insertions, deletions, replacements, and fusions
   without shifting node IDs of untouched statements or recomputing global
-  ``O(N^2)`` cross-node relations from scratch.
+  `O(N^2)` cross-node relations from scratch.
   """
 
   def __init__(
@@ -1689,7 +1689,7 @@ class AlgebraicGraphState:
     rec_attr: str,
     input_map: dict[Any, Any],
   ) -> tuple[Any, Any]:
-    """Add ``sid`` as an owner of ``key``; return ``(old_active, new_active)``."""
+    """Add `sid` as an owner of `key`; return `(old_active, new_active)`."""
     old_val = active.get(key)
     olist = owners.get(key)
     if olist is None:
@@ -1713,7 +1713,7 @@ class AlgebraicGraphState:
     rec_attr: str,
     input_map: dict[Any, Any],
   ) -> tuple[Any, Any]:
-    """Remove ``sid`` from ``owners[key]``; return ``(old_active, new_active_or_None)``."""
+    """Remove `sid` from `owners[key]`; return `(old_active, new_active_or_None)`."""
     old_val = active.get(key)
     olist = owners.get(key)
     if olist is None:
@@ -1877,10 +1877,10 @@ class AlgebraicGraphState:
     dirty_top_stmt_ids: set[int] | None = None,
   ) -> tuple[bool, int]:
     """Incrementally patch the graph state for statement insertions, deletions,
-    replacements, fusions, and in-place expression edits in ``O(deg)``.
+    replacements, fusions, and in-place expression edits in `O(deg)`.
 
-    Returns ``(ok, num_relifted)``. Untouched statements keep their exact
-    cached :class:`AlgExpr` objects without being re-lifted.
+    Returns `(ok, num_relifted)`. Untouched statements keep their exact
+    cached `AlgExpr` objects without being re-lifted.
     """
     if _result_uids(self.fn) != self._out_uids:
       return False, 0
@@ -2083,12 +2083,12 @@ class AlgebraicGraphState:
     return True, len(to_lift)
 
   def relift_stmts(self, dirty_top_stmt_ids: set[int]) -> tuple[bool, int]:
-    """Incrementally re-lift only the statements in ``dirty_top_stmt_ids`` (plus
+    """Incrementally re-lift only the statements in `dirty_top_stmt_ids` (plus
     any downstream top-level statements reading values they define)."""
     return self.patch_stmts(dirty_top_stmt_ids=dirty_top_stmt_ids)
 
   def to_graph(self) -> AlgebraicGraph:
-    """Assemble the canonical :class:`AlgebraicGraph` from incrementally maintained indices."""
+    """Assemble the canonical `AlgebraicGraph` from incrementally maintained indices."""
     if self._cached_graph is not None:
       return self._cached_graph
 
@@ -2143,7 +2143,7 @@ def lift_algebraic_graph(
   input_leaves: list[tuple[str, Any, int]],
   output_paths_by_uid: dict[int, str],
 ) -> AlgebraicGraph:
-  """Lift an elaborated ``ir.Function`` into its canonical :class:`AlgebraicGraph`."""
+  """Lift an elaborated `ir.Function` into its canonical `AlgebraicGraph`."""
   return AlgebraicGraphState.build(fn, input_leaves, output_paths_by_uid).to_graph()
 
 
@@ -2169,7 +2169,7 @@ def _expr_fingerprint(e: ir.Expr) -> tuple:
 
 
 def _subfunction_fingerprint(sub_fn: ir.Function, _seen: frozenset[int] = frozenset()) -> tuple:
-  """Compact structural fingerprint of ``sub_fn`` to detect callee mutations across incremental patches."""
+  """Compact structural fingerprint of `sub_fn` to detect callee mutations across incremental patches."""
   if id(sub_fn) in _seen:
     return ("cycle", id(sub_fn))
   seen2 = _seen | {id(sub_fn)}
@@ -2244,7 +2244,7 @@ def _direct_inputs_of(node: AlgExpr) -> tuple[str, ...]:
 
 
 def _find_exit_map_homomorphisms(sub_fn: ir.Function, out_uid: int) -> tuple[tuple[str, str], ...]:
-  """Find the producing ``IndexMap`` for ``out_uid`` and probe its unary monoid homomorphisms."""
+  """Find the producing `IndexMap` for `out_uid` and probe its unary monoid homomorphisms."""
   for s in reversed(sub_fn.body):
     if isinstance(s, ir.IndexMap) and not s.ordered:
       reds = [t for t in s.body if isinstance(t, ir.IndexReduce)]
@@ -2275,15 +2275,15 @@ def compute_boundary_profile(
   *,
   _active_sub_ids: set[int] | None = None,
 ) -> BoundaryProfile:
-  """Compute the hierarchical :class:`BoundaryProfile` for ``sub_fn``.
+  """Compute the hierarchical `BoundaryProfile` for `sub_fn`.
 
   Computes:
-  * ``entry_frontier``: per-parameter entry consumer classification, mutability,
+  * `entry_frontier`: per-parameter entry consumer classification, mutability,
     fusibility, inferred combiner/semiring witnesses, and live fields.
-  * ``exit_frontier``: per-return-value producer node kind, normalization /
+  * `exit_frontier`: per-return-value producer node kind, normalization /
     separability / homomorphism / combiner witnesses, and single-use peelability.
-  * ``algebraic_signature``: post-specialization purity, mutation, and operator laws.
-  * ``live_fields``: inter-procedural live field set per parameter.
+  * `algebraic_signature`: post-specialization purity, mutation, and operator laws.
+  * `live_fields`: inter-procedural live field set per parameter.
   """
   active = set(_active_sub_ids) if _active_sub_ids else {id(sub_fn)}
   if graph is None:
@@ -2551,16 +2551,16 @@ def classify_call_boundary(
   call_node: CallNode,
   sub_profile: BoundaryProfile,
 ) -> BoundaryAction:
-  """Classify a :class:`CallNode` boundary against the finite rewrite axiom set.
+  """Classify a `CallNode` boundary against the finite rewrite axiom set.
 
-  Evaluates ``(caller_producer, EntryFrontier)`` and ``(ExitFrontier, caller_consumer)``
+  Evaluates `(caller_producer, EntryFrontier)` and `(ExitFrontier, caller_consumer)`
   against:
-  * Functor & map-reduce fusion (``Map ∘ Map``, ``Reduce ∘ Map``, ``Expand{0,1} → Reduce``)
-  * ``Normalized``, ``EqualReduction``, ``SharedInputs``, ``Separable``
-  * Inferred ``SemiringLaw`` and ``HomomorphismLaw`` witnesses
+  * Functor & map-reduce fusion (`Map ∘ Map`, `Reduce ∘ Map`, `Expand{0,1} → Reduce`)
+  * `Normalized`, `EqualReduction`, `SharedInputs`, `Separable`
+  * Inferred `SemiringLaw` and `HomomorphismLaw` witnesses
 
-  Returns one of :class:`BoundaryAction`: ``"inline_cancel"``, ``"peel_exit"``,
-  ``"peel_entry"``, or ``"inert"``.
+  Returns one of `BoundaryAction`: `"inline_cancel"`, `"peel_exit"`,
+  `"peel_entry"`, or `"inert"`.
   """
   if not sub_profile.algebraic_signature.pure or not call_node.pure:
     return BoundaryAction.INERT
@@ -2682,7 +2682,7 @@ def _detect_separable_2d(
   map_indices: tuple[ir.Var, ...],
   uid_to_node: Any,
 ) -> tuple[str | None, tuple[str, ...]]:
-  """Detect 2D separable outer product/sum ``u[i] * v[j]`` or ``u[i] + v[j]``."""
+  """Detect 2D separable outer product/sum `u[i] * v[j]` or `u[i] + v[j]`."""
   if len(map_indices) != 2 or not isinstance(val, ir.Prim) or val.op not in ("mul", "add") or len(val.args) != 2:
     return None, ()
 

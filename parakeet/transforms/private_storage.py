@@ -66,7 +66,7 @@ def _uniform_expr(expr, uniform, locals_):
 
 
 def _is_total_prepass_expr(expr, locals_, pure_vars):
-  """True iff ``expr`` uses only outer/pure vars and total, trap-free scalar ops."""
+  """True iff `expr` uses only outer/pure vars and total, trap-free scalar ops."""
   for x in ir.walk_expr(expr):
     if isinstance(x, ir.Var):
       if isinstance(x.type, BufType):
@@ -87,7 +87,7 @@ def _is_total_prepass_expr(expr, locals_, pure_vars):
 
 
 def _expr_is_prepass_pure(expr, locals_, pure_vars, is_load_safe):
-  """True iff ``expr`` can be evaluated without side effects in a pre-pass."""
+  """True iff `expr` can be evaluated without side effects in a pre-pass."""
   for x in ir.walk_expr(expr):
     if isinstance(x, ir.Var):
       if x.uid in locals_ and x.uid not in pure_vars:
@@ -166,7 +166,7 @@ def _expr_key(expr, scalar_defs, var_version, depth=6):
 def _prune_shadow(block, live_out, has_live_after):
   """Backward dead-code pruning for the pre-pass shadow block.
 
-  Keeps all statements contributing to ``live_out`` as well as any ``ir.Check``
+  Keeps all statements contributing to `live_out` as well as any `ir.Check`
   preceding kept work along the same control path.
   """
   live = set(live_out)
@@ -199,11 +199,11 @@ def _prune_shadow(block, live_out, has_live_after):
 
 
 def _build_prepass(m, owner, allocs, static_sizes, uniform_sizes, private, info):
-  """Build a single ``IndexReduce(max)`` pre-pass for lane-varying allocations.
+  """Build a single `IndexReduce(max)` pre-pass for lane-varying allocations.
 
-  Returns ``(pre_reduce_or_None, runtime_sizes_dict)``. Allocations whose count
-  cannot be safely computed in a pure pre-pass fall back to ``static_sizes``
-  (raising ``_CannotLift`` if no static bound exists either).
+  Returns `(pre_reduce_or_None, runtime_sizes_dict)`. Allocations whose count
+  cannot be safely computed in a pure pre-pass fall back to `static_sizes`
+  (raising `_CannotLift` if no static bound exists either).
   """
   varying_uids = [uid for uid in allocs if uid not in uniform_sizes]
   if not varying_uids:

@@ -1,21 +1,21 @@
 """5-Op Value-Level SSA IR for Parakeet.
 
 Separates **data-dependence topology** (5 value-level SSA primitives) from
-**algebraic combiners** (:class:`~parakeet.syntax.ir.Fold` + :class:`~parakeet.syntax.ir.Carry`)
-and **locality schedules** (:class:`IndexTileHint`):
+**algebraic combiners** (`Fold` + `Carry`)
+and **locality schedules** (`IndexTileHint`):
 
-1. :class:`Map` — 0-dependence N-D grid reading tensors via :class:`TensorGet`.
-2. :class:`Reduce` — N-D collapse parameterized by any ``Fold`` + ``Carry``.
-3. :class:`Recur` — causal N-D recurrence unifying ``IndexScan`` (1D, offset
-   ``((-1,),)``) and ``IndexWavefront`` (multi-field DP, boundaries, diagonal band).
-4. :class:`Expand` — two-pass lock-free 1-to-K ragged expansion (with
-   ``is_filter=True`` for 0/1 boolean compaction).
-5. :class:`Scatter` — indexed accumulation parameterized by a ``Fold`` op,
-   with mandatory ``ordered=True`` for ``op="assign"`` updates.
+1. `Map` — 0-dependence N-D grid reading tensors via `TensorGet`.
+2. `Reduce` — N-D collapse parameterized by any `Fold` + `Carry`.
+3. `Recur` — causal N-D recurrence unifying `IndexScan` (1D, offset
+   `((-1,),)`) and `IndexWavefront` (multi-field DP, boundaries, diagonal band).
+4. `Expand` — two-pass lock-free 1-to-K ragged expansion (with
+   `is_filter=True` for 0/1 boolean compaction).
+5. `Scatter` — indexed accumulation parameterized by a `Fold` op,
+   with mandatory `ordered=True` for `op="assign"` updates.
 
-Views and mutations are functional SSA value updates (:class:`SliceView`,
-:class:`SetItem`, :class:`SetSlice`) lowered to minimal in-place / copy-on-write
-buffers during late :mod:`parakeet.ssa.bufferize`.
+Views and mutations are functional SSA value updates (`SliceView`,
+`SetItem`, `SetSlice`) lowered to minimal in-place / copy-on-write
+buffers during late `parakeet.ssa.bufferize`.
 """
 
 from __future__ import annotations
@@ -85,16 +85,16 @@ class TensorType:
 
 
 ValueType = ScalarType | TensorType | BufType
-"""Union of types carried by an SSA :class:`Val` (scalar, value-level tensor, or low-level buffer)."""
+"""Union of types carried by an SSA `Val` (scalar, value-level tensor, or low-level buffer)."""
 
 
 class Val(ir.Expr):
   """Single-assignment SSA value (scalar or value-level tensor).
 
-  Subclasses :class:`~parakeet.syntax.ir.Expr` so scalar SSA values can be used
-  directly inside scalar arithmetic trees (:class:`~parakeet.syntax.ir.Prim`,
-  :class:`~parakeet.syntax.ir.Cast`, etc.). Identity and hashing follow unique
-  ``uid`` (matching :class:`~parakeet.syntax.ir.Var`).
+  Subclasses `Expr` so scalar SSA values can be used
+  directly inside scalar arithmetic trees (`Prim`,
+  `Cast`, etc.). Identity and hashing follow unique
+  `uid` (matching `Var`).
   """
 
   __slots__ = ("name", "ty", "uid")
@@ -139,7 +139,7 @@ class Val(ir.Expr):
 
 
 class TensorGet(ir.Expr):
-  """Pure value-level N-D element read ``tensor[c0, ..., ck]``."""
+  """Pure value-level N-D element read `tensor[c0, ..., ck]`."""
 
   __slots__ = ("tensor", "coords")
 
@@ -185,22 +185,22 @@ class Stmt:
 class Map(Stmt):
   """Evaluate an independent body at every coordinate of an N-dimensional box, producing one or more output tensors.
 
-  Each coordinate ``indices = (i_0, ..., i_{k-1})`` in ``0 <= i_d < shape[d]``
-  runs ``body`` independently and yields one scalar per output tensor in
-  ``results``. Inputs are read purely through :class:`TensorGet` rather than raw
+  Each coordinate `indices = (i_0, ..., i_{k-1})` in `0 <= i_d < shape[d]`
+  runs `body` independently and yields one scalar per output tensor in
+  `results`. Inputs are read purely through `TensorGet` rather than raw
   buffer pointers.
 
-  Examples of user code that lower to ``Map``: element-wise ufuncs
-  (``a + b * c``), broadcasts (``x[:, None] - y[None, :]``), transposes,
-  slices, ``par.map``, ``par.imap``, and independent comprehensions.
+  Examples of user code that lower to `Map`: element-wise ufuncs
+  (`a + b * c`), broadcasts (`x[:, None] - y[None, :]`), transposes,
+  slices, `par.map`, `par.imap`, and independent comprehensions.
 
   Attributes:
-    shape: Extent of each axis of the iteration grid (symbolic or constant ``int64``).
-    indices: Loop coordinate variables bound to ``0 <= indices[d] < shape[d]`` inside ``body``.
-    body: Local SSA statements evaluated at each coordinate (may contain nested ``Reduce`` or scalar control flow).
-    results: Output tensor :class:`Val` nodes defined by this ``Map`` (one per entry in ``yields``).
-    yields: Scalar expressions evaluated at the end of ``body`` that become ``results[k][indices]``.
-    ordered: When ``True``, iterations must execute sequentially in lexicographic index order.
+    shape: Extent of each axis of the iteration grid (symbolic or constant `int64`).
+    indices: Loop coordinate variables bound to `0 <= indices[d] < shape[d]` inside `body`.
+    body: Local SSA statements evaluated at each coordinate (may contain nested `Reduce` or scalar control flow).
+    results: Output tensor `Val` nodes defined by this `Map` (one per entry in `yields`).
+    yields: Scalar expressions evaluated at the end of `body` that become `results[k][indices]`.
+    ordered: When `True`, iterations must execute sequentially in lexicographic index order.
     parallel: Hint indicating whether the coordinate grid may execute in parallel.
     schedule_hint: Optional locality/tiling schedule hint attached before bufferization.
     loc: Optional Python source location for diagnostics and runtime error notes.
@@ -228,25 +228,25 @@ class Map(Stmt):
 class Reduce(Stmt):
   """Collapse an N-dimensional coordinate grid into one or more scalar summaries using associative or ordered folds.
 
-  At each coordinate ``indices`` in ``shape``, ``pre`` runs first. If ``where``
-  is present and evaluates to ``False``, that coordinate is skipped (filtered
-  reduction); otherwise ``body`` runs and each :class:`~parakeet.syntax.ir.Fold`
-  combines its element value (plus any extra :class:`~parakeet.syntax.ir.Carry`
+  At each coordinate `indices` in `shape`, `pre` runs first. If `where`
+  is present and evaluates to `False`, that coordinate is skipped (filtered
+  reduction); otherwise `body` runs and each `Fold`
+  combines its element value (plus any extra `Carry`
   states) into the running accumulator.
 
-  Examples of user code that lower to ``Reduce``: ``np.sum``, ``np.mean``,
-  ``np.max``, ``np.argmin`` (value + winning index carry), ``np.var`` (Welford
-  monoid), online ``softmax`` / ``logsumexp``, matrix multiplication inner dot
-  products, and ``par.reduce`` / ``par.fold``.
+  Examples of user code that lower to `Reduce`: `np.sum`, `np.mean`,
+  `np.max`, `np.argmin` (value + winning index carry), `np.var` (Welford
+  monoid), online `softmax` / `logsumexp`, matrix multiplication inner dot
+  products, and `par.reduce` / `par.fold`.
 
   Attributes:
     shape: Extent of each reduced axis.
-    indices: Coordinate variables bound over ``shape`` inside ``pre`` and ``body``.
-    folds: One or more :class:`~parakeet.syntax.ir.Fold` accumulators (each may carry auxiliary state via ``carries``).
+    indices: Coordinate variables bound over `shape` inside `pre` and `body`.
+    folds: One or more `Fold` accumulators (each may carry auxiliary state via `carries`).
     body: Statements evaluated for every active coordinate to compute fold inputs.
-    results: Scalar SSA :class:`Val` outputs (each fold's primary result followed by its carry results).
-    where: Optional boolean mask expression evaluated after ``pre``; elements with ``where == False`` are excluded.
-    pre: Statements executed unconditionally at every coordinate before evaluating ``where``.
+    results: Scalar SSA `Val` outputs (each fold's primary result followed by its carry results).
+    where: Optional boolean mask expression evaluated after `pre`; elements with `where == False` are excluded.
+    pre: Statements executed unconditionally at every coordinate before evaluating `where`.
     parallel: Whether the reduction may execute as a parallel tree reduction (requires associative folds).
     schedule_hint: Optional locality/tiling hint attached before bufferization.
     loc: Optional Python source location.
@@ -273,11 +273,11 @@ class Reduce(Stmt):
 
 @dataclass(eq=False, slots=True)
 class RecurInitRegion:
-  """Boundary initial values supplied to :class:`Recur` when a predecessor coordinate falls outside the grid.
+  """Boundary initial values supplied to `Recur` when a predecessor coordinate falls outside the grid.
 
   Attributes:
     values: One boundary scalar expression per recurrence state field.
-    body: Optional setup statements evaluated when computing ``values``.
+    body: Optional setup statements evaluated when computing `values`.
   """
 
   values: tuple[ir.Expr, ...]
@@ -291,45 +291,45 @@ class RecurInitRegion:
 class Recur(Stmt):
   """Compute a causal recurrence over a 1-D sequence or an N-dimensional grid where each cell depends on earlier cells.
 
-  At each coordinate ``coord`` in ``shape``, the recurrence reads previously
-  computed state values at ``coord + offsets[k]`` (falling back to
-  ``init_regions`` when a predecessor lies outside ``[0, shape)``), executes
-  ``step_body``, and produces the new cell state ``next_vals``.
+  At each coordinate `coord` in `shape`, the recurrence reads previously
+  computed state values at `coord + offsets[k]` (falling back to
+  `init_regions` when a predecessor lies outside `[0, shape)`), executes
+  `step_body`, and produces the new cell state `next_vals`.
 
   Because the dependency offsets are statically known and acyclic, the compiler
   chooses the fastest parallel lowering automatically:
 
-  * **1-D single-step prefix scan** (``len(shape) == 1`` and ``offsets == ((-1,),)``,
-    e.g. ``np.cumsum``, ``par.scan``, 1st-order IIR ``lfilter``, or linear
-    state-space recurrences): lowers to :class:`~parakeet.syntax.ir.IndexScan`,
+  * **1-D single-step prefix scan** (`len(shape) == 1` and `offsets == ((-1,),)`,
+    e.g. `np.cumsum`, `par.scan`, 1st-order IIR `lfilter`, or linear
+    state-space recurrences): lowers to `IndexScan`,
     which uses a 3-stage parallel prefix scan (chunk summary -> scan summaries
     -> apply carry) whenever the combiner is associative or affine. Scanning
-    along one axis of an N-D array wraps this 1-D ``Recur`` inside an outer
-    :class:`Map` over the remaining batch axes.
+    along one axis of an N-D array wraps this 1-D `Recur` inside an outer
+    `Map` over the remaining batch axes.
   * **N-D causal recurrence / dynamic programming** (e.g. Smith-Waterman,
-    Needleman-Wunsch, ``par.wavefront``, or 3-D Gauss-Seidel stencils with
-    offsets like ``((-1, 0), (0, -1), (-1, -1))``): lowers to
-    :class:`~parakeet.syntax.ir.IndexWavefront`, sweeping parallel hyperplanes
+    Needleman-Wunsch, `par.wavefront`, or 3-D Gauss-Seidel stencils with
+    offsets like `((-1, 0), (0, -1), (-1, -1))`): lowers to
+    `IndexWavefront`, sweeping parallel hyperplanes
     (anti-diagonals in 2-D) in rolling memory without allocating the full grid.
 
   Attributes:
     shape: Extent of each causal axis of the recurrence domain.
-    indices: Coordinate variables bound to the current cell ``(i_0, ..., i_{d-1})``.
-    offsets: Strictly causal displacement vectors to predecessor cells (e.g. ``((-1,),)`` for 1-D scan or ``((-1, 0), (0, -1), (-1, -1))`` for 2-D DP).
+    indices: Coordinate variables bound to the current cell `(i_0, ..., i_{d-1})`.
+    offsets: Strictly causal displacement vectors to predecessor cells (e.g. `((-1,),)` for 1-D scan or `((-1, 0), (0, -1), (-1, -1))` for 2-D DP).
     fields: Scalar dtype of each state field carried from cell to cell.
     init_regions: Boundary values used when a predecessor coordinate falls outside the domain (or along a band edge).
-    step_body: Statements executed at each cell to compute ``next_vals`` from ``predecessors`` and input tensors.
-    results: Output SSA :class:`Val` nodes (either full-grid tensors or final corner scalars, one per state field).
-    band: Optional diagonal half-width restricting 2-D evaluation to ``|i - j| <= band``.
-    predecessors: Nested tuple ``predecessors[k][f]`` of scalar variables holding state field ``f`` loaded from ``coord + offsets[k]``.
-    next_vals: Scalar expressions producing the updated state for each field at ``indices``.
+    step_body: Statements executed at each cell to compute `next_vals` from `predecessors` and input tensors.
+    results: Output SSA `Val` nodes (either full-grid tensors or final corner scalars, one per state field).
+    band: Optional diagonal half-width restricting 2-D evaluation to `|i - j| <= band`.
+    predecessors: Nested tuple `predecessors[k][f]` of scalar variables holding state field `f` loaded from `coord + offsets[k]`.
+    next_vals: Scalar expressions producing the updated state for each field at `indices`.
     initial: Default initial values returned when the recurrence domain is empty.
-    normal: Optional hyperplane normal vector ``h`` (requiring ``h · offset < 0`` for every offset) defining the parallel wavefront sweep direction.
-    scan_fold: For 1-D scans, the :class:`~parakeet.syntax.ir.Fold` describing the running accumulator combiner.
+    normal: Optional hyperplane normal vector `h` (requiring `h · offset < 0` for every offset) defining the parallel wavefront sweep direction.
+    scan_fold: For 1-D scans, the `Fold` describing the running accumulator combiner.
     scan_emit: For 1-D scans, statements emitted at each step to yield or store the running prefix output.
     legacy_edges: Internal compatibility flag preserving explicit 2-D top/left/corner boundary indexing.
-    track_max: When ``True`` on 2-D DP (e.g. Smith-Waterman), tracks the global maximum cell value and its ``(best_i, best_j)`` coordinates.
-    max_results: Optional ``(max_val, best_i, best_j)`` SSA outputs when ``track_max=True``.
+    track_max: When `True` on 2-D DP (e.g. Smith-Waterman), tracks the global maximum cell value and its `(best_i, best_j)` coordinates.
+    max_results: Optional `(max_val, best_i, best_j)` SSA outputs when `track_max=True`.
     parallel: Whether the recurrence may execute in parallel (chunkwise scan for 1-D, wavefront hyperplanes for N-D).
     schedule_hint: Optional locality/tiling schedule hint attached before bufferization.
     loc: Optional Python source location.
@@ -377,37 +377,37 @@ class Recur(Stmt):
 
 @dataclass(eq=False, slots=True)
 class Expand(Stmt):
-  """Produce a variable number of output elements (0, 1, or ``K``) per input coordinate without locks or dynamic resizing.
+  """Produce a variable number of output elements (0, 1, or `K`) per input coordinate without locks or dynamic resizing.
 
-  ``Expand`` executes in two parallel passes over ``shape``:
+  `Expand` executes in two parallel passes over `shape`:
 
-  1. **Count pass:** runs ``count_body`` at every input coordinate to determine
-     how many outputs that coordinate will emit (``count_expr``; or ``0``/``1``
-     from ``keep_expr`` when ``is_filter=True``), then runs a prefix sum to
-     compute CSR row boundaries ``offsets_result`` and total output length
-     ``total_result``.
+  1. **Count pass:** runs `count_body` at every input coordinate to determine
+     how many outputs that coordinate will emit (`count_expr`; or `0`/`1`
+     from `keep_expr` when `is_filter=True`), then runs a prefix sum to
+     compute CSR row boundaries `offsets_result` and total output length
+     `total_result`.
   2. **Emit pass:** allocates exact-sized output tensors of length
-     ``total_result`` and runs ``emit_body`` in parallel for
-     ``0 <= emit_index < count``, writing each emitted item directly to its
-     disjoint slot ``offsets[i] + emit_index``.
+     `total_result` and runs `emit_body` in parallel for
+     `0 <= emit_index < count`, writing each emitted item directly to its
+     disjoint slot `offsets[i] + emit_index`.
 
-  Examples of user code that lower to ``Expand``: boolean masking
-  (``x[x > 0]`` -> ``is_filter=True``), ``par.filter``, ``par.flatmap``,
-  ``par.filter_pairs``, filtered comprehensions, and ``np.nonzero``.
+  Examples of user code that lower to `Expand`: boolean masking
+  (`x[x > 0]` -> `is_filter=True`), `par.filter`, `par.flatmap`,
+  `par.filter_pairs`, filtered comprehensions, and `np.nonzero`.
 
   Attributes:
     shape: Extent of the input iteration domain.
-    indices: Input coordinate variables bound over ``shape``.
-    count_body: Statements run in Pass 1 to compute ``count_expr`` (or ``keep_expr`` for filters).
-    emit_body: Statements run in Pass 2 for each ``emit_index`` to compute ``emit_exprs``.
-    flat_result: Output 1-D SSA tensor(s) of length ``total_result`` holding the compacted/expanded elements (or kept indices for filters).
-    offsets_result: Optional CSR offsets tensor of length ``shape[0] + 1`` mapping each input index to its output slice.
-    total_result: Scalar ``int64`` SSA value holding the total number of emitted elements.
+    indices: Input coordinate variables bound over `shape`.
+    count_body: Statements run in Pass 1 to compute `count_expr` (or `keep_expr` for filters).
+    emit_body: Statements run in Pass 2 for each `emit_index` to compute `emit_exprs`.
+    flat_result: Output 1-D SSA tensor(s) of length `total_result` holding the compacted/expanded elements (or kept indices for filters).
+    offsets_result: Optional CSR offsets tensor of length `shape[0] + 1` mapping each input index to its output slice.
+    total_result: Scalar `int64` SSA value holding the total number of emitted elements.
     count_expr: Integer expression giving the number of outputs emitted by the current input coordinate (general expansion).
-    emit_index: Inner loop variable ``0 <= emit_index < count_expr`` used in Pass 2.
-    emit_exprs: Tuple of scalar expressions emitted into each tensor of ``flat_result``.
-    is_filter: ``True`` for the 0/1 boolean compaction specialization (lowers to :class:`~parakeet.syntax.ir.IndexFilter`).
-    keep_expr: Boolean predicate evaluated in Pass 1 when ``is_filter=True``.
+    emit_index: Inner loop variable `0 <= emit_index < count_expr` used in Pass 2.
+    emit_exprs: Tuple of scalar expressions emitted into each tensor of `flat_result`.
+    is_filter: `True` for the 0/1 boolean compaction specialization (lowers to `IndexFilter`).
+    keep_expr: Boolean predicate evaluated in Pass 1 when `is_filter=True`.
     parallel: Whether both passes may execute in parallel.
     schedule_hint: Optional schedule hint attached before bufferization.
     loc: Optional Python source location.
@@ -449,14 +449,14 @@ VALID_SCATTER_OPS = frozenset(
 
 @dataclass(eq=False, slots=True)
 class ScatterUpdate:
-  """One value channel accumulated into a destination tensor by :class:`Scatter`.
+  """One value channel accumulated into a destination tensor by `Scatter`.
 
   Attributes:
     value: Scalar expression contributed by the current source coordinate.
-    op: Combining operation (``"add"``, ``"mul"``, ``"min"``, ``"max"``, bitwise op, ``"fold"``, coupled ``"fold_carry"``, or ``"assign"``).
-    fold: Optional custom :class:`~parakeet.syntax.ir.Fold` when ``op == "fold"``.
-    associative: Whether the combiner is proven associative by :func:`~parakeet.transforms.algebraic_properties.analyze_combiner_ir`.
-    commutative: Whether the combiner is proven commutative by :func:`~parakeet.transforms.algebraic_properties.analyze_combiner_ir`.
+    op: Combining operation (`"add"`, `"mul"`, `"min"`, `"max"`, bitwise op, `"fold"`, coupled `"fold_carry"`, or `"assign"`).
+    fold: Optional custom `Fold` when `op == "fold"`.
+    associative: Whether the combiner is proven associative by `analyze_combiner_ir`.
+    commutative: Whether the combiner is proven commutative by `analyze_combiner_ir`.
   """
 
   value: ir.Expr
@@ -470,32 +470,32 @@ class ScatterUpdate:
 class Scatter(Stmt):
   """Accumulate values computed over a source grid into computed destination coordinates of one or more tensors.
 
-  Starting from ``init_tensor``, visits every coordinate ``indices`` in
-  ``shape`` (skipping coordinates where ``where`` is ``False``), evaluates
-  ``body`` and destination coordinates ``dests``, and combines each channel's
-  ``updates[c].value`` into ``result[c][dests]`` using ``updates[c].op``.
-  Because SSA tensors are immutable values, ``result`` is a new tensor version
-  (lowered to in-place updates when ``init_tensor`` has no later live uses).
+  Starting from `init_tensor`, visits every coordinate `indices` in
+  `shape` (skipping coordinates where `where` is `False`), evaluates
+  `body` and destination coordinates `dests`, and combines each channel's
+  `updates[c].value` into `result[c][dests]` using `updates[c].op`.
+  Because SSA tensors are immutable values, `result` is a new tensor version
+  (lowered to in-place updates when `init_tensor` has no later live uses).
 
-  Examples of user code that lower to ``Scatter``: ``par.scatter_add``,
-  ``par.scatter_reduce``, ``np.bincount``, ``np.add.at``, ``df.groupby(...).agg(...)``,
-  and the reverse-mode adjoint of array indexing/gather (``x[idx]``).
+  Examples of user code that lower to `Scatter`: `par.scatter_add`,
+  `par.scatter_reduce`, `np.bincount`, `np.add.at`, `df.groupby(...).agg(...)`,
+  and the reverse-mode adjoint of array indexing/gather (`x[idx]`).
 
-  Associative/commutative ops (``add``, ``mul``, ``min``, ``max``, bitwise ops)
+  Associative/commutative ops (`add`, `mul`, `min`, `max`, bitwise ops)
   execute in parallel via thread-privatized histograms or GPU atomics. Plain
-  overwrites (``op="assign"``) require ``ordered=True`` so duplicate destination
+  overwrites (`op="assign"`) require `ordered=True` so duplicate destination
   indices preserve deterministic last-write-wins semantics.
 
   Attributes:
     shape: Extent of the source iteration grid.
-    indices: Source coordinate variables bound over ``shape``.
-    updates: One :class:`ScatterUpdate` per destination tensor channel.
+    indices: Source coordinate variables bound over `shape`.
+    updates: One `ScatterUpdate` per destination tensor channel.
     dests: Destination coordinate expressions (one per axis of the destination tensor).
     init_tensor: Starting SSA tensor(s) before accumulation.
     result: Output SSA tensor(s) produced after all updates are applied.
-    where: Optional boolean guard expression; coordinates where ``where`` is false do not update destinations.
-    ordered: When ``True``, updates execute sequentially in source-index order (mandatory for ``op="assign"``).
-    body: Local statements evaluated at each source coordinate before computing ``dests`` and ``updates``.
+    where: Optional boolean guard expression; coordinates where `where` is false do not update destinations.
+    ordered: When `True`, updates execute sequentially in source-index order (mandatory for `op="assign"`).
+    body: Local statements evaluated at each source coordinate before computing `dests` and `updates`.
     dest_size: Optional flat destination element count used for privatization sizing.
     parallel: Whether the scatter may execute in parallel.
     schedule_hint: Optional schedule hint attached before bufferization.
@@ -545,7 +545,7 @@ CORE_SSA_OPS = (Map, Reduce, Recur, Expand, Scatter)
 
 @dataclass(eq=False, slots=True)
 class SliceView(Stmt):
-  """Strided sub-tensor view tracking explicit ``view_of`` lineage."""
+  """Strided sub-tensor view tracking explicit `view_of` lineage."""
 
   result: Val
   base: Val
@@ -564,7 +564,7 @@ class SliceView(Stmt):
 
 @dataclass(eq=False, slots=True)
 class SetItem(Stmt):
-  """Functional SSA single-element update ``result = base[coords := value]``."""
+  """Functional SSA single-element update `result = base[coords := value]`."""
 
   result: Val
   base: Val
@@ -577,7 +577,7 @@ class SetItem(Stmt):
 
 @dataclass(eq=False, slots=True)
 class SetSlice(Stmt):
-  """Functional SSA slice update ``result = base[starts:stops:steps := value]``."""
+  """Functional SSA slice update `result = base[starts:stops:steps := value]`."""
 
   result: Val
   base: Val
@@ -614,7 +614,7 @@ class Const(Stmt):
 
 @dataclass(eq=False, slots=True)
 class BridgeFromBuf(Stmt):
-  """Import a concrete ``ir.Var`` buffer into a typed value-level SSA tensor."""
+  """Import a concrete `ir.Var` buffer into a typed value-level SSA tensor."""
 
   result: Val
   buf: ir.Var
@@ -625,7 +625,7 @@ class BridgeFromBuf(Stmt):
 
 @dataclass(eq=False, slots=True)
 class BridgeToBuf(Stmt):
-  """Export a value-level SSA tensor back into a concrete ``ir.Var`` buffer."""
+  """Export a value-level SSA tensor back into a concrete `ir.Var` buffer."""
 
   tensor: Val
   buf: ir.Var
@@ -639,7 +639,7 @@ class BridgeToBuf(Stmt):
 
 @dataclass(eq=False, slots=True)
 class Phi:
-  """SSA merge node at the exit of an :class:`If`."""
+  """SSA merge node at the exit of an `If`."""
 
   result: Val
   then_val: Val | ir.Expr
@@ -648,7 +648,7 @@ class Phi:
 
 @dataclass(eq=False, slots=True)
 class If(Stmt):
-  """Structured SSA conditional merging branch outputs through explicit :class:`Phi` nodes."""
+  """Structured SSA conditional merging branch outputs through explicit `Phi` nodes."""
 
   cond: ir.Expr
   then: list[Stmt]
@@ -661,7 +661,7 @@ class If(Stmt):
 
 @dataclass(eq=False, slots=True)
 class LoopCarry:
-  """One SSA loop-carried state variable across a :class:`ForRange` or :class:`While` loop."""
+  """One SSA loop-carried state variable across a `ForRange` or `While` loop."""
 
   init: Val | ir.Expr
   iter_arg: Val
@@ -671,7 +671,7 @@ class LoopCarry:
 
 @dataclass(eq=False, slots=True)
 class ForRange(Stmt):
-  """Structured SSA counted loop ``for var in range(start, stop, step)`` with explicit :class:`LoopCarry` state."""
+  """Structured SSA counted loop `for var in range(start, stop, step)` with explicit `LoopCarry` state."""
 
   var: ir.Var
   start: ir.Expr
@@ -689,7 +689,7 @@ class ForRange(Stmt):
 
 @dataclass(eq=False, slots=True)
 class While(Stmt):
-  """Structured SSA ``while`` loop with explicit condition block and :class:`LoopCarry` state."""
+  """Structured SSA `while` loop with explicit condition block and `LoopCarry` state."""
 
   body: list[Stmt]
   scope: ir.Scope | None = None
@@ -711,8 +711,8 @@ class StopGrad(Stmt):
 
 @dataclass(eq=False, slots=True)
 class Checkpoint(Stmt):
-  """Rematerialization boundary: forward runs ``body`` and binds ``results = yields``;
-  reverse pass drops intermediates inside ``body`` and recomputes ``body`` on demand."""
+  """Rematerialization boundary: forward runs `body` and binds `results = yields`;
+  reverse pass drops intermediates inside `body` and recomputes `body` on demand."""
 
   body: list[Stmt]
   results: tuple[Val, ...]
@@ -725,7 +725,7 @@ class Checkpoint(Stmt):
 
 @dataclass(eq=False, slots=True)
 class CustomAD(Stmt):
-  """Explicit custom-derivative boundary (``@custom_vjp``, ``@custom_jvp``, ``@vjp_for``, ``@jvp_for``)."""
+  """Explicit custom-derivative boundary (`@custom_vjp`, `@custom_jvp`, `@vjp_for`, `@jvp_for`)."""
 
   name: str
   inputs: tuple[Val | ir.Expr, ...]
@@ -747,7 +747,7 @@ class CustomAD(Stmt):
 
 @dataclass(eq=False, slots=True)
 class Check(Stmt):
-  """Runtime assertion that raises ``err`` with formatted ``args`` if ``cond`` is false."""
+  """Runtime assertion that raises `err` with formatted `args` if `cond` is false."""
 
   cond: ir.Expr
   err: ir.ErrorInfo
@@ -756,7 +756,7 @@ class Check(Stmt):
 
 @dataclass(eq=False, slots=True)
 class CallSub(Stmt):
-  """Invoke an outlined sub-function ``subfunctions[sub_idx]`` with ``args``, defining SSA ``outs``."""
+  """Invoke an outlined sub-function `subfunctions[sub_idx]` with `args`, defining SSA `outs`."""
 
   sub_idx: int
   args: tuple[ir.Expr, ...]
@@ -767,7 +767,7 @@ class CallSub(Stmt):
 
 @dataclass(eq=False, slots=True)
 class LegacyStmt(Stmt):
-  """Opaque fallback wrapper for legacy ``ir.Stmt`` nodes not lifted into 5-op SSA."""
+  """Opaque fallback wrapper for legacy `ir.Stmt` nodes not lifted into 5-op SSA."""
 
   stmt: ir.Stmt
 
@@ -874,7 +874,7 @@ def subst_ssa_expr(
   var_map: dict[int, ir.Expr] | None = None,
   ssa_map: dict[int, ir.Expr] | None = None,
 ) -> ir.Expr:
-  """Substitute ``ir.Var`` (via ``var_map``) and ``Val`` (via ``ssa_map``) in an SSA expression."""
+  """Substitute `ir.Var` (via `var_map`) and `Val` (via `ssa_map`) in an SSA expression."""
   if not var_map and not ssa_map:
     return e
   vm = var_map
@@ -1057,7 +1057,7 @@ def walk_ssa_stmts(block: list[Stmt]) -> Iterator[Stmt]:
 
 
 def ssa_stmt_defs(s: Stmt) -> tuple[Val, ...]:
-  """SSA values defined directly by ``s``."""
+  """SSA values defined directly by `s`."""
   if isinstance(s, (Map, Reduce)):
     return s.results
   if isinstance(s, Recur):
@@ -1091,7 +1091,7 @@ def ssa_stmt_defs(s: Stmt) -> tuple[Val, ...]:
 
 
 def ssa_stmt_reads(s: Stmt) -> tuple[ir.Expr, ...]:
-  """Expressions directly referenced by ``s`` (excluding nested SSA blocks)."""
+  """Expressions directly referenced by `s` (excluding nested SSA blocks)."""
   if isinstance(s, Map):
     return (*s.shape, *s.yields)
   if isinstance(s, Reduce):
@@ -1215,7 +1215,7 @@ def ssa_stmt_reads(s: Stmt) -> tuple[ir.Expr, ...]:
 
 
 def classify_fold_laws(fold: ir.Fold, body: list[ir.Stmt] | tuple[ir.Stmt, ...] = ()):
-  """Classify algebraic properties of a ``Fold`` combiner using ``analyze_combiner_ir``."""
+  """Classify algebraic properties of a `Fold` combiner using `analyze_combiner_ir`."""
   from ..transforms.algebraic_properties import analyze_combiner_ir, infer_fold_sign_fields
 
   left = [fold.a, *(c.a for c in fold.carries)]

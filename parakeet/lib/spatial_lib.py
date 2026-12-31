@@ -19,7 +19,7 @@ from .adverbs import libfunction
 
 
 def _spread_bits_20(v: Expr) -> Expr:
-  """Spread the lower 20 bits of ``v`` (uint64) so adjacent bits sit 3 positions apart."""
+  """Spread the lower 20 bits of `v` (uint64) so adjacent bits sit 3 positions apart."""
   u = ops.prim("bitand", (cast(v, UInt64), Const(0xFFFFF, UInt64)), UInt64)
   u = ops.prim(
     "bitand",
@@ -66,7 +66,7 @@ def _spread_bits_20(v: Expr) -> Expr:
 
 @libfunction("morton_order")
 def morton_order(el, coords):
-  """Return permutation indices ordering 3D ``coords`` ``(N, 3)`` along a 60-bit Morton Z-order curve."""
+  """Return permutation indices ordering 3D `coords` `(N, 3)` along a 60-bit Morton Z-order curve."""
   c = el.as_concrete(el.as_array(coords, "coords"))
   if c.rank != 2 or c.elt.kind != "f":
     raise el.error(TypeInferenceError, f"morton_order() expects a 2D float array of shape (N, 3), got {describe(c)}")
@@ -151,7 +151,7 @@ def morton_order(el, coords):
 
 
 def _build_tile_aabbs(el, coords: ArrayVal, tile_size: int) -> tuple[ArrayVal, ArrayVal, ArrayVal, Expr]:
-  """Build per-tile 3D AABBs ``(mins[T, 3], maxs[T, 3], has_nan[T], num_tiles)`` in O(N)."""
+  """Build per-tile 3D AABBs `(mins[T, 3], maxs[T, 3], has_nan[T], num_tiles)` in O(N)."""
   n = coords.shape[0]
   elt = coords.elt
   bs = Const(tile_size, I)
@@ -210,7 +210,7 @@ def _build_tile_aabbs(el, coords: ArrayVal, tile_size: int) -> tuple[ArrayVal, A
 
 
 def _aabb_may_interact(el, qmin, qmax, qnan, qt, kmin, kmax, knan, kt, r2: Expr, elt) -> Expr:
-  """Return True if 3D AABBs ``(qt, kt)`` are within ``r2`` OR either tile contains a NaN."""
+  """Return True if 3D AABBs `(qt, kt)` are within `r2` OR either tile contains a NaN."""
   zero_f = Const(0.0, elt)
   acc = zero_f
   for k in range(3):
@@ -225,10 +225,10 @@ def _aabb_may_interact(el, qmin, qmax, qnan, qt, kmin, kmax, knan, kt, r2: Expr,
 
 @libfunction("spatial_cutoff_sum")
 def spatial_cutoff_sum(el, coords_q, coords_k, values, cutoff, weight_fn, *, tile_size=32):
-  """3D AABB-pruned pairwise cutoff reduction: ``out[i] = sum_{||x_i - y_j|| <= cutoff} weight_fn(d2) * values[j]``.
+  """3D AABB-pruned pairwise cutoff reduction: `out[i] = sum_{||x_i - y_j|| <= cutoff} weight_fn(d2) * values[j]`.
 
   Skips provably disjoint 3D AABB tiles (preserving exact NaN semantics and zero
-  ``O(N * M)`` memory).
+  `O(N * M)` memory).
   """
   cq = el.as_concrete(el.as_array(coords_q, "coords_q"))
   ck = el.as_concrete(el.as_array(coords_k, "coords_k"))
@@ -324,7 +324,7 @@ def spatial_cutoff_sum(el, coords_q, coords_k, values, cutoff, weight_fn, *, til
 
 
 def _normalize_qkv_3d_batch(el, x: ArrayVal, what: str) -> tuple[ArrayVal, tuple[Expr, ...]]:
-  """Reshape ``(*batch, S, D)`` into ``(B_flat, S, D)``, returning ``(x3, batch_shape)``."""
+  """Reshape `(*batch, S, D)` into `(B_flat, S, D)`, returning `(x3, batch_shape)`."""
   if x.rank < 2 or x.elt.kind != "f":
     raise el.error(TypeInferenceError, f"{what} must be >=2D floating-point array, got {describe(x)}")
   batch = x.shape[:-2]
@@ -335,13 +335,13 @@ def _normalize_qkv_3d_batch(el, x: ArrayVal, what: str) -> tuple[ArrayVal, tuple
 
 @libfunction("block_sparse_attention")
 def block_sparse_attention(el, q, k, v, block_mask, *, scale=None, causal=False, mask=None):
-  """Law 5 CSR ``BlockMask`` sparse FlashAttention (forward + Law 2 ``D_i``-recomputed backward).
+  """Law 5 CSR `BlockMask` sparse FlashAttention (forward + Law 2 `D_i`-recomputed backward).
 
-  Accepts ``q (*batch, M, K)``, ``k (*batch, N, K)``, ``v (*batch, N, D)`` and a
-  :class:`~parakeet.BlockMask`.  Iterates only active CSR key blocks per query
+  Accepts `q (*batch, M, K)`, `k (*batch, N, K)`, `v (*batch, N, D)` and a
+  `BlockMask`.  Iterates only active CSR key blocks per query
   block, handles empty rows cleanly (output 0), supports optional fine-grained
-  ``causal=True`` or elementwise boolean ``mask (M, N)`` inside boundary blocks,
-  and differentiates via Law 2 ``D_i``-recomputed backward using CSC ``(col_ptr, row_idx)``.
+  `causal=True` or elementwise boolean `mask (M, N)` inside boundary blocks,
+  and differentiates via Law 2 `D_i`-recomputed backward using CSC `(col_ptr, row_idx)`.
   """
   if not isinstance(block_mask, BlockMask):
     raise el.error(TypeInferenceError, f"block_sparse_attention() expects a BlockMask, got {describe(block_mask)}")
@@ -557,7 +557,7 @@ def _block_sparse_attention_bwd(
   need_k: bool = True,
   need_v: bool = True,
 ):
-  """Law 2 ``D_i``-recomputed CSR/CSC block-sparse FlashAttention backward (zero atomics)."""
+  """Law 2 `D_i`-recomputed CSR/CSC block-sparse FlashAttention backward (zero atomics)."""
   from ..transforms.ad_builders import emit_flash_dkv_pair, emit_flash_dq_pair, emit_row_dot
 
   g = el.as_concrete(el.cast_array(g, q3.elt))

@@ -3,9 +3,9 @@
     elaboration  ->  IndexMap / IndexReduce / IndexScan / IndexFilter
                  ->  [ passes ]  ->  loops  ->  backends
 
-Each pass takes a function and rewrites it in place.  ``PASSES`` is the
-order they run in; ``parakeet.find_broken_transform`` switches them on one
-at a time, and ``config.skip_transforms`` leaves some out.  Lowering always
+Each pass takes a function and rewrites it in place.  `PASSES` is the
+order they run in; `parakeet.find_broken_transform` switches them on one
+at a time, and `config.skip_transforms` leaves some out.  Lowering always
 runs.
 """
 
@@ -50,7 +50,7 @@ class IRFeatures:
 
   Skipping a pass whose required IR constructs are completely absent is a
   guaranteed semantic no-op that avoids rebuilding full-function analyses
-  (``BufferInfo`` / ``IndexFacts``) on large unrolled models.
+  (`BufferInfo` / `IndexFacts`) on large unrolled models.
   """
 
   has_loops: bool = False
@@ -181,9 +181,9 @@ PASSES: list[tuple[str, object]] = [
   ("tiling", tiling.tiling),
 ]
 
-# Built-in passes that reliably notify ``AnalysisContext`` on every IR mutation.
+# Built-in passes that reliably notify `AnalysisContext` on every IR mutation.
 # Any custom or monkeypatched pass outside this set is conservatively assumed to
-# have mutated the IR so ``verify()`` is never skipped for it.
+# have mutated the IR so `verify()` is never skipped for it.
 _CTX_TRACKED_PASSES = frozenset(apply for _, apply in PASSES)
 
 _ACCEPTS_CTX_CACHE: dict[object, bool] = {}
@@ -221,7 +221,7 @@ def _verify_contracts_enabled(options) -> bool:
 
 
 def run(fn: ir.Function, options, trace=None) -> None:
-  """Optimize and lower ``fn`` in place; ``trace(name, fn)`` is told after every pass."""
+  """Optimize and lower `fn` in place; `trace(name, fn)` is told after every pass."""
   t_mid0 = time.perf_counter()
   ir_stmts_before = sum(1 for _ in ir.walk_stmts(fn.body))
   check = config.verify

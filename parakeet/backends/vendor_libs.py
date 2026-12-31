@@ -151,7 +151,7 @@ class VendorCandidate:
 
 @dataclass(frozen=True)
 class VendorDecision:
-  """Cost-model dispatch decision for a single :class:`VendorCandidate`."""
+  """Cost-model dispatch decision for a single `VendorCandidate`."""
 
   use_vendor: bool
   library: str | None
@@ -184,7 +184,7 @@ class VendorLibMatcher:
 
 
 def cpu_blas_library_name() -> str:
-  """Return the active CPU BLAS provider name (``openblas``, ``accelerate``, ``mkl``, or ``blas``)."""
+  """Return the active CPU BLAS provider name (`openblas`, `accelerate`, `mkl`, or `blas`)."""
   from . import blas as _blas
 
   hit = _blas.find()
@@ -577,7 +577,7 @@ class CpuBlasMatcher(VendorLibMatcher):
 
 
 class MpsMatcher(VendorLibMatcher):
-  """Apple Metal Performance Shaders (``MPSMatrixMultiplication``) late matcher."""
+  """Apple Metal Performance Shaders (`MPSMatrixMultiplication`) late matcher."""
 
   backend = "metal"
   library = "mps"
@@ -739,7 +739,7 @@ class VendorLibRegistry:
     bucket.sort(key=lambda m: getattr(m, "priority", 0), reverse=True)
 
   def unregister(self, backend_name: str, library: str | None = None) -> int:
-    """Remove registered matchers for ``backend_name`` (optionally filtered by ``library``)."""
+    """Remove registered matchers for `backend_name` (optionally filtered by `library`)."""
     key = normalize_vendor_backend(backend_name)
     bucket = self._matchers.get(key)
     if not bucket:
@@ -778,7 +778,7 @@ class VendorLibRegistry:
     profile: TargetProfile | None = None,
     enabled: bool | None = None,
   ) -> VendorDecision:
-    """Evaluate registered vendor libraries for ``backend_name`` and return a :class:`VendorDecision`."""
+    """Evaluate registered vendor libraries for `backend_name` and return a `VendorDecision`."""
     from ..config import config
 
     if enabled is False:
@@ -865,12 +865,12 @@ class VendorLibRegistry:
     profile: TargetProfile | None = None,
     enabled: bool | None = None,
   ) -> VendorDecision:
-    """Alias for :meth:`decide`: select the best vendor library (or compiled kernel) for ``candidate``."""
+    """Alias for `decide`: select the best vendor library (or compiled kernel) for `candidate`."""
     return self.decide(backend_name, candidate, profile=profile, enabled=enabled)
 
 
 def get_vendor_registry() -> VendorLibRegistry:
-  """Return the process-wide default :class:`VendorLibRegistry`."""
+  """Return the process-wide default `VendorLibRegistry`."""
   return VendorLibRegistry.default()
 
 

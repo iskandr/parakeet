@@ -1,6 +1,6 @@
 """Exception hierarchy.
 
-Compile-time problems are reported as :class:`CompileError` subclasses that
+Compile-time problems are reported as `CompileError` subclasses that
 carry the location of the offending Python source, so the message points at the
 user's code rather than at Parakeet internals.  Runtime problems detected by
 generated code (out-of-bounds indices, shape mismatches, ...) are re-raised as
@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 
 def _byte_offset_to_char_offset(text: str, byte_offset: int) -> int:
-  """Translate a Python AST UTF-8 byte column offset into a character index on ``text``."""
+  """Translate a Python AST UTF-8 byte column offset into a character index on `text`."""
   if byte_offset <= 0:
     return 0
   raw = text.encode("utf-8")
@@ -38,7 +38,7 @@ class SourceLocation:
     return text.rstrip("\n") if text else None
 
   def frame(self) -> str:
-    """A small code frame: ``file:line`` plus the source line and a caret."""
+    """A small code frame: `file:line` plus the source line and a caret."""
     header = f'  File "{self.filename}", line {self.lineno}, in {self.function}'
     text = self.line()
     if text is None:
@@ -66,7 +66,7 @@ class ParakeetError(Exception):
 class CompileError(ParakeetError):
   """The function could not be compiled.
 
-  ``location`` is the innermost source position; ``call_chain`` lists the
+  `location` is the innermost source position; `call_chain` lists the
   call sites (outermost first) through which the failing code was inlined.
   """
 
@@ -99,7 +99,7 @@ class UnsupportedError(CompileError):
 
 
 class TypeInferenceError(CompileError, TypeError):
-  """Types could not be reconciled (also catchable as ``TypeError``)."""
+  """Types could not be reconciled (also catchable as `TypeError`)."""
 
 
 class StaticValueError(CompileError, ValueError):

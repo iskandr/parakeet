@@ -1,28 +1,28 @@
-"""Frontend ``@par.jit`` specialization disk cache, ``BackendArtifactCodec``,
-``DeviceBinaryStore``, and multi-process safe bounded LRU eviction (#870).
+"""Frontend `@par.jit` specialization disk cache, `BackendArtifactCodec`,
+`DeviceBinaryStore`, and multi-process safe bounded LRU eviction (#870).
 
 Architecture
 ------------
 * **Strict 2-namespace separation:** Compiler-owned artifacts live under
-  ``PARAKEET_CACHE_DIR/core/`` and are never evicted by user LRU sweeps.
-  User ``@par.jit`` frontend specializations live under
-  ``PARAKEET_CACHE_DIR/user/specs/v<ver>-<compiler_fp>/`` alongside
-  ``user/device_bins/<backend_tag>/``.
+  `PARAKEET_CACHE_DIR/core/` and are never evicted by user LRU sweeps.
+  User `@par.jit` frontend specializations live under
+  `PARAKEET_CACHE_DIR/user/specs/v<ver>-<compiler_fp>/` alongside
+  `user/device_bins/<backend_tag>/`.
 * **Compact binary envelope (zero external dependencies):**
-  ``[4B "PRK1"][2B schema_ver][2B flags][4B crc32][marshal.dumps(tree, 4)]``.
-  For compiled wrapper shared libraries (``.so`` / ``.dylib`` / ``.dll``), the
+  `[4B "PRK1"][2B schema_ver][2B flags][4B crc32][marshal.dumps(tree, 4)]`.
+  For compiled wrapper shared libraries (`.so` / `.dylib` / `.dll`), the
   envelope is embedded directly inside the compiled binary as exported read-only
-  C symbols (``parakeet_spec_meta[]``, ``parakeet_spec_meta_len``, and
-  ``parakeet_get_spec_meta``) — one file, one inode, one ``dlopen``, and one
-  atomic ``os.link`` publish.
-* **Two-phase keying:** Level-1 ``idx/<ab>/<type_key_hash>.idx`` holds the small
-  candidate list ``(static_mask, full_key_hash, guards, entry_id, artifact_kind)``
-  so ``table.static`` promotions, ``dim_guards``, ``order_guards``, and
-  ``implicits`` resolve without re-elaboration.
+  C symbols (`parakeet_spec_meta[]`, `parakeet_spec_meta_len`, and
+  `parakeet_get_spec_meta`) — one file, one inode, one `dlopen`, and one
+  atomic `os.link` publish.
+* **Two-phase keying:** Level-1 `idx/<ab>/<type_key_hash>.idx` holds the small
+  candidate list `(static_mask, full_key_hash, guards, entry_id, artifact_kind)`
+  so `table.static` promotions, `dim_guards`, `order_guards`, and
+  `implicits` resolve without re-elaboration.
 * **Multi-process safe bounded LRU eviction:** Soft byte cap
-  (``config.cache_max_bytes``, default 512 MiB) evicts oldest-``mtime`` entries
-  under ``user/`` down to 80% under a non-blocking single-sweeper file lock
-  (``user/.evict.lock``) with a 5-minute safety grace period and orphaned temp
+  (`config.cache_max_bytes`, default 512 MiB) evicts oldest-`mtime` entries
+  under `user/` down to 80% under a non-blocking single-sweeper file lock
+  (`user/.evict.lock`) with a 5-minute safety grace period and orphaned temp
   directory cleanup.
 """
 
@@ -117,14 +117,14 @@ class CorruptCacheEntryError(ValueError):
 
 
 def encode_envelope(payload: Any, *, schema_ver: int = SPEC_CACHE_SCHEMA_VER, flags: int = 0) -> bytes:
-  """Encode a pure tuple/primitive tree into a CRC32-checked ``PRK1`` binary envelope."""
+  """Encode a pure tuple/primitive tree into a CRC32-checked `PRK1` binary envelope."""
   body = marshal.dumps(payload, 4)
   crc = zlib.crc32(body) & 0xFFFFFFFF
   return _HEADER_STRUCT.pack(SPEC_CACHE_MAGIC, int(schema_ver), int(flags), crc) + body
 
 
 def decode_envelope(blob: bytes, *, expected_schema: int | None = SPEC_CACHE_SCHEMA_VER) -> tuple[int, int, Any]:
-  """Validate and decode a ``PRK1`` binary envelope -> ``(schema_ver, flags, payload)``."""
+  """Validate and decode a `PRK1` binary envelope -> `(schema_ver, flags, payload)`."""
   if not isinstance(blob, (bytes, bytearray, memoryview)) or len(blob) < _HEADER_SIZE:
     raise CorruptCacheEntryError("cache envelope too short")
   magic, schema_ver, flags, expected_crc = _HEADER_STRUCT.unpack_from(blob, 0)
@@ -149,7 +149,7 @@ def decode_envelope(blob: bytes, *, expected_schema: int | None = SPEC_CACHE_SCH
 
 
 def format_embedded_meta_c(meta_bytes: bytes) -> str:
-  """Format ``meta_bytes`` as exported read-only C symbols embedded in a compiled library."""
+  """Format `meta_bytes` as exported read-only C symbols embedded in a compiled library."""
   n = len(meta_bytes)
   if n == 0:
     return ""
@@ -170,7 +170,7 @@ def format_embedded_meta_c(meta_bytes: bytes) -> str:
 
 
 def read_embedded_meta(lib: ctypes.CDLL) -> bytes | None:
-  """Extract the embedded ``PRK1`` envelope bytes from a loaded compiled library."""
+  """Extract the embedded `PRK1` envelope bytes from a loaded compiled library."""
   getter = getattr(lib, "parakeet_get_spec_meta", None)
   if getter is not None:
     try:
@@ -220,8 +220,8 @@ def _is_editable_install(pkg_root: Path, dist: importlib.metadata.Distribution |
 def _compute_compiler_fp() -> str:
   """Compute a compact compiler fingerprint once per process.
 
-  * Installed non-editable wheel: hashes ``(__version__, schema_ver, py_minor, RECORD)`` (~0.1 ms).
-  * Editable / git checkout: fast ``stat()`` digest over ``parakeet/**/*.{py,c,h}`` (~1-2 ms).
+  * Installed non-editable wheel: hashes `(__version__, schema_ver, py_minor, RECORD)` (~0.1 ms).
+  * Editable / git checkout: fast `stat()` digest over `parakeet/**/*.{py,c,h}` (~1-2 ms).
   """
   pkg_root = Path(__file__).resolve().parents[1]
   h = hashlib.sha256()
@@ -315,7 +315,7 @@ def _atomic_write_replace(dst: Path, data: bytes) -> None:
 
 
 def _atomic_publish_immutable(dst: Path, data: bytes) -> None:
-  """Atomically publish an immutable content-addressed file via ``os.link``."""
+  """Atomically publish an immutable content-addressed file via `os.link`."""
   dst.parent.mkdir(parents=True, exist_ok=True)
   try:
     if dst.is_file() and dst.stat().st_size > 0:
@@ -334,7 +334,7 @@ def _atomic_publish_immutable(dst: Path, data: bytes) -> None:
 
 
 def _touch_if_stale(path: Path, *, interval_s: float = _TOUCH_INTERVAL_S) -> None:
-  """Update ``mtime`` at most once per ``interval_s`` seconds (default: 1 hour)."""
+  """Update `mtime` at most once per `interval_s` seconds (default: 1 hour)."""
   try:
     st = path.stat()
     now = time.time()
@@ -355,9 +355,9 @@ def _sanitize_tag(tag: str) -> str:
 
 
 class DeviceBinaryStore:
-  """Content-addressed on-disk store under ``user/device_bins/<backend>/<ab>/``.
+  """Content-addressed on-disk store under `user/device_bins/<backend>/<ab>/`.
 
-  Used by CUDA (CUBINs / PTX / kernel sources), Metal (``MTLBinaryArchive`` /
+  Used by CUDA (CUBINs / PTX / kernel sources), Metal (`MTLBinaryArchive` /
   MSL sources), and future accelerator backends with zero cache-core changes.
   """
 
@@ -490,7 +490,7 @@ def _hash_code_const(h: hashlib._Hash, const: Any) -> bool:
 
 @functools.lru_cache(maxsize=2048)
 def _analyze_code(code: pytypes.CodeType) -> _CodeAnalysis:
-  """Fast bytecode analysis cached once per immutable Python ``CodeType``."""
+  """Fast bytecode analysis cached once per immutable Python `CodeType`."""
   h = hashlib.sha256()
   trackable = True
 
@@ -587,7 +587,7 @@ def _is_known_module(mod_name: str | None) -> bool:
 
 @dataclass(frozen=True)
 class JitDepFingerprint:
-  """Transitive bytecode + dependency digest for a ``@par.jit`` specialization."""
+  """Transitive bytecode + dependency digest for a `@par.jit` specialization."""
 
   sha: str
   trackable: bool
@@ -623,9 +623,9 @@ def fingerprint_jit_callable(
 ) -> JitDepFingerprint:
   """Fast transitive bytecode + closure + global + record-schema fingerprinter.
 
-  Reuses per-``CodeType`` cached bytecode analysis (~20-50 us) and conservatively
-  returns ``trackable=False`` whenever any transitive dependency is dynamically
-  ``exec``'d, mutable (``dict``/``list``/``set``), an opaque custom object, or an
+  Reuses per-`CodeType` cached bytecode analysis (~20-50 us) and conservatively
+  returns `trackable=False` whenever any transitive dependency is dynamically
+  `exec`'d, mutable (`dict`/`list`/`set`), an opaque custom object, or an
   untrackable C callable.
   """
   from .. import lib, prims
@@ -1152,8 +1152,8 @@ def _serialize_layout(layout: Any) -> Any:
 
 
 def _serialize_sig_key(key: tuple, fn_fp_cache: dict[int, tuple[str, bool]] | None = None) -> tuple | None:
-  """Convert a ``signature.classify`` key to a deterministic marshal-safe tuple,
-  or ``None`` if the key contains an untrackable identity/reference."""
+  """Convert a `signature.classify` key to a deterministic marshal-safe tuple,
+  or `None` if the key contains an untrackable identity/reference."""
   from .. import lib, prims
   from ..frontend import signature as sig
 
@@ -1295,7 +1295,7 @@ def _serialize_sig_key(key: tuple, fn_fp_cache: dict[int, tuple[str, bool]] | No
 
 
 def _deserialize_sig_key(raw: tuple, live_classes: dict[tuple[str, str], type]) -> tuple:
-  """Deserialize a persisted runtime-leaf ``type_key`` (used for ``Implicit.type_key``)."""
+  """Deserialize a persisted runtime-leaf `type_key` (used for `Implicit.type_key`)."""
   tag = raw[0]
   if tag == "s":
     return ("s", ScalarType(str(raw[1]), bool(raw[2])))
@@ -1409,7 +1409,7 @@ def _deserialize_record_descriptor(raw: tuple, live_classes: dict[tuple[str, str
 
 
 def serialize_result_spec(spec: tuple, live_classes: dict[tuple[str, str], type]) -> tuple | None:
-  """Serialize ``Elaborated.result_spec`` to a compact marshal-safe tuple tree."""
+  """Serialize `Elaborated.result_spec` to a compact marshal-safe tuple tree."""
   tag = spec[0]
   if tag == "s":
     return ("s", spec[1].name, bool(spec[1].weak))
@@ -1658,7 +1658,7 @@ def serialize_implicits(
   dep_fp: JitDepFingerprint,
   root_fn: pytypes.FunctionType,
 ) -> tuple | None:
-  """Serialize ``Elaborated.implicits`` soundly, returning ``None`` if any implicit is untrackable."""
+  """Serialize `Elaborated.implicits` soundly, returning `None` if any implicit is untrackable."""
   from ..frontend import signature as sig
 
   self_gid = id(root_fn.__globals__)
@@ -1724,7 +1724,7 @@ def deserialize_implicits(
   root_fn: pytypes.FunctionType,
   live_classes: dict[tuple[str, str], type],
 ) -> list[Any]:
-  """Reconstruct live ``Implicit`` guards from serialized descriptors."""
+  """Reconstruct live `Implicit` guards from serialized descriptors."""
   from ..frontend import signature as sig
   from ..frontend.elab import Implicit
 
@@ -1782,7 +1782,7 @@ def deserialize_implicits(
 
 
 def canonicalize_variant(variant: tuple) -> tuple | None:
-  """Convert ``jit._prepare``'s ``variant`` tuple to a deterministic marshal-safe tuple."""
+  """Convert `jit._prepare`'s `variant` tuple to a deterministic marshal-safe tuple."""
 
   # variant = (backend_cache_key, options_key, names, toolchain_key, fallback_key, ...[, torch_cuda])
   def _canon(x: Any) -> Any:
@@ -1817,7 +1817,7 @@ def compute_type_key_hash(
   arg_keys: tuple,
   cell_keys: tuple,
 ) -> tuple[str, tuple] | None:
-  """Compute deterministic Level-1 ``type_key_hash`` and canonicalized key payload."""
+  """Compute deterministic Level-1 `type_key_hash` and canonicalized key payload."""
   cv = canonicalize_variant(variant)
   if cv is None:
     return None
@@ -1843,7 +1843,7 @@ def compute_full_key_hash(
   rewritten_arg_keys: tuple,
   rewritten_cell_keys: tuple,
 ) -> str | None:
-  """Compute deterministic Level-2 ``full_key_hash`` after applying ``static_mask``."""
+  """Compute deterministic Level-2 `full_key_hash` after applying `static_mask`."""
   c_args = []
   for k in rewritten_arg_keys:
     ck = _serialize_sig_key(k)
@@ -1965,7 +1965,7 @@ class CachedVar:
 
 
 class CachedDeviceRef:
-  """Lightweight ``module.device`` shim exposing ``kernel_sources()`` on disk-loaded GPU specs."""
+  """Lightweight `module.device` shim exposing `kernel_sources()` on disk-loaded GPU specs."""
 
   __slots__ = ("_kernels",)
 
@@ -2119,7 +2119,7 @@ def encode_c_module_payload(
   *,
   ptx_arch: str | None = None,
 ) -> tuple | None:
-  """Encode a ``CModule`` (or pre-link ``HostEmitter``) ABI + GPU kernel descriptors."""
+  """Encode a `CModule` (or pre-link `HostEmitter`) ABI + GPU kernel descriptors."""
   kernels_ser: list[tuple] = []
   kernels = getattr(emitter_or_mod, "kernels", ())
   if kernels:
@@ -2211,8 +2211,8 @@ def encode_c_module_payload(
 
 
 class CachedCModule:
-  """Lightweight ``CModule``-compatible wrapper reconstructed from a disk-cached library
-  without importing the C code generator (``parakeet.backends.c``)."""
+  """Lightweight `CModule`-compatible wrapper reconstructed from a disk-cached library
+  without importing the C code generator (`parakeet.backends.c`)."""
 
   __slots__ = (
     "_source",
@@ -2738,7 +2738,7 @@ def read_idx_candidates(type_key_hash: str) -> list[tuple]:
 
 
 def publish_idx_candidate(type_key_hash: str, candidate: tuple) -> None:
-  """Update ``idx/<ab>/<type_key_hash>.idx`` via atomic read-merge-replace."""
+  """Update `idx/<ab>/<type_key_hash>.idx` via atomic read-merge-replace."""
   path = idx_path_for(type_key_hash)
   existing = read_idx_candidates(type_key_hash)
   entry_id = candidate[6]
@@ -2854,10 +2854,10 @@ def evict_user_cache(
   orphan_age_s: float = _ORPHAN_TEMP_AGE_S,
   user_dir: Path | None = None,
 ) -> dict[str, int]:
-  """Run one non-blocking bounded LRU eviction sweep over ``PARAKEET_CACHE_DIR/user/``.
+  """Run one non-blocking bounded LRU eviction sweep over `PARAKEET_CACHE_DIR/user/`.
 
-  Never touches ``core/``. Returns ``{"acquired": 0|1, "evicted_files": n,
-  "evicted_bytes": b, "orphans_removed": k, "remaining_bytes": r}``.
+  Never touches `core/`. Returns `{"acquired": 0|1, "evicted_files": n,
+  "evicted_bytes": b, "orphans_removed": k, "remaining_bytes": r}`.
   """
   cap = config.cache_max_bytes if max_bytes is None else int(max_bytes)
   udir = toolchain.user_cache_dir() if user_dir is None else Path(user_dir)
@@ -2975,10 +2975,10 @@ def maybe_evict_user_cache() -> None:
 
 
 def inspect_cache_entry(path: str | os.PathLike[str]) -> dict[str, Any]:
-  """Inspect a Parakeet binary cache entry (``.idx``, ``.spec``, or compiled
-  ``.so``/``.dylib``/``.dll`` with embedded ``parakeet_spec_meta``).
+  """Inspect a Parakeet binary cache entry (`.idx`, `.spec`, or compiled
+  `.so`/`.dylib`/`.dll` with embedded `parakeet_spec_meta`).
 
-  Returns a JSON-friendly dictionary summarizing the ``PRK1`` binary envelope
+  Returns a JSON-friendly dictionary summarizing the `PRK1` binary envelope
   header, CRC32 verification status, and decoded metadata payload.
   """
   p = Path(path).expanduser()

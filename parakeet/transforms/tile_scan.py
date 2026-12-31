@@ -1,47 +1,47 @@
-"""Law 4: Generalized Chunkwise Parallel Scan & State-Space Duality (``TileScan``).
+"""Law 4: Generalized Chunkwise Parallel Scan & State-Space Duality (`TileScan`).
 
-Transforms sequential recurrences — across **both** ``ir.IndexScan`` (emitted by
-``par.scan`` / ``np.cumsum`` / ``loop_lift``) and ``ir.ForRange`` loops — into
-parallel chunkwise forms with ``O(T / C)`` sequential depth and Tensor-Core
+Transforms sequential recurrences — across **both** `ir.IndexScan` (emitted by
+`par.scan` / `np.cumsum` / `loop_lift`) and `ir.ForRange` loops — into
+parallel chunkwise forms with `O(T / C)` sequential depth and Tensor-Core
 friendly dense batched GEMMs, driven by algebraic certification from
-:mod:`parakeet.transforms.algebraic_properties`:
+`parakeet.transforms.algebraic_properties`:
 
-1. **Associative Scalar & Structured Scans** (``IndexScan`` and ``ForRange``):
-   Any combiner proven associative by :func:`analyze_combiner_ir` — including
-   ``add``, ``mul``, ``min``, ``max``, ``logaddexp``, bitwise ops, custom
+1. **Associative Scalar & Structured Scans** (`IndexScan` and `ForRange`):
+   Any combiner proven associative by `analyze_combiner_ir` — including
+   `add`, `mul`, `min`, `max`, `logaddexp`, bitwise ops, custom
    associative polynomials, Welford, masked records, and affine/tropical tuples.
    Rewrites into a 3-stage parallel chunkwise scan:
-   - Stage 1 (parallel ``IndexMap`` over ``(*batch, nc)``): block-local fold.
-   - Stage 2 (inter-chunk parallel ``IndexScan`` or batched scan over ``nc``).
-   - Stage 3 (parallel ``IndexMap`` over ``(*batch, nc)``): block fixup & emit.
+   - Stage 1 (parallel `IndexMap` over `(*batch, nc)`): block-local fold.
+   - Stage 2 (inter-chunk parallel `IndexScan` or batched scan over `nc`).
+   - Stage 3 (parallel `IndexMap` over `(*batch, nc)`): block fixup & emit.
 
-2. **Semiring Affine Recurrences** (``IndexScan`` and ``ForRange``):
-   ``s_t = (a_t ⊗ s_{t-1}) ⊕ b_t`` for any semiring ``(⊕, ⊗)`` whose transition
-   composition ``(a2 ⊗ a1, (a2 ⊗ b1) ⊕ b2)`` is certified associative by
-   :func:`analyze_combiner_ir`:
-   - Standard affine ``a * s + b`` (EMA / IIR / Kalman / Mamba-1 / RG-LRU)
-   - Tropical max-plus ``max(a + s, b)`` (Viterbi / max-plus prefix scan)
-   - Tropical min-plus ``min(a + s, b)`` (shortest-path / min-plus prefix scan)
+2. **Semiring Affine Recurrences** (`IndexScan` and `ForRange`):
+   `s_t = (a_t ⊗ s_{t-1}) ⊕ b_t` for any semiring `(⊕, ⊗)` whose transition
+   composition `(a2 ⊗ a1, (a2 ⊗ b1) ⊕ b2)` is certified associative by
+   `analyze_combiner_ir`:
+   - Standard affine `a * s + b` (EMA / IIR / Kalman / Mamba-1 / RG-LRU)
+   - Tropical max-plus `max(a + s, b)` (Viterbi / max-plus prefix scan)
+   - Tropical min-plus `min(a + s, b)` (shortest-path / min-plus prefix scan)
 
-3. **Coupled k-State Linear/Affine Recurrences** (``k = 2..4``):
-   ``s_t = M_t @ s_{t-1} + b_t`` (complex SSM ``(re, im)``, 2nd-order IIR,
-   small-state Kalman filters), certified via :func:`analyze_combiner_ir` and
-   :func:`_prove_matrix_combiner_law`.
+3. **Coupled k-State Linear/Affine Recurrences** (`k = 2..4`):
+   `s_t = M_t @ s_{t-1} + b_t` (complex SSM `(re, im)`, 2nd-order IIR,
+   small-state Kalman filters), certified via `analyze_combiner_ir` and
+   `_prove_matrix_combiner_law`.
 
 4. **Vector-Gated / Elementwise-Gated Linear & Semiring Recurrences**:
-   ``s_t[d] = (a_t[d] ⊗ s_{t-1}[d]) ⊕ b_t[d]`` or associative ``s_t[d] = f(s_{t-1}[d], x_t[d])``
-   (diagonal SSM / GLA), supporting ``Float16``/``BFloat16`` with ``Float32``
+   `s_t[d] = (a_t[d] ⊗ s_{t-1}[d]) ⊕ b_t[d]` or associative `s_t[d] = f(s_{t-1}[d], x_t[d])`
+   (diagonal SSM / GLA), supporting `Float16`/`BFloat16` with `Float32`
    chunk-state accumulation.
 
-5. **General Matrix-State Linear Recurrences** (``S_t = A_t @ S_{t-1} + B_t``):
+5. **General Matrix-State Linear Recurrences** (`S_t = A_t @ S_{t-1} + B_t`):
    Small/tiled matrix-state and matrix-vector recurrences certified by
-   :func:`_prove_matrix_combiner_law`.
+   `_prove_matrix_combiner_law`.
 
 6. **Bilinear Matrix-State Recurrences (Mamba-2 SSD / Vector-Gated GLA)**:
-   ``S_t = a_t * S_{t-1} + k_t v_t^T; out_t = q_t @ S_t`` with both scalar decay
-   ``a(t)`` and per-channel vector decay ``a(t, d)``, across ``Float32``,
-   ``Float64``, ``Float16``, and ``BFloat16`` (accumulating chunk states and
-   batched GEMMs in ``Float32`` for 16-bit floats).
+   `S_t = a_t * S_{t-1} + k_t v_t^T; out_t = q_t @ S_t` with both scalar decay
+   `a(t)` and per-channel vector decay `a(t, d)`, across `Float32`,
+   `Float64`, `Float16`, and `BFloat16` (accumulating chunk states and
+   batched GEMMs in `Float32` for 16-bit floats).
 """
 
 from __future__ import annotations
@@ -97,7 +97,7 @@ _MATRIX_AFFINE_CACHE: dict[tuple[int, str], bool] = {}
 
 
 def _is_unit_for_range(s: Stmt) -> bool:
-  """Return ``True`` for a canonical ``for t in range(0, T, 1)`` loop."""
+  """Return `True` for a canonical `for t in range(0, T, 1)` loop."""
   return (
     isinstance(s, ForRange)
     and isinstance(s.start, Const)
@@ -108,7 +108,7 @@ def _is_unit_for_range(s: Stmt) -> bool:
 
 
 def _is_nonneg_const_unit_for_range(s: Stmt) -> bool:
-  """Return ``True`` for ``for t in range(start, T, 1)`` with constant ``start >= 0``."""
+  """Return `True` for `for t in range(start, T, 1)` with constant `start >= 0`."""
   return (
     isinstance(s, ForRange)
     and isinstance(s.start, Const)
@@ -125,7 +125,7 @@ def _strip_cast(e: Expr) -> Expr:
 
 
 def _acc_type(elt: ScalarType) -> ScalarType:
-  """Accumulate 16-bit floats (``Float16`` / ``BFloat16``) in ``Float32``."""
+  """Accumulate 16-bit floats (`Float16` / `BFloat16`) in `Float32`."""
   return Float32 if elt.low_precision else elt.strong
 
 
@@ -142,7 +142,7 @@ def _one_const(elt: ScalarType) -> Const:
 
 
 def _certify_semiring_affine(add_op: str, mul_op: str, elt: ScalarType) -> bool:
-  """Prove associativity of ``(a2 ⊗ a1, (a2 ⊗ b1) ⊕ b2)`` via :func:`analyze_combiner_ir`."""
+  """Prove associativity of `(a2 ⊗ a1, (a2 ⊗ b1) ⊕ b2)` via `analyze_combiner_ir`."""
   key = (add_op, mul_op, elt.name)
   cached = _SEMIRING_CACHE.get(key)
   if cached is not None:
@@ -158,7 +158,7 @@ def _certify_semiring_affine(add_op: str, mul_op: str, elt: ScalarType) -> bool:
 
 
 def _certify_matrix_affine(k: int, elt: ScalarType) -> bool:
-  """Prove associativity of k-state / matrix-state affine composition ``(M2 @ M1, M2 @ b1 + b2)``."""
+  """Prove associativity of k-state / matrix-state affine composition `(M2 @ M1, M2 @ b1 + b2)`."""
   key = (k, elt.name)
   cached = _MATRIX_AFFINE_CACHE.get(key)
   if cached is not None:
@@ -229,11 +229,11 @@ def _replace_subexpr(e: Expr, target_key: object, repl: Expr) -> Expr:
 
 
 def _normalize_minmax_select(e: Expr) -> Expr:
-  """Normalize non-float ``select(x >= y, x, y)`` -> ``max(x, y)`` and ``select(x <= y, x, y)`` -> ``min(x, y)``.
+  """Normalize non-float `select(x >= y, x, y)` -> `max(x, y)` and `select(x <= y, x, y)` -> `min(x, y)`.
 
-  On floating-point types ``select(x >= y, x, y)`` is not equivalent to NaN-propagating
-  ``Prim("max", (x, y))`` (for example ``select(NaN >= y, NaN, y) == y``, whereas
-  ``max(NaN, y) == NaN``), so floating-point selects are never rewritten here.
+  On floating-point types `select(x >= y, x, y)` is not equivalent to NaN-propagating
+  `Prim("max", (x, y))` (for example `select(NaN >= y, NaN, y) == y`, whereas
+  `max(NaN, y) == NaN`), so floating-point selects are never rewritten here.
   """
   if isinstance(e, Prim) and e.op == "select" and len(e.args) == 3 and not e.type.is_float:
     cond, tv, fv = e.args
@@ -254,16 +254,16 @@ def _normalize_minmax_select(e: Expr) -> Expr:
 
 
 def _extract_semiring_affine(expr: Expr, state_uid: int, elt: ScalarType) -> tuple[str, str, Expr, Expr] | None:
-  """Match ``s' = (a ⊗ s) ⊕ b`` for certified semirings ``(⊕, ⊗)``.
+  """Match `s' = (a ⊗ s) ⊕ b` for certified semirings `(⊕, ⊗)`.
 
   Supports:
-  - Standard affine ``(add, mul)``: ``a * s + b``, ``b + a * s``, ``a * s - b``,
-    ``b - a * s``, ``s - b``, ``a * s``, etc.
-  - Tropical max-plus ``(max, add)``: ``max(a + s, b)``, ``max(s - c, b)``, etc.
-  - Tropical min-plus ``(min, add)``: ``min(a + s, b)``, ``min(s - c, b)``, etc.
+  - Standard affine `(add, mul)`: `a * s + b`, `b + a * s`, `a * s - b`,
+    `b - a * s`, `s - b`, `a * s`, etc.
+  - Tropical max-plus `(max, add)`: `max(a + s, b)`, `max(s - c, b)`, etc.
+  - Tropical min-plus `(min, add)`: `min(a + s, b)`, `min(s - c, b)`, etc.
 
-  Returns ``(add_op, mul_op, a_expr, b_expr)`` where neither ``a_expr`` nor
-  ``b_expr`` depends on ``state_uid``, or ``None``.
+  Returns `(add_op, mul_op, a_expr, b_expr)` where neither `a_expr` nor
+  `b_expr` depends on `state_uid`, or `None`.
   """
   expr = _normalize_minmax_select(expr)
   if not isinstance(expr, Prim):
@@ -362,9 +362,9 @@ def _extract_semiring_affine(expr: Expr, state_uid: int, elt: ScalarType) -> tup
 def _extract_assoc_combiner(
   update_expr: Expr, state_var: Var, local_assigns: list[Assign]
 ) -> tuple[Expr, list[Stmt], Var, Var, Expr, str | None] | None:
-  """Try to express ``update_expr`` as ``F(state_var, x_expr)`` with ``F`` proven associative.
+  """Try to express `update_expr` as `F(state_var, x_expr)` with `F` proven associative.
 
-  Returns ``(x_expr, combine_block, l_var, r_var, comb_out, canonical_op)`` or ``None``.
+  Returns `(x_expr, combine_block, l_var, r_var, comb_out, canonical_op)` or `None`.
   """
   elt = state_var.type.strong
   state_uid = state_var.uid
@@ -509,7 +509,7 @@ def _simp_mul(a: Expr, b: Expr, elt: ScalarType) -> Expr:
 
 
 def _extract_linear_form(expr: Expr, state_uids: set[int], elt: ScalarType) -> tuple[dict[int, Expr], Expr] | None:
-  """Extract ``expr == sum_{u in state_uids} coeff[u] * Var(u) + bias`` where coeffs/bias are state-free."""
+  """Extract `expr == sum_{u in state_uids} coeff[u] * Var(u) + bias` where coeffs/bias are state-free."""
   zero_c = _zero_const(elt)
   one_c = _one_const(elt)
 
@@ -581,10 +581,10 @@ def _extract_linear_form(expr: Expr, state_uids: set[int], elt: ScalarType) -> t
 
 
 def _hoist_upper_checks(checks: list[Check], t_var: Var, t_stop: Expr, t_start: Expr = ZERO) -> list[Stmt] | None:
-  """Hoist ``check(t < bound)`` out of ``for t in range(start, T, 1)`` as ``if T > start: check(T - 1 < bound)``.
+  """Hoist `check(t < bound)` out of `for t in range(start, T, 1)` as `if T > start: check(T - 1 < bound)`.
 
-  Returns ``None`` if any check cannot safely be hoisted, or a list of hoisted statements
-  (empty when ``checks`` is empty).
+  Returns `None` if any check cannot safely be hoisted, or a list of hoisted statements
+  (empty when `checks` is empty).
   """
   if not checks:
     return []
@@ -617,7 +617,7 @@ def _inline_combiner_step(
   comb_block: list[Stmt],
   out_exprs: list[Expr],
 ) -> list[Stmt]:
-  """Emit statements updating ``acc_vars = combine(acc_vars, rhs_exprs)`` safely via temps."""
+  """Emit statements updating `acc_vars = combine(acc_vars, rhs_exprs)` safely via temps."""
   subst: dict[int, Expr] = {}
   for lv, av in zip(left_vars, acc_vars, strict=True):
     subst[lv.uid] = av
@@ -644,7 +644,7 @@ def _validate_for_range_stores(
   buffers: BufferInfo,
   facts: IndexFacts,
 ) -> bool:
-  """Verify all stores in a scalar ``ForRange`` are disjoint along ``loop.var`` and non-aliasing."""
+  """Verify all stores in a scalar `ForRange` are disjoint along `loop.var` and non-aliasing."""
   raw_stores = [s for s in body if isinstance(s, Store)]
   if not raw_stores:
     return True
@@ -671,9 +671,9 @@ def _validate_for_range_stores(
 
 
 def _validate_index_scan_safe(s: IndexScan, buffers: BufferInfo, facts: IndexFacts) -> list[Expr] | None:
-  """Verify ``IndexScan`` body and emit are pure / disjoint enough for chunkwise parallelization.
+  """Verify `IndexScan` body and emit are pure / disjoint enough for chunkwise parallelization.
 
-  Returns a list of extra runtime guard conditions (e.g. symbolic stride ``!= 0``), or ``None`` if unsafe.
+  Returns a list of extra runtime guard conditions (e.g. symbolic stride `!= 0`), or `None` if unsafe.
   """
   if s.scope.owned:
     return None
@@ -757,11 +757,11 @@ def _tile_assoc_index_scan(
   orig_stmt: Stmt | None = None,
   extra_guards: list[Expr] | None = None,
 ) -> list[Stmt]:
-  """Rewrite an associative ``IndexScan`` into a 3-stage parallel chunkwise scan.
+  """Rewrite an associative `IndexScan` into a 3-stage parallel chunkwise scan.
 
-  Stage 1: Parallel ``IndexMap`` over ``(*batch, nc)`` computing chunk summaries.
-  Stage 2: Inter-chunk parallel ``IndexScan`` (or batched ``IndexMap``) over ``nc``.
-  Stage 3: Parallel ``IndexMap`` over ``(*batch, nc)`` performing block fixup & emit.
+  Stage 1: Parallel `IndexMap` over `(*batch, nc)` computing chunk summaries.
+  Stage 2: Inter-chunk parallel `IndexScan` (or batched `IndexMap`) over `nc`.
+  Stage 3: Parallel `IndexMap` over `(*batch, nc)` performing block fixup & emit.
   """
   f = s.fold
   n_expr = s.n
@@ -973,7 +973,7 @@ def _tile_semiring_affine_index_scan(
   orig_stmt: Stmt | None = None,
   extra_guards: list[Expr] | None = None,
 ) -> list[Stmt]:
-  """Rewrite a semiring-affine ``IndexScan`` (e.g. ``a*s + x`` or ``max(a + s, x)``) into a 3-stage parallel scan."""
+  """Rewrite a semiring-affine `IndexScan` (e.g. `a*s + x` or `max(a + s, x)`) into a 3-stage parallel scan."""
   f = s.fold
   elt = f.a.type.strong
   acc_elt = _acc_type(elt)
@@ -1221,8 +1221,8 @@ def _lift_gpu_semiring_affine_scan(
   extra_guards: list[Expr] | None,
   orig_stmt: Stmt | None,
 ) -> list[Stmt] | None:
-  """Lift a seeded 1-D semiring-affine ``IndexScan`` (``s_t = (a_t * s_{t-1}) + b_t``)
-  directly into a single 1-D associative 2-field ``IndexScan`` so GPU lowering executes
+  """Lift a seeded 1-D semiring-affine `IndexScan` (`s_t = (a_t * s_{t-1}) + b_t`)
+  directly into a single 1-D associative 2-field `IndexScan` so GPU lowering executes
   it in one single-pass decoupled look-back kernel with coalesced memory accesses."""
   f = s.fold
   if f.init is None or f.carries or s.scope.owned:
@@ -1300,7 +1300,7 @@ def _try_tile_index_scan(
   batch_index: tuple[Var, ...] = (),
   orig_stmt: Stmt | None = None,
 ) -> list[Stmt] | None:
-  """Analyze an ``ir.IndexScan`` via ``algebraic_properties`` and tile it into a 3-stage parallel scan."""
+  """Analyze an `ir.IndexScan` via `algebraic_properties` and tile it into a 3-stage parallel scan."""
   extra_guards = _validate_index_scan_safe(s, buffers, facts)
   if extra_guards is None:
     return None
@@ -1450,7 +1450,7 @@ def _tile_coupled_kstate_index_scan(
   orig_stmt: Stmt | None = None,
   extra_guards: list[Expr] | None = None,
 ) -> list[Stmt]:
-  """Rewrite a seeded coupled k-state linear/affine ``IndexScan`` into a 3-stage parallel scan."""
+  """Rewrite a seeded coupled k-state linear/affine `IndexScan` into a 3-stage parallel scan."""
   f = s.fold
   all_left = [f.a, *(cy.a for cy in f.carries)]
   all_res = [f.result, *(cy.result for cy in f.carries)]
@@ -1612,7 +1612,7 @@ def _tile_coupled_kstate_index_scan(
 
 @dataclass
 class _AssocScalarMatch:
-  """Parsed associative scalar recurrence ``s = F(s, x(t))`` certified by ``analyze_combiner_ir``."""
+  """Parsed associative scalar recurrence `s = F(s, x(t))` certified by `analyze_combiner_ir`."""
 
   state_var: Var
   elt: ScalarType
@@ -1630,7 +1630,7 @@ class _AssocScalarMatch:
 def _match_assoc_scalar_for_range(
   loop: ForRange, outer_vars: dict[int, Var], buffers: BufferInfo, facts: IndexFacts
 ) -> _AssocScalarMatch | None:
-  """Match a single-state associative scalar ``ForRange`` certified by :func:`analyze_combiner_ir`."""
+  """Match a single-state associative scalar `ForRange` certified by `analyze_combiner_ir`."""
   if not _is_unit_for_range(loop):
     return None
   body = [s for s in loop.body if not isinstance(s, (ir.Comment, ReleaseScope))]
@@ -1692,7 +1692,7 @@ def _rewrite_assoc_scalar_loop(
   batch_index: tuple[Var, ...] = (),
   init_expr: Expr | None = None,
 ) -> list[Stmt]:
-  """Rewrite an associative scalar ``ForRange`` into a 3-stage parallel chunkwise scan."""
+  """Rewrite an associative scalar `ForRange` into a 3-stage parallel chunkwise scan."""
   elt = m.elt
   t_stop = loop.stop
   t_var = loop.var
@@ -1838,7 +1838,7 @@ def _rewrite_assoc_scalar_loop(
 
 @dataclass
 class _SemiringAffineMatch:
-  """Parsed semiring affine recurrence ``s = (a(t) ⊗ s) ⊕ b(t)`` with its disjoint output stores."""
+  """Parsed semiring affine recurrence `s = (a(t) ⊗ s) ⊕ b(t)` with its disjoint output stores."""
 
   state_var: Var
   elt: ScalarType
@@ -1854,7 +1854,7 @@ class _SemiringAffineMatch:
 def _match_semiring_affine_for_range(
   loop: ForRange, outer_vars: dict[int, Var], buffers: BufferInfo, facts: IndexFacts
 ) -> _SemiringAffineMatch | None:
-  """Match a single-state semiring affine ``ForRange`` (standard affine or tropical max-plus/min-plus)."""
+  """Match a single-state semiring affine `ForRange` (standard affine or tropical max-plus/min-plus)."""
   if not _is_nonneg_const_unit_for_range(loop):
     return None
   body = [s for s in loop.body if not isinstance(s, (ir.Comment, ReleaseScope))]
@@ -1912,8 +1912,8 @@ def _try_gpu_chained_affine_for_range(
   loop: ForRange,
   m: _SemiringAffineMatch,
 ) -> list[Stmt] | None:
-  """Lift a 1-D semiring-affine ``ForRange`` (with dead post-loop scalar state) into a
-  single-pass 2-field associative ``IndexScan`` so CUDA lowering uses ``ChainedScanPlan``."""
+  """Lift a 1-D semiring-affine `ForRange` (with dead post-loop scalar state) into a
+  single-pass 2-field associative `IndexScan` so CUDA lowering uses `ChainedScanPlan`."""
   if not m.has_stores:
     return None
   acc_elt = _acc_type(m.elt)
@@ -1950,7 +1950,7 @@ def _try_gpu_chained_affine_for_range(
       post_state_uids.add(uid)
 
   def _resolve_with_post_state(e: Expr, state_repl: Expr, seen_post: bool) -> Expr:
-    """Inline local assigns while replacing post-update state vars with ``state_repl``."""
+    """Inline local assigns while replacing post-update state vars with `state_repl`."""
     if isinstance(e, Var):
       if e.uid in post_state_uids or (seen_post and e.uid == m.state_var.uid):
         return cast(state_repl, e.type) if e.type != state_repl.type else state_repl
@@ -2040,7 +2040,7 @@ def _rewrite_semiring_affine_loop(
   batch_index: tuple[Var, ...] = (),
   init_expr: Expr | None = None,
 ) -> list[Stmt]:
-  """Rewrite a semiring affine recurrence into a 3-stage parallel chunkwise scan (``TileScan``)."""
+  """Rewrite a semiring affine recurrence into a 3-stage parallel chunkwise scan (`TileScan`)."""
   elt = m.elt
   acc_elt = _acc_type(elt)
   add_op, mul_op = m.add_op, m.mul_op
@@ -2212,7 +2212,7 @@ def _rewrite_semiring_affine_loop(
 
 @dataclass
 class _CoupledKStateMatch:
-  """Parsed coupled k-state affine recurrence ``s_t = M(t) @ s_{t-1} + b(t)``."""
+  """Parsed coupled k-state affine recurrence `s_t = M(t) @ s_{t-1} + b(t)`."""
 
   state_vars: list[Var]
   elt: ScalarType
@@ -2226,7 +2226,7 @@ class _CoupledKStateMatch:
 def _match_coupled_kstate_for_range(
   loop: ForRange, outer_vars: dict[int, Var], buffers: BufferInfo, facts: IndexFacts
 ) -> _CoupledKStateMatch | None:
-  """Match a coupled k-state (``2 <= k <= 4``) scalar linear/affine ``ForRange``."""
+  """Match a coupled k-state (`2 <= k <= 4`) scalar linear/affine `ForRange`."""
   if not _is_unit_for_range(loop):
     return None
   body = [s for s in loop.body if not isinstance(s, (ir.Comment, ReleaseScope))]
@@ -2308,7 +2308,7 @@ def _rewrite_coupled_kstate_loop(
   batch_index: tuple[Var, ...] = (),
   init_exprs: list[Expr] | None = None,
 ) -> list[Stmt]:
-  """Rewrite a coupled k-state linear/affine ``ForRange`` into a 3-stage parallel chunkwise scan."""
+  """Rewrite a coupled k-state linear/affine `ForRange` into a 3-stage parallel chunkwise scan."""
   k = len(m.state_vars)
   elt = m.elt
   acc_elt = _acc_type(elt)
@@ -2497,7 +2497,7 @@ def _rewrite_coupled_kstate_loop(
 def _dense_access_conditions(
   index: Expr, axes: tuple[Var, ...], strides: tuple[Expr, ...], out_conds: list[Expr]
 ) -> bool:
-  """Prove affine dependence on ``axes``, then append origin & basis-vector stride guards."""
+  """Prove affine dependence on `axes`, then append origin & basis-vector stride guards."""
   ids = {axis.uid for axis in axes}
 
   def affine(e: Expr) -> bool:
@@ -2520,7 +2520,7 @@ def _dense_access_conditions(
 
 
 def _resolve_loop_inv_dim(d: Expr, outer_assigns: dict[int, Expr]) -> Expr | None:
-  """Resolve loop-invariant dimension, stripping broadcast ``select(S_n == 1, k_n, S_n)``."""
+  """Resolve loop-invariant dimension, stripping broadcast `select(S_n == 1, k_n, S_n)`."""
   dr = _resolve_local(d, outer_assigns)
   if isinstance(dr, Prim) and dr.op == "select" and len(dr.args) == 3:
     _, t_e, f_e = dr.args
@@ -2572,7 +2572,7 @@ def _finalize_guard(base_guard: Expr, conditions: list[Expr], forbidden_uids: se
 def _find_state_buf_rebind(
   body: list[Stmt], maps: list[tuple[int, IndexMap]], outer_vars: dict[int, Var]
 ) -> tuple[Var, Var, Var | None, dict[int, Alloc], list[Assign]] | None:
-  """Locate loop-carried ``(state_buf_var, next_buf_var, keep_var, loop_allocs, rebinds)``."""
+  """Locate loop-carried `(state_buf_var, next_buf_var, keep_var, loop_allocs, rebinds)`."""
   rebinds = [s for s in body if isinstance(s, Assign) and s.var.uid in outer_vars and isinstance(s.var.type, BufType)]
   if not rebinds:
     return None
@@ -2641,8 +2641,8 @@ def _match_ssd_for_range(
   S = a[t, :, None] * S + k[t, :, None] * v[t, None, :] # vector-gated decay
   out[t] = q[t] @ S
 
-  Supports ``Float32``, ``Float64``, ``Float16``, and ``BFloat16`` (accumulating
-  chunk states and GEMMs in ``Float32`` for 16-bit floats).
+  Supports `Float32`, `Float64`, `Float16`, and `BFloat16` (accumulating
+  chunk states and GEMMs in `Float32` for 16-bit floats).
   """
   if not _is_unit_for_range(loop):
     return None
@@ -2995,7 +2995,7 @@ def _batched_gemm_map(
   mul_buf: Var | None = None,
   loc=None,
 ) -> IndexMap:
-  """Emit a contiguous 3D batched GEMM ``IndexMap`` over ``(nc, M, N)`` contracted over ``K``."""
+  """Emit a contiguous 3D batched GEMM `IndexMap` over `(nc, M, N)` contracted over `K`."""
   c_v, i_v, j_v, k_v = Var("sc", I), Var("si", I), Var("sj", I), Var("sk", I)
   if not lhs_trans:
     l_idx = row_major_index((c_v, i_v, k_v), (nc, m_dim, k_dim))
@@ -3046,8 +3046,8 @@ def _batched_gemm_map(
 def _rewrite_ssd_loop(loop: ForRange, m: _SSDMatch, owner: Scope) -> list[Stmt]:
   """Rewrite Mamba-2 SSD / vector-gated GLA into 4-step Chunkwise State-Space Duality.
 
-  Accumulates chunk states, decay products, and batched GEMMs in ``Float32`` when
-  ``m.elt`` is ``Float16`` or ``BFloat16``, casting back to storage precision on
+  Accumulates chunk states, decay products, and batched GEMMs in `Float32` when
+  `m.elt` is `Float16` or `BFloat16`, casting back to storage precision on
   output and final state writeback.
   """
   elt = m.elt
@@ -3614,7 +3614,7 @@ def _rewrite_ssd_loop(loop: ForRange, m: _SSDMatch, owner: Scope) -> list[Stmt]:
 
 @dataclass
 class _VectorGatedMatch:
-  """Parsed elementwise vector/tensor recurrence ``s = f(s, t, d)`` with optional trajectory store."""
+  """Parsed elementwise vector/tensor recurrence `s = f(s, t, d)` with optional trajectory store."""
 
   t_var: Var
   t_dim: Expr
@@ -4043,7 +4043,7 @@ def _rewrite_vector_gated_loop(loop: ForRange, m: _VectorGatedMatch, owner: Scop
 
 @dataclass
 class _MatrixLinearMatch:
-  """Parsed small/tiled matrix-state linear recurrence ``S_t = A_t @ S_{t-1} + B_t``."""
+  """Parsed small/tiled matrix-state linear recurrence `S_t = A_t @ S_{t-1} + B_t`."""
 
   t_var: Var
   t_dim: Expr
@@ -4069,7 +4069,7 @@ def _match_matrix_linear_for_range(
   outer_vars: dict[int, Var],
   buffers: BufferInfo,
 ) -> _MatrixLinearMatch | None:
-  """Match ``S_t = A[t] @ S_{t-1} + B[t]`` (2D ``(M, N)`` or 1D ``(M,)`` state) certified by ``_prove_matrix_combiner_law``."""
+  """Match `S_t = A[t] @ S_{t-1} + B[t]` (2D `(M, N)` or 1D `(M,)` state) certified by `_prove_matrix_combiner_law`."""
   if not _is_unit_for_range(loop):
     return None
   t_var = loop.var
@@ -4332,7 +4332,7 @@ def _match_matrix_linear_for_range(
 
 
 def _rewrite_matrix_linear_loop(loop: ForRange, m: _MatrixLinearMatch, owner: Scope) -> list[Stmt]:
-  """Rewrite ``S_t = A_t @ S_{t-1} + B_t`` into a 3-stage parallel chunkwise matrix scan."""
+  """Rewrite `S_t = A_t @ S_{t-1} + B_t` into a 3-stage parallel chunkwise matrix scan."""
   elt = m.elt
   acc_elt = _acc_type(elt)
   zero_c = Const(0.0, acc_elt)
@@ -4706,7 +4706,7 @@ def _rewrite_matrix_linear_loop(loop: ForRange, m: _MatrixLinearMatch, owner: Sc
 def _try_batched_scan_map(
   s: IndexMap, owner: Scope, buffers: BufferInfo, facts: IndexFacts, *, is_gpu: bool
 ) -> list[Stmt] | None:
-  """Lift batched ``IndexMap(*batch): IndexScan(n)`` or ``IndexMap(*batch): init...; ForRange(t)``."""
+  """Lift batched `IndexMap(*batch): IndexScan(n)` or `IndexMap(*batch): init...; ForRange(t)`."""
   if s.ordered or not s.shape or s.scope.owned:
     return None
   clean = [t for t in s.body if not isinstance(t, (ir.Comment, ReleaseScope))]
@@ -4774,7 +4774,7 @@ def _tile_scan_block(
   changed_flag: list[bool] | None = None,
   live_after: frozenset[int] = frozenset(),
 ) -> list[Stmt]:
-  """Walk ``stmts``, lifting associative, semiring-affine, k-state, vector-gated, matrix-state & SSD scans."""
+  """Walk `stmts`, lifting associative, semiring-affine, k-state, vector-gated, matrix-state & SSD scans."""
   # Precompute suffix-used variable UIDs so GPU affine scans know when final scalar state is dead.
   suffix_used: list[frozenset[int]] = [live_after] * (len(stmts) + 1)
   acc_u: set[int] = set(live_after)
@@ -4924,7 +4924,7 @@ def _tile_scan_block(
 
 
 def _param_vars(fn: ir.Function) -> dict[int, Var]:
-  """Collect every function-parameter scalar, buffer, offset, shape, and stride ``Var`` by UID."""
+  """Collect every function-parameter scalar, buffer, offset, shape, and stride `Var` by UID."""
   out: dict[int, Var] = {}
   for p in fn.params:
     if isinstance(p, Var):
@@ -4944,7 +4944,7 @@ def _param_vars(fn: ir.Function) -> dict[int, Var]:
 
 
 def _result_var_uids(fn: ir.Function) -> frozenset[int]:
-  """Collect every variable UID referenced by ``fn.results``."""
+  """Collect every variable UID referenced by `fn.results`."""
   uids: set[int] = set()
   for r in fn.results:
     if isinstance(r, ir.ArrayResult):

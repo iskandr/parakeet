@@ -2,7 +2,7 @@
 
 A pass that needs the body of an operator more than once (the first element
 of a fold, the neighbouring elements of a tile) instantiates it: variables
-the block defines get new names, variables named in ``subst`` are replaced
+the block defines get new names, variables named in `subst` are replaced
 by the given expressions, everything else is shared.
 """
 
@@ -13,7 +13,7 @@ from .ir import Cast, Const, Expr, Load, Null, Prim, RtCall, Var
 
 
 def subst_expr(e: Expr, m: dict[int, Expr]) -> Expr:
-  """``e`` with variables replaced according to ``m`` (uid -> expression)."""
+  """`e` with variables replaced according to `m` (uid -> expression)."""
   if not m:
     return e
   t = type(e)
@@ -330,7 +330,7 @@ class Cloner:
 
 
 def clone_block(block: list[ir.Stmt], subst: dict[int, Expr] | None = None) -> tuple[list[ir.Stmt], Cloner]:
-  """A copy of ``block`` with fresh names for what it defines."""
+  """A copy of `block` with fresh names for what it defines."""
   c = Cloner(subst)
   return c.block(block), c
 

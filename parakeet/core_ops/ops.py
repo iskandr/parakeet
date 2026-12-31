@@ -1,23 +1,23 @@
-"""High-level data-parallel Tier-1 ``@core_op`` library.
+"""High-level data-parallel Tier-1 `@core_op` library.
 
 All operators here are authored in Parakeet's high-level data-parallel
 primitives (never hardcoded scalar allowlists) and declare explicit
 fuse-vs-outline policies:
 
-- :func:`core_radix_argsort` (``policy="outlined"``): shape-polymorphic stable
+- `core_radix_argsort` (`policy="outlined"`): shape-polymorphic stable
   1-D radix argsort across all numeric dtypes, NaNs, ties, negative values,
   empty arrays, and strided views.
-- :func:`core_mat_all_finite` (``policy="outlined"``): 2-D strided finiteness
+- `core_mat_all_finite` (`policy="outlined"`): 2-D strided finiteness
   check across CPU and CUDA.
-- :func:`core_group_index` (``policy="outlined"``): shape-polymorphic unique
-  key indexing and group-ordinal mapping ``(unique_keys, group_ids, counts)``.
-- :func:`core_online_lse` (``policy="inline"``): single-pass online log-sum-exp
-  building block that fuses directly into caller :class:`~parakeet.AlgebraicGraph`
+- `core_group_index` (`policy="outlined"`): shape-polymorphic unique
+  key indexing and group-ordinal mapping `(unique_keys, group_ids, counts)`.
+- `core_online_lse` (`policy="inline"`): single-pass online log-sum-exp
+  building block that fuses directly into caller `AlgebraicGraph`
   trees.
-- :func:`core_segmented_sum` (``policy="adaptive"``): segmented reduction over
-  CSR ``(values, offsets)`` accepting general user-defined combiners; outlines
+- `core_segmented_sum` (`policy="adaptive"`): segmented reduction over
+  CSR `(values, offsets)` accepting general user-defined combiners; outlines
   by default and inlines when the caller has a fusible producer or consumer and
-  body size is within ``max_inline_ops``.
+  body size is within `max_inline_ops`.
 """
 
 from __future__ import annotations
@@ -48,7 +48,7 @@ def core_radix_argsort(x):
   prewarm_specs=(PrewarmSpec((("*", 2),), targets=("cpu", "cuda", "metal")),),
 )
 def core_mat_all_finite(a):
-  """Shape-polymorphic 2-D strided finiteness check returning ``True`` iff every element is finite."""
+  """Shape-polymorphic 2-D strided finiteness check returning `True` iff every element is finite."""
   if a.shape[0] == 0 or a.shape[1] == 0:
     return True
   return bool(np.all(np.isfinite(a)))
@@ -60,11 +60,11 @@ def core_mat_all_finite(a):
   prewarm_specs=(PrewarmSpec((("*", 1),), targets=("cpu",)),),
 )
 def core_group_index(keys):
-  """Shape-polymorphic key indexing returning ``(unique_keys, group_ids, counts)``.
+  """Shape-polymorphic key indexing returning `(unique_keys, group_ids, counts)`.
 
-  - ``unique_keys``: sorted unique keys (with floating-point NaNs grouped together).
-  - ``group_ids``: ``int64`` group ordinal in ``0..G-1`` for each input key.
-  - ``counts``: ``int64`` cardinality of each group ``0..G-1``.
+  - `unique_keys`: sorted unique keys (with floating-point NaNs grouped together).
+  - `group_ids`: `int64` group ordinal in `0..G-1` for each input key.
+  - `counts`: `int64` cardinality of each group `0..G-1`.
   """
   if keys.shape[0] == 0:
     return np.empty(0, dtype=keys.dtype), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
@@ -94,11 +94,11 @@ def core_online_lse(x):
   prewarm_specs=(PrewarmSpec((("*", 1), ("int64", 1)), targets=("cpu",)),),
 )
 def core_segmented_sum(values, offsets, op=prims.add, init=None):
-  """Adaptive CSR segmented reduction (defaults to additive sum, accepts any user combiner ``op``).
+  """Adaptive CSR segmented reduction (defaults to additive sum, accepts any user combiner `op`).
 
-  Outlines into ``PARAKEET_CACHE_DIR/core/core_ops/`` by default; inlines into
+  Outlines into `PARAKEET_CACHE_DIR/core/core_ops/` by default; inlines into
   the caller when a provably fusible producer or consumer exists and the body
-  is within ``max_inline_ops``.
+  is within `max_inline_ops`.
   """
   if init is None:
     return segmented_reduce(op, RaggedArray(values, offsets), init=0)

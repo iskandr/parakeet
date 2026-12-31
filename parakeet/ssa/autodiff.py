@@ -2,42 +2,42 @@
 
 Wave 6 Phase 6C (`#133` + `#253`):
 Differentiates directly on the 5-op value-level SSA IR **before** unified
-``IndexTile`` scheduling and late bufferization, emitting standard 5-op SSA
-nodes that pass :func:`~parakeet.ssa.verify.verify_ssa` and lower cleanly via
-:func:`~parakeet.ssa.bufferize.bufferize_ssa_to_ir` -> ``verify_ir`` -> unified
-``IndexTile`` / ``monoid_tile`` / target codegen.
+`IndexTile` scheduling and late bufferization, emitting standard 5-op SSA
+nodes that pass `verify_ssa` and lower cleanly via
+`bufferize_ssa_to_ir` -> `verify_ir` -> unified
+`IndexTile` / `monoid_tile` / target codegen.
 
 Highlights:
-* **Scalar / Expr chain rule**: Reuses :data:`~parakeet.transforms.derivatives.PARTIALS`
-  with exact zero-NaN guards on singular subderivatives (``div``, ``pow``, ``sqrt``,
-  ``log``, etc.) and branch-safe ``select`` / ``max`` / ``min`` handling.
+* **Scalar / Expr chain rule**: Reuses `PARTIALS`
+  with exact zero-NaN guards on singular subderivatives (`div`, `pow`, `sqrt`,
+  `log`, etc.) and branch-safe `select` / `max` / `min` handling.
 * **Structural AD for all 5 core SSA ops + views/mutations**:
-  1. ``ssa.Map`` (including nested ``ssa.Reduce``): JVP emits a coupled primal+tangent
-     ``ssa.Map``; VJP emits clean ``ssa.Map`` / ``ssa.Map+ssa.Reduce`` for coordinate-aligned
-     projections/contractions and ``ssa.Scatter(add)`` for repeated gathers, partial
+  1. `ssa.Map` (including nested `ssa.Reduce`): JVP emits a coupled primal+tangent
+     `ssa.Map`; VJP emits clean `ssa.Map` / `ssa.Map+ssa.Reduce` for coordinate-aligned
+     projections/contractions and `ssa.Scatter(add)` for repeated gathers, partial
      injective slices, and general indirect/affine indexing.
-  2. ``ssa.Reduce``: parallel ``add``, tie-splitting ``max``/``min`` (matching
-     Parakeet's convention), zero-safe ``mul``, exact ``online_lse``, and general
-     ``Fold``+``Carry`` combiners.
-  3. ``ssa.Recur``: coupled primal+tangent ``ssa.Recur`` for JVP; reversed offset
-     cone (``-delta`` with ``-normal``) ``ssa.Recur`` for VJP across 1D scans,
+  2. `ssa.Reduce`: parallel `add`, tie-splitting `max`/`min` (matching
+     Parakeet's convention), zero-safe `mul`, exact `online_lse`, and general
+     `Fold`+`Carry` combiners.
+  3. `ssa.Recur`: coupled primal+tangent `ssa.Recur` for JVP; reversed offset
+     cone (`-delta` with `-normal`) `ssa.Recur` for VJP across 1D scans,
      multi-state coupled recurrences, and N-D banded wavefront DPs, recording
-     ``O(sqrt(span))`` hyperplane checkpointing schedules.
-  4. ``ssa.Expand``: 0/1 boolean filter and 1-to-K ragged expansion (pulling
-     cotangents back through ``emit_body`` via parent/local index mapping +
-     ``ssa.Scatter(add)`` / ``ssa.Reduce(add)``).
-  5. ``ssa.Scatter``: additive ``add`` scatter (VJP gathers ``dOut`` at ``dests``
-     and passes ``dOut`` to ``init_tensor``) and ``ordered=True`` ``assign``
+     `O(sqrt(span))` hyperplane checkpointing schedules.
+  4. `ssa.Expand`: 0/1 boolean filter and 1-to-K ragged expansion (pulling
+     cotangents back through `emit_body` via parent/local index mapping +
+     `ssa.Scatter(add)` / `ssa.Reduce(add)`).
+  5. `ssa.Scatter`: additive `add` scatter (VJP gathers `dOut` at `dests`
+     and passes `dOut` to `init_tensor`) and `ordered=True` `assign`
      scatter (exact last-write-wins adjoint via winner index tracking).
-  6. ``SliceView``, ``SetItem``, ``SetSlice``, ``ssa.LiteralTensor``, ``ssa.If``.
-* **General Rematerialization Policy** (:func:`select_rematerializable_maps`):
+  6. `SliceView`, `SetItem`, `SetSlice`, `ssa.LiteralTensor`, `ssa.If`.
+* **General Rematerialization Policy** (`select_rematerializable_maps`):
   Purely structural size/axis-dominance rule — zero domain-specific matchers.
-  Any pure ``ssa.Map`` whose element count / axis multiset dominates its
+  Any pure `ssa.Map` whose element count / axis multiset dominates its
   producers is rematerialized in the backward pass rather than saved as a primal
-  residual, eliminating ``O(M*N)`` residual storage uniformly across softmax
+  residual, eliminating `O(M*N)` residual storage uniformly across softmax
   attention, softcap attention, ALiBi attention, RBF kernels, and Pairwise LSE.
-* **Higher-Order HVP** (:func:`ssa_hvp`): True forward-over-reverse composition
-  ``ssa_jvp(ssa_vjp(fn, return_primals=False))``.
+* **Higher-Order HVP** (`ssa_hvp`): True forward-over-reverse composition
+  `ssa_jvp(ssa_vjp(fn, return_primals=False))`.
 """
 
 from __future__ import annotations
@@ -162,8 +162,8 @@ def _dag_node_is_speculative_safe(e: ir.Expr, memo: dict[int, tuple[ir.Expr, boo
 
 
 def _unshare_expr_dag(block: list[ssa.Stmt], expr: ir.Expr, *, safe_tgets: set[int] | None = None) -> ir.Expr:
-  """Materialize shared ``ir.Prim`` sub-expressions (referenced >= 2 times by identity)
-  as ``ssa.Const`` bindings in ``block`` so DAG rules like ``_digamma_expr`` stay O(|V|)
+  """Materialize shared `ir.Prim` sub-expressions (referenced >= 2 times by identity)
+  as `ssa.Const` bindings in `block` so DAG rules like `_digamma_expr` stay O(|V|)
   instead of expanding exponentially into multi-kilobyte expression trees."""
   if not isinstance(expr, (ir.Prim, ir.Cast)):
     return expr
@@ -285,8 +285,8 @@ def make_online_lse_fold(
   weight_expr: ir.Expr | None = None,
   name: str = "lse",
 ) -> ir.Fold:
-  """Build a NaN-safe associative ``online_lse`` ``ir.Fold`` computing ``(m, l)`` where
-  ``m = max_j x_j`` and ``l = sum_j w_j * exp(x_j - m)``."""
+  """Build a NaN-safe associative `online_lse` `ir.Fold` computing `(m, l)` where
+  `m = max_j x_j` and `l = sum_j w_j * exp(x_j - m)`."""
   t = dtype.strong
   ma = ir.Var(f"{name}_ma", t)
   mb = ir.Var(f"{name}_mb", t)
@@ -364,12 +364,12 @@ def _specialize_lse_world(
   ma_neginf: bool,
   mb_neginf: bool,
 ) -> tuple[list[ir.Stmt], ir.Expr, ir.Expr]:
-  """Specialize an LSE combiner IR for a fixed finiteness world of ``(ma, mb)``.
+  """Specialize an LSE combiner IR for a fixed finiteness world of `(ma, mb)`.
 
-  Never drops or fabricates branches: evaluates ``-inf`` comparisons, ``max``, ``sub``,
-  ``add``, ``exp``, ``select``, and ``ir.If`` using exact IEEE-754 ``-inf`` rules so any
-  live user sentinel branch (e.g. ``np.where(a[0] == -np.inf, 2.0 * b[1], v)``) is
-  preserved verbatim in the ``ma == -inf`` world and rejected if it deviates from LSE!
+  Never drops or fabricates branches: evaluates `-inf` comparisons, `max`, `sub`,
+  `add`, `exp`, `select`, and `ir.If` using exact IEEE-754 `-inf` rules so any
+  live user sentinel branch (e.g. `np.where(a[0] == -np.inf, 2.0 * b[1], v)`) is
+  preserved verbatim in the `ma == -inf` world and rejected if it deviates from LSE!
   """
   t = ma_var.type.strong
   val_map: dict[int, ir.Expr] = {}
@@ -563,9 +563,9 @@ def _specialize_lse_world(
 
 
 def _is_online_lse_fold(fold: ir.Fold) -> bool:
-  """Prove symbolically that ``fold`` is the exact unit-temperature ``online_lse`` monoid:
-  ``(max(a0, b0), a1 * exp(a0 - max(a0, b0)) + b1 * exp(b0 - max(a0, b0)))``
-  with unseeded or exact identity ``(-inf, 0.0)`` initialization, including all ``-inf``
+  """Prove symbolically that `fold` is the exact unit-temperature `online_lse` monoid:
+  `(max(a0, b0), a1 * exp(a0 - max(a0, b0)) + b1 * exp(b0 - max(a0, b0)))`
+  with unseeded or exact identity `(-inf, 0.0)` initialization, including all `-inf`
   sentinel boundary worlds so live user sentinel branches are never dropped.
   """
   if len(fold.carries) != 1:
@@ -731,7 +731,7 @@ def _unravel_flat_index(
 def _group_scatter_updates(
   s: ssa.Scatter,
 ) -> list[tuple[str, list[tuple[int, ssa.Val, ssa.ScatterUpdate, ssa.Val]]]]:
-  """Group ``ssa.Scatter`` channels into primitive scalar updates and coupled ``fold`` groups."""
+  """Group `ssa.Scatter` channels into primitive scalar updates and coupled `fold` groups."""
   groups: list[tuple[str, list[tuple[int, ssa.Val, ssa.ScatterUpdate, ssa.Val]]]] = []
   inits = s.init_tensors
   results = s.result_tensors
@@ -760,7 +760,7 @@ def _lower_combine_to_ssa(
   out: list[ssa.Stmt],
   var_meta: dict[int, ir.Var] | None = None,
 ) -> None:
-  """Lower a pure scalar ``ir.Fold.combine`` block (``Assign`` / ``If``) to pure SSA statements."""
+  """Lower a pure scalar `ir.Fold.combine` block (`Assign` / `If`) to pure SSA statements."""
   if var_meta is None:
     var_meta = {}
   for st in combine:
@@ -909,7 +909,7 @@ def _clone_ssa_stmt(
   sm: dict[int, ir.Expr],
   suffix: str = "",
 ) -> ssa.Stmt:
-  """Clone ``s`` with fresh ``ssa.Val`` definitions and fresh bound ``ir.Var``s, updating ``sm``."""
+  """Clone `s` with fresh `ssa.Val` definitions and fresh bound `ir.Var`s, updating `sm`."""
 
   def _fresh_val(v: ssa.Val) -> ssa.Val:
     nv = ssa.Val(f"{v.name}{suffix}", _clone_ssa_ty(v.ty, vm, sm))
@@ -1282,7 +1282,7 @@ def _clone_ssa_stmt(
 
 
 def _subst_legacy_ir_stmt(s: ir.Stmt, vm: dict[int, ir.Expr], sm: dict[int, ir.Expr]) -> ir.Stmt:
-  """Substitute outer ``vm``/``sm`` into an opaque ``ssa.LegacyStmt`` (inside ``CustomAD.primal_body``)."""
+  """Substitute outer `vm`/`sm` into an opaque `ssa.LegacyStmt` (inside `CustomAD.primal_body`)."""
 
   def se(e: ir.Expr) -> ir.Expr:
     return subst_ssa_expr(e, vm, sm)
@@ -1520,10 +1520,10 @@ def _clone_ssa_block(
 
 
 def _normalize_ssa_for_ad(fn: ssa.Function) -> ssa.Function:
-  """Convert a bridged ``ssa.Function`` (from ``DirectSSAEmitter``) into a pure
-  value-level ``ssa.Function`` with ``ssa.Val`` tensor/scalar params and results.
+  """Convert a bridged `ssa.Function` (from `DirectSSAEmitter`) into a pure
+  value-level `ssa.Function` with `ssa.Val` tensor/scalar params and results.
 
-  If ``fn`` is already pure value-level SSA, returns ``fn`` unchanged.
+  If `fn` is already pure value-level SSA, returns `fn` unchanged.
   """
   if not fn.ir_params and not any(isinstance(s, (ssa.BridgeFromBuf, ssa.BridgeToBuf)) for s in fn.body):
     return fn
@@ -1600,7 +1600,7 @@ def _normalize_ssa_for_ad(fn: ssa.Function) -> ssa.Function:
 
 
 def _inline_local_consts_to_expr(stmts: list[ssa.Stmt], expr: ir.Expr) -> ir.Expr | None:
-  """Fold a short pure ``ssa.Const`` chain into a single expression if each def is used <= 2 times."""
+  """Fold a short pure `ssa.Const` chain into a single expression if each def is used <= 2 times."""
   if not stmts:
     return expr
   if not all(isinstance(st, ssa.Const) for st in stmts) or len(stmts) > 6:
@@ -1706,9 +1706,9 @@ def _subst_tensor_get_in_stmt(
 def _only_read_via_tensor_get_in_map_reduce(
   stmts: list[ssa.Stmt], target_uid: int, max_iter_rank: int | None = None
 ) -> bool:
-  """Return True if every read of ``target_uid`` in ``stmts`` is a ``TensorGet`` inside top-level ``Map``/``Reduce``
-  whose iteration rank does not exceed ``max_iter_rank`` (prevents re-evaluating ``exp``/``div`` inside a
-  higher-rank contraction like ``P @ V``!)."""
+  """Return True if every read of `target_uid` in `stmts` is a `TensorGet` inside top-level `Map`/`Reduce`
+  whose iteration rank does not exceed `max_iter_rank` (prevents re-evaluating `exp`/`div` inside a
+  higher-rank contraction like `P @ V`!)."""
   for st in stmts:
     reads_target = any(
       isinstance(n, ssa.Val) and n.uid == target_uid
@@ -1832,7 +1832,7 @@ def _only_read_via_tensor_get_in_map_reduce(
 def _extract_single_reduce_map_expr(
   st: ssa.Stmt, expected_op: str
 ) -> tuple[ssa.Map, ssa.Reduce, ir.Fold, ir.Expr] | None:
-  """Match ``Map(outer_shape, idx, [Reduce(red_shape, ridx, [Fold(op=expected_op)], ...)], (res,), (r_val,))``."""
+  """Match `Map(outer_shape, idx, [Reduce(red_shape, ridx, [Fold(op=expected_op)], ...)], (res,), (r_val,))`."""
   if not isinstance(st, ssa.Map) or len(st.results) != 1 or len(st.yields) != 1:
     return None
   if len(st.body) != 1 or not isinstance(st.body[0], ssa.Reduce):
@@ -2575,12 +2575,12 @@ def _pre_simplify_ssa_block(body: list[ssa.Stmt], result_uids: set[int]) -> list
 def pre_ad_simplify_ssa(fn: ssa.Function) -> ssa.Function:
   """Pure general SSA pre-AD simplification (zero domain-specific matchers):
 
-  1. Hoist loop-invariant nested ``ssa.Reduce`` out of higher-rank ``ssa.Map``
-     (eliminates redundant ``O(T^3)`` reductions inside broadcast maps like ``scores - max(scores)``).
-  2. Inline cheap pure elementwise rank >= 2 ``ssa.Map`` intermediates into
-     downstream ``ssa.Map`` / ``ssa.Reduce`` consumers.
-  3. Fuse 2-pass ``max`` + ``sum(exp(x - m))`` reductions over identical domains
-     into 1-pass associative ``online_lse`` (enabling zero-``O(T^2)`` saved residuals in ``ssa_vjp``).
+  1. Hoist loop-invariant nested `ssa.Reduce` out of higher-rank `ssa.Map`
+     (eliminates redundant `O(T^3)` reductions inside broadcast maps like `scores - max(scores)`).
+  2. Inline cheap pure elementwise rank >= 2 `ssa.Map` intermediates into
+     downstream `ssa.Map` / `ssa.Reduce` consumers.
+  3. Fuse 2-pass `max` + `sum(exp(x - m))` reductions over identical domains
+     into 1-pass associative `online_lse` (enabling zero-`O(T^2)` saved residuals in `ssa_vjp`).
   """
   fn = _normalize_ssa_for_ad(fn)
   simplified_subs = [pre_ad_simplify_ssa(sub) if isinstance(sub, ssa.Function) else sub for sub in fn.subfunctions]
@@ -2602,7 +2602,7 @@ def pre_ad_simplify_ssa(fn: ssa.Function) -> ssa.Function:
 
 
 def _resolve_wrt(fn: ssa.Function, wrt: Sequence[int | ssa.Val] | None) -> list[int]:
-  """Resolve ``wrt`` into a deduplicated list of parameter indices into ``fn.params``."""
+  """Resolve `wrt` into a deduplicated list of parameter indices into `fn.params`."""
   if wrt is None:
     return [i for i, p in enumerate(fn.params) if isinstance(p, ssa.Val) and _is_float_val(p)]
   out: list[int] = []
@@ -2634,7 +2634,7 @@ def _resolve_wrt(fn: ssa.Function, wrt: Sequence[int | ssa.Val] | None) -> list[
 
 
 def _ssa_partials(e: ir.Prim, r: ir.Expr) -> tuple[ir.Expr | None, ...]:
-  """Compute partial derivatives for ``ir.Prim`` ``e`` reusing ``derivatives.PARTIALS``."""
+  """Compute partial derivatives for `ir.Prim` `e` reusing `derivatives.PARTIALS`."""
   t = e.type
   assert isinstance(t, ScalarType)
   if e.op == "pow":
@@ -2673,9 +2673,9 @@ def pushforward_ssa(
   tangent_get: Callable[[TensorGet], ir.Expr | None],
   bound: ir.Expr | None = None,
 ) -> ir.Expr | None:
-  """Forward-mode scalar pushforward of SSA expression ``root``.
+  """Forward-mode scalar pushforward of SSA expression `root`.
 
-  Returns ``None`` when ``root`` has a structurally zero tangent.
+  Returns `None` when `root` has a structurally zero tangent.
   """
   memo: dict[int, ir.Expr | None] = {}
   val_memo: dict[int, ir.Expr] = {}
@@ -2770,7 +2770,7 @@ def backprop_ssa(
   on_get: Callable[[TensorGet, ir.Expr], None],
   bound: ir.Expr | None = None,
 ) -> None:
-  """Reverse-mode scalar backpropagation of SSA expression DAG ``root`` from ``seed``."""
+  """Reverse-mode scalar backpropagation of SSA expression DAG `root` from `seed`."""
   if isinstance(root, (ir.Const, ir.Null)) or not is_float(root):
     return
   # Fast path for direct leaf roots (common case: ssa.Val / TensorGet / ir.Var)
@@ -2930,7 +2930,7 @@ def _dim_key(d: ir.Expr) -> tuple:
 
 
 def _is_pure_map_for_remat(s: ssa.Map) -> bool:
-  """Return True if ``s`` is a pure ``ssa.Map`` eligible for rematerialization."""
+  """Return True if `s` is a pure `ssa.Map` eligible for rematerialization."""
   for sub in walk_ssa_stmts(s.body):
     if not isinstance(sub, (ssa.Const, ssa.Reduce, ssa.Map, ssa.If, ssa.Check)):
       return False
@@ -2938,7 +2938,7 @@ def _is_pure_map_for_remat(s: ssa.Map) -> bool:
 
 
 def _collect_external_tensor_reads(s: ssa.Stmt) -> list[ssa.Val]:
-  """Collect distinct external tensor ``ssa.Val``s read by ``TensorGet`` inside ``s``."""
+  """Collect distinct external tensor `ssa.Val`s read by `TensorGet` inside `s`."""
   internal_defs = {v.uid for sub in walk_ssa_stmts([s]) for v in ssa_stmt_defs(sub)}
   seen: set[int] = set()
   out: list[ssa.Val] = []
@@ -2964,7 +2964,7 @@ def _shape_numel_const(shape: tuple[ir.Expr, ...]) -> int | None:
 
 
 def _multiset_covers(big: Counter[tuple], small: Counter[tuple]) -> bool:
-  """Return True iff every key in ``small`` appears at least as many times in ``big``."""
+  """Return True iff every key in `small` appears at least as many times in `big`."""
   return all(big.get(k, 0) >= cnt for k, cnt in small.items())
 
 
@@ -2972,25 +2972,25 @@ def select_rematerializable_maps(
   ssa_fn: ssa.Function,
   wrt: Sequence[int | ssa.Val] | None = None,
 ) -> set[int]:
-  """Select pure ``ssa.Map`` output tensors that should be rematerialized in VJP
+  """Select pure `ssa.Map` output tensors that should be rematerialized in VJP
   rather than saved as primal residuals.
 
   **Purely structural size/axis-dominance rule (zero domain-specific matchers):**
-  For each top-level pure ``ssa.Map`` producing a non-output tensor ``T`` from
-  effective residual producer tensors ``P`` (transitively resolving through
-  already-rematerializable ``ssa.Map`` producers):
+  For each top-level pure `ssa.Map` producing a non-output tensor `T` from
+  effective residual producer tensors `P` (transitively resolving through
+  already-rematerializable `ssa.Map` producers):
 
-  1. If all dimensions of ``T`` and every ``p in P`` are constant integers:
-     mark ``T`` rematerializable iff ``numel(T) > sum(numel(p) for p in P)``.
+  1. If all dimensions of `T` and every `p in P` are constant integers:
+     mark `T` rematerializable iff `numel(T) > sum(numel(p) for p in P)`.
   2. If any dimension is symbolic:
-     mark ``T`` rematerializable iff ``T`` is a strict outer-product / pairwise
-     expansion over its producers — i.e., ``P`` is empty (pure coordinate tensor),
-     OR ``rank(T) >= 2`` and no single producer ``p in P`` covers ``T``'s axis
-     multiset (e.g., ``S: (M, N)`` from ``Q: (M, D), K: (N, D)`` or ``S: (N, N)``
-     from ``Q: (N, D), K: (N, D)`` or ``B: (M, N)`` from ``a: (M,), b: (N,)``).
+     mark `T` rematerializable iff `T` is a strict outer-product / pairwise
+     expansion over its producers — i.e., `P` is empty (pure coordinate tensor),
+     OR `rank(T) >= 2` and no single producer `p in P` covers `T`'s axis
+     multiset (e.g., `S: (M, N)` from `Q: (M, D), K: (N, D)` or `S: (N, N)`
+     from `Q: (N, D), K: (N, D)` or `B: (M, N)` from `a: (M,), b: (N,)`).
 
-  Compact summaries (like ``m: (M,), l: (M,)`` whose axis multiset ``{M: 1}`` is
-  covered by ``Q: (M, D)``) and same-shape/output tensors (like ``O: (M, D)``)
+  Compact summaries (like `m: (M,), l: (M,)` whose axis multiset `{M: 1}` is
+  covered by `Q: (M, D)`) and same-shape/output tensors (like `O: (M, D)`)
   are NEVER marked rematerializable and are saved as compact residuals.
   """
   fn = _normalize_ssa_for_ad(ssa_fn)
@@ -3100,8 +3100,8 @@ def select_rematerializable_maps(
     return acc
 
   def _feeds_contraction_without_row_reduction(res_uid: int) -> bool:
-    """Return True if ``res_uid`` (following pure elementwise Map chains) feeds another
-    contraction (``Map`` with inner ``Reduce`` over a matrix operand) and does NOT feed
+    """Return True if `res_uid` (following pure elementwise Map chains) feeds another
+    contraction (`Map` with inner `Reduce` over a matrix operand) and does NOT feed
     any standalone non-matmul row reduction (such as softmax max/sum or CCE LSE)."""
     seen: set[int] = set()
     queue = [res_uid]
@@ -3132,8 +3132,8 @@ def select_rematerializable_maps(
     return saw_contraction
 
   def _feeds_lse_or_exp_reduction(res_uid: int) -> bool:
-    """Return True if ``res_uid`` (through pure elementwise maps) feeds a ``max`` / ``online_lse``
-    or ``exp`` reduction (e.g. softmax / CCE / pairwise LSE), which benefits from rematerialization
+    """Return True if `res_uid` (through pure elementwise maps) feeds a `max` / `online_lse`
+    or `exp` reduction (e.g. softmax / CCE / pairwise LSE), which benefits from rematerialization
     even on tiny unit-test shapes like 3x4."""
     seen: set[int] = set()
     queue = [res_uid]
@@ -3301,7 +3301,7 @@ def select_rematerializable_maps(
 
 
 def _clone_ssa_sub_shallow(sub: ssa.Function) -> ssa.Function:
-  """Return a non-mutating copy of ``sub`` preserving nested ``subfunctions`` intact."""
+  """Return a non-mutating copy of `sub` preserving nested `subfunctions` intact."""
   return ssa.Function(
     name=sub.name,
     params=list(sub.params),
@@ -3319,7 +3319,7 @@ def _clone_ssa_sub_shallow(sub: ssa.Function) -> ssa.Function:
 
 
 def _append_ssa_subfunction(out_subfunctions: list[ir.Function | ssa.Function], sub: ssa.Function) -> int:
-  """Append a non-mutated copy of ``sub`` into ``out_subfunctions`` keeping nested subtables valid."""
+  """Append a non-mutated copy of `sub` into `out_subfunctions` keeping nested subtables valid."""
   idx = len(out_subfunctions)
   out_subfunctions.append(_clone_ssa_sub_shallow(sub))
   return idx
@@ -3509,7 +3509,7 @@ class _JVPBuilder:
     raise UnsupportedError(f"ssa_jvp does not support {type(s).__name__}")
 
   def _jvp_callsub(self, s: ssa.CallSub, out: list[ssa.Stmt]) -> None:
-    """Differentiate a modular ``ssa.CallSub`` ONCE per ``(sub_idx, active_wrt_mask)``."""
+    """Differentiate a modular `ssa.CallSub` ONCE per `(sub_idx, active_wrt_mask)`."""
     if not (0 <= s.sub_idx < len(self.fn.subfunctions)):
       raise UnsupportedError(f"ssa_jvp: invalid CallSub index {s.sub_idx}")
     sub_fn = self.fn.subfunctions[s.sub_idx]
@@ -3640,7 +3640,7 @@ class _JVPBuilder:
     *,
     is_while: bool = False,
   ) -> tuple[list[ssa.LoopCarry], list[ssa.Stmt], list[tuple[ssa.Val, ssa.Val]]]:
-    """Differentiate a loop body and build coupled ``(primal_carries + tangent_carries)``."""
+    """Differentiate a loop body and build coupled `(primal_carries + tangent_carries)`."""
     saved_ssa = dict(self.tang_ssa)
     # Every float carry gets a companion tangent carry (initialized to tangent of init or zero)
     float_carries = [c for c in carries if _is_float_val(c.iter_arg)]
@@ -3964,7 +3964,7 @@ class _JVPBuilder:
     l_res: ssa.Val,
     out: list[ssa.Stmt],
   ) -> None:
-    """Exact JVP of ``online_lse`` ``(m, l)`` matching its tie-splitting VJP."""
+    """Exact JVP of `online_lse` `(m, l)` matching its tie-splitting VJP."""
     t = m_res.dtype
     z = _zero_const(t)
     one = _one_const(t)
@@ -4032,7 +4032,7 @@ class _JVPBuilder:
     c_res: tuple[ssa.Val, ...],
     out: list[ssa.Stmt],
   ) -> None:
-    """General coupled-carry JVP for any custom ``ir.Fold`` + ``Carry`` combiner."""
+    """General coupled-carry JVP for any custom `ir.Fold` + `Carry` combiner."""
     saved_ssa = dict(self.tang_ssa)
     saved_var = dict(self.tang_var)
     idx = tuple(ir.Var(v.name, v.type) for v in s.indices)
@@ -4196,7 +4196,7 @@ class _JVPBuilder:
       self.tang_ssa[all_fields[k][0].uid] = dr
 
   def _jvp_recur(self, s: ssa.Recur, out: list[ssa.Stmt]) -> None:
-    """Coupled primal + tangent ``ssa.Recur`` with identical causal offsets and normal."""
+    """Coupled primal + tangent `ssa.Recur` with identical causal offsets and normal."""
     # If represented via scan_fold (1D lifted scan), normalize into predecessors + next_vals first
     if s.scan_fold is not None:
       s = _normalize_scan_recur(s)
@@ -4548,7 +4548,7 @@ class _JVPBuilder:
     saved_ssa: dict[int, ssa.Val],
     out: list[ssa.Stmt],
   ) -> None:
-    """Exact O(N) forward-mode JVP for arbitrary scalar or coupled multi-field ``Fold`` scatters."""
+    """Exact O(N) forward-mode JVP for arbitrary scalar or coupled multi-field `Fold` scatters."""
     u0 = grp[0][2]
     assert u0.fold is not None
     fold = u0.fold
@@ -4788,7 +4788,7 @@ def _lower_combine_ir_to_ssa(
   sm: dict[int, ir.Expr],
   out_blk: list[ssa.Stmt],
 ) -> None:
-  """Lower pure scalar ``ir.Fold.combine`` statements (``Assign`` and ``If``) to SSA ``Const`` / ``If``+``Phi``."""
+  """Lower pure scalar `ir.Fold.combine` statements (`Assign` and `If`) to SSA `Const` / `If`+`Phi`."""
   for st in stmts:
     if isinstance(st, ir.Comment):
       continue
@@ -4826,7 +4826,7 @@ def _lower_combine_ir_to_ssa(
 
 
 def _normalize_scan_recur(s: ssa.Recur) -> ssa.Recur:
-  """Normalize a 1-D or N-D axis-aligned ``ssa.Recur`` with ``scan_fold`` into explicit ``predecessors`` + ``next_vals``."""
+  """Normalize a 1-D or N-D axis-aligned `ssa.Recur` with `scan_fold` into explicit `predecessors` + `next_vals`."""
   assert s.scan_fold is not None
   f = s.scan_fold
   fields: list[ScalarType] = [f.a.type.strong, *(c.a.type.strong for c in f.carries)]
@@ -4878,23 +4878,23 @@ def ssa_jvp(
   *,
   name: str | None = None,
 ) -> ssa.Function:
-  """Structural forward-mode AD (JVP) directly on a 5-op :class:`~parakeet.ssa.ir.Function`.
+  """Structural forward-mode AD (JVP) directly on a 5-op `Function`.
 
   Parameters
   ----------
   ssa_fn:
-    Input 5-op SSA function (direct or emitted via :class:`~parakeet.frontend.ssa_emit.DirectSSAEmitter`).
+    Input 5-op SSA function (direct or emitted via `DirectSSAEmitter`).
   wrt:
-    Parameter indices or ``ssa.Val`` parameters to differentiate with respect to.
-    Defaults to all float-typed ``ssa.Val`` parameters.
+    Parameter indices or `ssa.Val` parameters to differentiate with respect to.
+    Defaults to all float-typed `ssa.Val` parameters.
   name:
-    Optional name for the returned JVP ``ssa.Function``.
+    Optional name for the returned JVP `ssa.Function`.
 
   Returns
   -------
   ssa.Function
-    Function with parameters ``[*primal_params, *tangent_params]`` returning
-    ``[*primal_results, *tangent_results]``.
+    Function with parameters `[*primal_params, *tangent_params]` returning
+    `[*primal_results, *tangent_results]`.
   """
   fn = _normalize_ssa_for_ad(ssa_fn)
   wrt_indices = _resolve_wrt(fn, wrt)
@@ -4908,7 +4908,7 @@ def ssa_jvp(
 
 @dataclass
 class _RecurCheckpointInfo:
-  """O(sqrt(span)) hyperplane checkpointing schedule metadata for ``ssa.Recur``."""
+  """O(sqrt(span)) hyperplane checkpointing schedule metadata for `ssa.Recur`."""
 
   rank: int
   offsets: tuple[tuple[int, ...], ...]
@@ -4922,7 +4922,7 @@ class _RecurCheckpointInfo:
 
 @dataclass
 class _DomainPullback:
-  """Collected cotangent contributions from differentiating a body over ``(shape, indices)``."""
+  """Collected cotangent contributions from differentiating a body over `(shape, indices)`."""
 
   # TensorRead contributions: list of (target_tensor, coords, d_val_expr)
   tensor_contribs: list[tuple[ssa.Val, tuple[ir.Expr, ...], ir.Expr]] = field(default_factory=list)
@@ -5036,8 +5036,8 @@ class _VJPBuilder:
   # ---- Rematerialization resolution ---------------------------------------
 
   def _resolve_primal_val(self, v: ssa.Val) -> ssa.Val:
-    """Return ``v`` directly if saved as a residual, or rematerialize its producer
-    ``ssa.Map`` inside ``self.bwd_body`` if ``v.uid in self.remat_set``."""
+    """Return `v` directly if saved as a residual, or rematerialize its producer
+    `ssa.Map` inside `self.bwd_body` if `v.uid in self.remat_set`."""
     if v.uid not in self.remat_set:
       return v
     if v.uid in self.remat_cache:
@@ -5059,7 +5059,7 @@ class _VJPBuilder:
     return self.remat_cache[v.uid]
 
   def _resolve_expr_remat(self, e: ir.Expr) -> ir.Expr:
-    """Replace any reads of rematerializable forward tensors in ``e`` with their
+    """Replace any reads of rematerializable forward tensors in `e` with their
     rematerialized backward copies."""
     if not self.remat_set:
       return e
@@ -5072,7 +5072,7 @@ class _VJPBuilder:
     return subst_ssa_expr(e, ssa_map=remat_map)
 
   def _resolve_stmt_remat(self, s: ssa.Stmt) -> dict[int, ir.Expr]:
-    """Return an ``ssa_map`` remapping all rematerializable forward tensors read by ``s``."""
+    """Return an `ssa_map` remapping all rematerializable forward tensors read by `s`."""
     if not self.remat_set:
       return {}
     remat_map: dict[int, ir.Expr] = {}
@@ -5136,7 +5136,7 @@ class _VJPBuilder:
 
   @staticmethod
   def _prune_local_stmts(stmts: list[ssa.Stmt], roots: Sequence[ir.Expr | None]) -> list[ssa.Stmt]:
-    """Drop dead pure scalar ``ssa.Const`` / ``ir.Assign`` statements from a pullback body."""
+    """Drop dead pure scalar `ssa.Const` / `ir.Assign` statements from a pullback body."""
     if not stmts:
       return stmts
     live_ssa: set[int] = set()
@@ -5189,24 +5189,24 @@ class _VJPBuilder:
     pre_stmts: list[ssa.Stmt] | None = None,
   ) -> None:
     """Emit standard 5-op SSA backward ops for all tensor & scalar contributions
-    collected over ``(domain_shape, domain_indices)``.
+    collected over `(domain_shape, domain_indices)`.
 
     * **Rule 1 (Pure coordinate projection / permutation)**:
-      When ``TensorGet(X, coords)`` uses distinct loop vars from ``domain_indices``
-      whose extents match ``X.shape``, emits:
-        - ``ssa.Map(X.shape, ...)`` when no axes are reduced (elementwise / transpose),
-        - ``ssa.Map(X.shape, ..., ssa.Reduce(free_shape, add, ...))`` when axes are
-          reduced (broadcasts, matmul, attention contractions ``dQ, dK, dV, dP, D``!).
+      When `TensorGet(X, coords)` uses distinct loop vars from `domain_indices`
+      whose extents match `X.shape`, emits:
+        - `ssa.Map(X.shape, ...)` when no axes are reduced (elementwise / transpose),
+        - `ssa.Map(X.shape, ..., ssa.Reduce(free_shape, add, ...))` when axes are
+          reduced (broadcasts, matmul, attention contractions `dQ, dK, dV, dP, D`!).
     * **Rule 2 (General / repeated / indirect / sliced / affine coords)**:
-      Emits ``ssa.Scatter(domain_shape, Fold(add), coords, dVal, init=dX)`` —
+      Emits `ssa.Scatter(domain_shape, Fold(add), coords, dVal, init=dX)` —
       handling repeated gathers, partial injective slices, diagonals, and
       arbitrary indirect indexing with exact duplicate accumulation!
     """
     idx_pos = {v.uid: k for k, v in enumerate(domain_indices)}
 
-    # Build a lightweight div-mod coordinate simplifier over ``local_stmts`` so that
-    # reshape round-trips like ``flat = i * W + j; q = flat // W; r = flat - q * W``
-    # resolve ``q -> i`` and ``r -> j`` and match Rule 1 (pure Map / Reduce) instead
+    # Build a lightweight div-mod coordinate simplifier over `local_stmts` so that
+    # reshape round-trips like `flat = i * W + j; q = flat // W; r = flat - q * W`
+    # resolve `q -> i` and `r -> j` and match Rule 1 (pure Map / Reduce) instead
     # of falling through to atomic Rule 2 Scatter.
     local_defs: dict[int, ir.Expr] = {}
     for st in local_stmts:
@@ -5303,8 +5303,8 @@ class _VJPBuilder:
       else:
         grouped_tensors[pos][2].append(dval)
 
-    # Hoist expensive shared adjoint expressions (e.g. ``d_h * (1 - tanh(pre)^2)`` shared
-    # between ``d(x @ w1)`` and ``d(b1)``) into a single ``ssa.Map`` so downstream consumers
+    # Hoist expensive shared adjoint expressions (e.g. `d_h * (1 - tanh(pre)^2)` shared
+    # between `d(x @ w1)` and `d(b1)`) into a single `ssa.Map` so downstream consumers
     # (including broadcast reductions -> column_reduce) never recompute transcendental ops!
     _EXPENSIVE_OPS = frozenset(
       {
@@ -5612,7 +5612,7 @@ class _VJPBuilder:
     outer_indices: tuple[ir.Var, ...],
     outer_pre: list[ssa.Stmt],
   ) -> bool:
-    """Return True if any inner-dimension expression references ``outer_indices`` or ``outer_pre`` defs."""
+    """Return True if any inner-dimension expression references `outer_indices` or `outer_pre` defs."""
     if not outer_indices and not outer_pre:
       return False
     outer_var_uids = {v.uid for v in outer_indices}
@@ -5638,12 +5638,12 @@ class _VJPBuilder:
     where: ir.Expr | None = None,
     inner_pre_ids: set[int] | None = None,
   ) -> None:
-    """Emit pullback when an inner ``ssa.Reduce`` shape depends on ``outer_indices`` / ``outer_pre``
-    (e.g. ``RaggedArray`` segments, CSR sparse rows, or variable-bound triangular reductions).
+    """Emit pullback when an inner `ssa.Reduce` shape depends on `outer_indices` / `outer_pre`
+    (e.g. `RaggedArray` segments, CSR sparse rows, or variable-bound triangular reductions).
 
-    Tensor contributions are lowered as nested ``ssa.ForRange`` loops over ``outer_shape``
-    carrying target adjoint buffers, with an inner ``ssa.Scatter`` over the per-row ``inner_shape``.
-    Outer scalar contributions are lowered as nested parallel ``ssa.Reduce`` statements.
+    Tensor contributions are lowered as nested `ssa.ForRange` loops over `outer_shape`
+    carrying target adjoint buffers, with an inner `ssa.Scatter` over the per-row `inner_shape`.
+    Outer scalar contributions are lowered as nested parallel `ssa.Reduce` statements.
     """
     if not pb.tensor_contribs and not pb.scalar_contribs:
       return
@@ -5785,7 +5785,7 @@ class _VJPBuilder:
     pb: _DomainPullback,
     internal_uids: set[int],
   ) -> None:
-    """Backpropagate ``local_adj`` in reverse through pure scalar local statements."""
+    """Backpropagate `local_adj` in reverse through pure scalar local statements."""
 
     def _on_ssa(v: ssa.Val, a: ir.Expr) -> None:
       if v.uid in internal_uids:
@@ -6010,7 +6010,7 @@ class _VJPBuilder:
   # ---- Top-level statement VJP dispatch -----------------------------------
 
   def _backprop_top_level(self, expr: ir.Expr, seed: ir.Expr, bound: ir.Expr | None = None) -> None:
-    """Backpropagate a top-level scalar expression, routing both scalar and ``TensorGet`` leaves."""
+    """Backpropagate a top-level scalar expression, routing both scalar and `TensorGet` leaves."""
     pb = _DomainPullback()
     backprop_ssa(
       expr,
@@ -6186,7 +6186,7 @@ class _VJPBuilder:
     raise UnsupportedError(f"ssa_vjp does not support {type(s).__name__}")
 
   def _register_callsub_locs(self, block: list[ssa.Stmt]) -> None:
-    """Record ``(owning_block, index)`` for every ``ssa.CallSub`` in ``block`` and nested blocks."""
+    """Record `(owning_block, index)` for every `ssa.CallSub` in `block` and nested blocks."""
     for pos, st in enumerate(block):
       if isinstance(st, ssa.CallSub):
         self._callsub_loc[id(st)] = (block, pos)
@@ -6201,7 +6201,7 @@ class _VJPBuilder:
         self._register_callsub_locs(st.primal_body)
 
   def _remap_inert_callsubs(self, block: list[ssa.Stmt]) -> None:
-    """Remap any un-differentiated ``ssa.CallSub`` in ``block`` (and nested blocks) to ``out_subfunctions``."""
+    """Remap any un-differentiated `ssa.CallSub` in `block` (and nested blocks) to `out_subfunctions`."""
     for pos, st in enumerate(block):
       if isinstance(st, ssa.CallSub):
         if id(st) in self._callsub_rewritten_ids:
@@ -6228,12 +6228,12 @@ class _VJPBuilder:
         self._remap_inert_callsubs(st.primal_body)
 
   def _build_modular_vjp_pair(self, sub_idx: int, wrt_sub: tuple[int, ...]) -> tuple:
-    """Differentiate ``self.fn.subfunctions[sub_idx]`` ONCE into ``(sub_fwd, sub_vjp)``.
+    """Differentiate `self.fn.subfunctions[sub_idx]` ONCE into `(sub_fwd, sub_vjp)`.
 
-    ``sub_fwd`` returns ``(*primal_results, *minimal_saved_intermediates)``.
-    ``sub_vjp`` takes ``(zero-copy param/primal residuals, saved intermediates, float out cotangents)``
+    `sub_fwd` returns `(*primal_results, *minimal_saved_intermediates)`.
+    `sub_vjp` takes `(zero-copy param/primal residuals, saved intermediates, float out cotangents)`
     with all scalar parameters ordered before tensor parameters so every tensor shape/layout is in scope,
-    and returns the ``len(wrt_sub)`` input cotangents.
+    and returns the `len(wrt_sub)` input cotangents.
     """
     sub_fn = self.fn.subfunctions[sub_idx]
     assert isinstance(sub_fn, ssa.Function)
@@ -6568,7 +6568,7 @@ class _VJPBuilder:
     return entry
 
   def _vjp_callsub(self, s: ssa.CallSub) -> None:
-    """Reverse-mode VJP for a modular ``ssa.CallSub`` (differentiating each unique subfunction ONCE)."""
+    """Reverse-mode VJP for a modular `ssa.CallSub` (differentiating each unique subfunction ONCE)."""
     if not (0 <= s.sub_idx < len(self.fn.subfunctions)):
       raise UnsupportedError(f"ssa_vjp: invalid CallSub index {s.sub_idx}")
     sub_fn = self.fn.subfunctions[s.sub_idx]
@@ -6752,7 +6752,7 @@ class _VJPBuilder:
     body: list[ssa.Stmt],
     carries: tuple[ssa.LoopCarry, ...],
   ) -> list[ssa.Val]:
-    """Collect all outer float ``ssa.Val``s read anywhere inside a loop body or carry ``next_val``s."""
+    """Collect all outer float `ssa.Val`s read anywhere inside a loop body or carry `next_val`s."""
     local_defs: set[int] = {c.iter_arg.uid for c in carries}
     for sub in walk_ssa_stmts(body):
       for v in ssa_stmt_defs(sub):
@@ -6837,8 +6837,8 @@ class _VJPBuilder:
     out_block: list[ssa.Stmt],
     prefix: str,
   ) -> tuple[list[ssa.Val], list[ssa.Val]]:
-    """Replay one checkpoint segment of length ``cur_len`` into local ``seg_cap`` buffers,
-    then run the local reverse ``ForRange`` accumulating carry & outer adjoints."""
+    """Replay one checkpoint segment of length `cur_len` into local `seg_cap` buffers,
+    then run the local reverse `ForRange` accumulating carry & outer adjoints."""
     # 1. Allocate segment replay buffers of shape (seg_cap, *carry.shape)
     seg_bufs0: list[ssa.Val] = []
     for k_c, c in enumerate(carries):
@@ -6981,13 +6981,13 @@ class _VJPBuilder:
     remat_sm: dict[int, ir.Expr],
     trip_v: ssa.Val,
   ) -> bool:
-    """1-pass exact reverse-mode AD for ``ForRange`` loops whose carries are purely
-    write-only ``SetItem`` / ``SetSlice`` updates (e.g. ``par.map`` loops).
+    """1-pass exact reverse-mode AD for `ForRange` loops whose carries are purely
+    write-only `SetItem` / `SetSlice` updates (e.g. `par.map` loops).
 
-    Because ``d(SetItem(A, idx, v))/dv = g[idx]`` and ``d(SetItem(A, idx, v))/dA = SetItem(g, idx, 0)``
-    are completely independent of the previous buffer contents ``A``, no forward checkpointing
-    or segment replay is needed — a single reverse pass over ``k = T-1 .. 0`` is exact even
-    for overlapping writes and avoids ``3^depth`` code blowup on nested loops.
+    Because `d(SetItem(A, idx, v))/dv = g[idx]` and `d(SetItem(A, idx, v))/dA = SetItem(g, idx, 0)`
+    are completely independent of the previous buffer contents `A`, no forward checkpointing
+    or segment replay is needed — a single reverse pass over `k = T-1 .. 0` is exact even
+    for overlapping writes and avoids `3^depth` code blowup on nested loops.
     """
     if not s.carries or not all(c.iter_arg.is_tensor for c in s.carries):
       return False
@@ -7139,7 +7139,7 @@ class _VJPBuilder:
     return True
 
   def _vjp_for_range(self, s: ssa.ForRange) -> None:
-    """2-level ``O(sqrt(T))`` checkpointed reverse-mode AD for ``ssa.ForRange``."""
+    """2-level `O(sqrt(T))` checkpointed reverse-mode AD for `ssa.ForRange`."""
     float_carry_idx = [k for k, c in enumerate(s.carries) if _is_float_val(c.iter_arg)]
     if not any(s.carries[k].result.uid in self.adj for k in float_carry_idx):
       return
@@ -7301,7 +7301,7 @@ class _VJPBuilder:
         self._backprop_top_level(init_e, gf)
 
   def _vjp_while(self, s: ssa.While) -> None:
-    """Stride-doubling online checkpointed reverse-mode AD for ``ssa.While`` (fixed 64 slots)."""
+    """Stride-doubling online checkpointed reverse-mode AD for `ssa.While` (fixed 64 slots)."""
     float_carry_idx = [k for k, c in enumerate(s.carries) if _is_float_val(c.iter_arg)]
     if not any(s.carries[k].result.uid in self.adj for k in float_carry_idx):
       return
@@ -8056,7 +8056,7 @@ class _VJPBuilder:
     cloned_body: list[ssa.Stmt],
     where_c: ir.Expr | None,
   ) -> None:
-    """Backpropagate ``val_exprs_and_adjs`` through ``cloned_body`` over ``(*outer, *red)``."""
+    """Backpropagate `val_exprs_and_adjs` through `cloned_body` over `(*outer, *red)`."""
     comb_shape = (*outer_shape, *s.shape)
     comb_indices = (*outer_indices, *red_indices)
     local_out: list[ssa.Stmt] = [*outer_pre, *cloned_pre, *cloned_body, *extra_local_stmts]
@@ -8188,7 +8188,7 @@ class _VJPBuilder:
     outer_pre: list[ssa.Stmt],
     remat_sm: dict[int, ir.Expr],
   ) -> None:
-    """Tie-splitting VJP for ``max`` / ``min`` reductions (matching Parakeet's convention)."""
+    """Tie-splitting VJP for `max` / `min` reductions (matching Parakeet's convention)."""
     assert d_out is not None
     t = p_res.dtype
     z = _zero_const(t)
@@ -8424,7 +8424,7 @@ class _VJPBuilder:
     outer_pre: list[ssa.Stmt],
     remat_sm: dict[int, ir.Expr],
   ) -> None:
-    """Exact shift-invariant VJP for ``online_lse`` ``(m, l)``."""
+    """Exact shift-invariant VJP for `online_lse` `(m, l)`."""
     t = m_res.dtype
     z = _zero_const(t)
     one = _one_const(t)
@@ -8515,8 +8515,8 @@ class _VJPBuilder:
     outer_pre: list[ssa.Stmt],
     remat_sm: dict[int, ir.Expr],
   ) -> None:
-    """Exact VJP for arbitrary custom ``ir.Fold`` + ``Carry`` (1D, multi-axis, or nested in ``ssa.Map``)
-    via ``ssa.Recur`` over ``(*outer_shape, prod(s.shape))`` with causal offset ``(0, ..., 0, -1)``."""
+    """Exact VJP for arbitrary custom `ir.Fold` + `Carry` (1D, multi-axis, or nested in `ssa.Map`)
+    via `ssa.Recur` over `(*outer_shape, prod(s.shape))` with causal offset `(0, ..., 0, -1)`."""
     # When s.shape depends on outer_indices or outer_pre (e.g. custom fold over RaggedArray),
     # iterate over outer_shape via nested ssa.ForRange so each slice's 1-D Recur shape is in scope.
     if outer_shape and self._shape_depends_on_outer(s.shape, outer_indices, outer_pre):
@@ -8835,8 +8835,8 @@ class _VJPBuilder:
   # ---- VJP of ssa.Recur (Reversed Offset Cone + O(sqrt(span)) Policy) ------
 
   def _vjp_recur(self, s: ssa.Recur) -> None:
-    """Reverse-mode AD of ``ssa.Recur`` using a genuine reversed-cone ``ssa.Recur``
-    with ``offsets = (-delta for delta in offsets)`` and ``normal = (-n for n in normal)``."""
+    """Reverse-mode AD of `ssa.Recur` using a genuine reversed-cone `ssa.Recur`
+    with `offsets = (-delta for delta in offsets)` and `normal = (-n for n in normal)`."""
     if s.scan_fold is not None:
       s = _normalize_scan_recur(s)
 
@@ -9260,19 +9260,19 @@ class _VJPBuilder:
     remat_sm: dict[int, ir.Expr],
     span_c: int | None,
   ) -> None:
-    """2-level ``O(sqrt(span) * max_lag * plane_width)`` hyperplane-band checkpointed VJP
-    for scalar-returning N-D ``ssa.Recur`` (rank >= 2).
+    """2-level `O(sqrt(span) * max_lag * plane_width)` hyperplane-band checkpointed VJP
+    for scalar-returning N-D `ssa.Recur` (rank >= 2).
 
     Emits pure 5-op SSA IR without materializing full N-D primal or reverse state grids:
-      - Pass 1: Forward hyperplane sweep over ``p in 0..span`` updating rolling ``fwd_ring``
-        of shape ``(L + 1, *tail_shape)`` and saving the ``L`` boundary hyperplanes preceding
-        each segment into ``ckpt`` of shape ``(n_segs, L, *tail_shape)``.
-      - Pass 2: Reverse segment sweep over ``seg = n_segs - 1 .. 0``:
-        * Sub-pass 2a: Seed ``band[0..L-1]`` from ``ckpt[seg]`` and replay ``p in [p_start, p_end)``
-          into ``band[L + dp]`` of shape ``(seg_len + L, *tail_shape)``.
-        * Sub-pass 2b: Sweep ``p`` backwards from ``p_end - 1`` down to ``p_start``, computing
-          incoming cotangents from ``rev_ring`` of shape ``(L + 1, *tail_shape)``, updating
-          ``rev_ring[p % (L + 1)]``, and immediately accumulating outer tensor, scalar, and
+      - Pass 1: Forward hyperplane sweep over `p in 0..span` updating rolling `fwd_ring`
+        of shape `(L + 1, *tail_shape)` and saving the `L` boundary hyperplanes preceding
+        each segment into `ckpt` of shape `(n_segs, L, *tail_shape)`.
+      - Pass 2: Reverse segment sweep over `seg = n_segs - 1 .. 0`:
+        * Sub-pass 2a: Seed `band[0..L-1]` from `ckpt[seg]` and replay `p in [p_start, p_end)`
+          into `band[L + dp]` of shape `(seg_len + L, *tail_shape)`.
+        * Sub-pass 2b: Sweep `p` backwards from `p_end - 1` down to `p_start`, computing
+          incoming cotangents from `rev_ring` of shape `(L + 1, *tail_shape)`, updating
+          `rev_ring[p % (L + 1)]`, and immediately accumulating outer tensor, scalar, and
           boundary cotangents.
     """
     rank = len(s.shape)
@@ -9453,7 +9453,7 @@ class _VJPBuilder:
       slot_fn,
       prefix: str,
     ) -> list[ssa.Val]:
-      """Compute one forward hyperplane ``(1, *tail_shape)`` for all ``K`` fields."""
+      """Compute one forward hyperplane `(1, *tail_shape)` for all `K` fields."""
       m_idx = (ir.Var(f"{prefix}_z", Int64), *(ir.Var(f"{prefix}_t{k}", Int64) for k in range(tail_rank)))
       m_tail = m_idx[1:]
       m_body: list[ssa.Stmt] = []
@@ -10455,10 +10455,10 @@ class _VJPBuilder:
     grp: list[tuple[int, ssa.Val, ssa.ScatterUpdate, ssa.Val]],
     remat_sm: dict[int, ir.Expr],
   ) -> dict[int, ssa.Val]:
-    """Exact O(N) forward-replay + reverse-sweep VJP for arbitrary scalar or coupled multi-field ``Fold`` scatters.
+    """Exact O(N) forward-replay + reverse-sweep VJP for arbitrary scalar or coupled multi-field `Fold` scatters.
 
-    Returns a mapping ``channel_idx -> g_u_buf`` (1D tensor of shape ``(total,)``) for every float
-    channel in ``grp``, and adds the final bin cotangent to ``init_tensor`` for every float channel.
+    Returns a mapping `channel_idx -> g_u_buf` (1D tensor of shape `(total,)`) for every float
+    channel in `grp`, and adds the final bin cotangent to `init_tensor` for every float channel.
     """
     u0 = grp[0][2]
     assert u0.fold is not None
@@ -10818,13 +10818,13 @@ class _VJPBuilder:
     *,
     fwd_body_target: list[ssa.Stmt] | None = None,
   ) -> None:
-    """Detect shift-invariant Softmax (with optional attention ``O = P @ V``) and
+    """Detect shift-invariant Softmax (with optional attention `O = P @ V`) and
     LogSumExp / Cut Cross-Entropy subgraphs in the cloned 5-op SSA forward body.
 
     Both emit 100% pure 5-op SSA backward graphs with zero tie-counting passes,
-    zero redundant ``exp``/``online_lse`` recomputation, zero ``Scatter`` for
-    CCE target indexing, and zero backward reads of forward ``O(T^2)``/``O(M*V)``
-    intermediates (so ``monoid_tile.py`` fuses both forward and backward into
+    zero redundant `exp`/`online_lse` recomputation, zero `Scatter` for
+    CCE target indexing, and zero backward reads of forward `O(T^2)`/`O(M*V)`
+    intermediates (so `monoid_tile.py` fuses both forward and backward into
     zero-quadratic SRAM tiles).
     """
     fwd_target = self.fwd_body if fwd_body_target is None else fwd_body_target
@@ -11335,7 +11335,7 @@ class _VJPBuilder:
 
   def _vjp_shift_invariant_softmax(self, plan: tuple) -> None:
     """Emit pure 5-op SSA shift-invariant Softmax / Attention VJP:
-    ``D = sum(dO * O)`` (or ``sum(dP * P)``), ``dS = P * (dP - D)``."""
+    `D = sum(dO * O)` (or `sum(dP * P)`), `dS = P * (dP - D)`."""
     _ml_stmt, _p_stmt, s_val, _m_val, _l_val, p_val, o_val = plan
     g_p = self.adj.get(p_val.uid)
     if g_p is None:
@@ -11383,7 +11383,7 @@ class _VJPBuilder:
 
   def _vjp_shift_invariant_cce(self, plan: tuple) -> None:
     """Emit pure 5-op SSA shift-invariant LSE / Cut Cross-Entropy VJP:
-    ``dS[i, v] = g[i] * (select(v == tgt, ±1, 0) ∓ exp(S[i, v] - m[i]) / l[i])``."""
+    `dS[i, v] = g[i] * (select(v == tgt, ±1, 0) ∓ exp(S[i, v] - m[i]) / l[i])`."""
     (
       _m_stmt,
       out_stmt,
@@ -11830,33 +11830,33 @@ def ssa_vjp(
   name: str | None = None,
   unit_cotangent: bool = False,
 ) -> ssa.Function:
-  """Structural reverse-mode AD (VJP) directly on a 5-op :class:`~parakeet.ssa.ir.Function`
+  """Structural reverse-mode AD (VJP) directly on a 5-op `Function`
   with general size-based rematerialization (zero domain-specific matchers).
 
   Parameters
   ----------
   ssa_fn:
-    Input 5-op SSA function (direct or emitted via :class:`~parakeet.frontend.ssa_emit.DirectSSAEmitter`).
+    Input 5-op SSA function (direct or emitted via `DirectSSAEmitter`).
   wrt:
-    Parameter indices or ``ssa.Val`` parameters to differentiate with respect to.
-    Defaults to all float-typed ``ssa.Val`` parameters.
+    Parameter indices or `ssa.Val` parameters to differentiate with respect to.
+    Defaults to all float-typed `ssa.Val` parameters.
   rematerialize:
-    When ``True`` (default), runs :func:`select_rematerializable_maps` so
-    dominating pure ``ssa.Map`` tensors (e.g. ``S: (M, N)``) are rematerialized
+    When `True` (default), runs `select_rematerializable_maps` so
+    dominating pure `ssa.Map` tensors (e.g. `S: (M, N)`) are rematerialized
     in the backward pass instead of saved as residuals.
   remat_uids:
-    Optional explicit override set of ``ssa.Val.uid``s to rematerialize.
+    Optional explicit override set of `ssa.Val.uid`s to rematerialize.
   return_primals:
-    When ``True`` (default), returns ``[*primal_results, *grad_results]``;
-    when ``False``, returns only ``[*grad_results]`` (pruning dead forward ops).
+    When `True` (default), returns `[*primal_results, *grad_results]`;
+    when `False`, returns only `[*grad_results]` (pruning dead forward ops).
   name:
-    Optional name for the returned VJP ``ssa.Function``.
+    Optional name for the returned VJP `ssa.Function`.
 
   Returns
   -------
   ssa.Function
-    Function with parameters ``[*primal_params, *cotangent_params]`` returning
-    ``[*primal_results, *grad_results]`` (or ``[*grad_results]``).
+    Function with parameters `[*primal_params, *cotangent_params]` returning
+    `[*primal_results, *grad_results]` (or `[*grad_results]`).
   """
   fn = _normalize_ssa_for_ad(ssa_fn)
   wrt_indices = _resolve_wrt(fn, wrt)
@@ -11884,25 +11884,25 @@ def ssa_hvp(
   name: str | None = None,
 ) -> ssa.Function:
   """Higher-order Hessian-vector product via forward-over-reverse composition
-  (``ssa_jvp(ssa_vjp(ssa_fn, return_primals=False), wrt=wrt)``).
+  (`ssa_jvp(ssa_vjp(ssa_fn, return_primals=False), wrt=wrt)`).
 
   Parameters
   ----------
   ssa_fn:
     Input 5-op SSA function.
   wrt:
-    Parameter indices or ``ssa.Val`` parameters to differentiate twice with respect to.
-    Defaults to all float-typed ``ssa.Val`` parameters.
+    Parameter indices or `ssa.Val` parameters to differentiate twice with respect to.
+    Defaults to all float-typed `ssa.Val` parameters.
   rematerialize:
-    Whether to apply general rematerialization in the inner ``ssa_vjp``.
+    Whether to apply general rematerialization in the inner `ssa_vjp`.
   name:
-    Optional name for the returned HVP ``ssa.Function``.
+    Optional name for the returned HVP `ssa.Function`.
 
   Returns
   -------
   ssa.Function
-    Function with parameters ``[*primal_params, *cotangent_params, *tangent_params]``
-    returning ``[*grads, *hvps]`` (for scalar ``f(x)``, pass ``cot = 1.0``).
+    Function with parameters `[*primal_params, *cotangent_params, *tangent_params]`
+    returning `[*grads, *hvps]` (for scalar `f(x)`, pass `cot = 1.0`).
   """
   fn = _normalize_ssa_for_ad(ssa_fn)
   wrt_indices = _resolve_wrt(fn, wrt)

@@ -1,19 +1,19 @@
 """Target-aware execution scheduling pass (Issue #155).
 
-Decouples *dependence semantics* (``ordered``, associative ``Fold.op``,
-``IndexScatter`` associative updates) from *hardware execution schedules*
-(:class:`~parakeet.syntax.ir.OpSchedule` and
-:class:`~parakeet.syntax.ir.AxisBinding`).
+Decouples *dependence semantics* (`ordered`, associative `Fold.op`,
+`IndexScatter` associative updates) from *hardware execution schedules*
+(`OpSchedule` and
+`AxisBinding`).
 
-Semantic frontend and middle-end passes (elaboration, autodiff, ``loop_lift``,
-``fusion``, ``pairwise_fold``, ``monoid_tile``, ``tiling``) rewrite operator
+Semantic frontend and middle-end passes (elaboration, autodiff, `loop_lift`,
+`fusion`, `pairwise_fold`, `monoid_tile`, `tiling`) rewrite operator
 trees without committing to flat parallelization flags.  Right before lowering,
-:func:`schedule_ops` walks the function once with :class:`IndexFacts` and
-:class:`TargetProfile`, binding every operator to a validated, conflict-free
-:class:`OpSchedule` covering:
+`schedule_ops` walks the function once with `IndexFacts` and
+`TargetProfile`, binding every operator to a validated, conflict-free
+`OpSchedule` covering:
 
-- CPU hierarchy: ``THREAD_POOL``, ``CACHE_TILE``, ``SIMD``, ``SERIAL``
-- GPU hierarchy: ``GPU_GRID``, ``GPU_SHARED``, ``GPU_WARP``, ``GPU_LANE``, ``GPU_REG``
+- CPU hierarchy: `THREAD_POOL`, `CACHE_TILE`, `SIMD`, `SERIAL`
+- GPU hierarchy: `GPU_GRID`, `GPU_SHARED`, `GPU_WARP`, `GPU_LANE`, `GPU_REG`
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ SCHEDULABLE_OPERATORS = (
 
 
 def _simd_reduce_op(f: ir.Fold) -> str | None:
-  """Return the SIMD-vectorizable associative primitive op for ``f``, or ``None``."""
+  """Return the SIMD-vectorizable associative primitive op for `f`, or `None`."""
   if f.carries:
     return None
   if not f.combine:
@@ -59,7 +59,7 @@ def _const_int(
   *,
   mutable_uids: frozenset[int] = frozenset(),
 ) -> int | None:
-  """Return statically sound integer constant value of ``e`` without chasing mutable vars."""
+  """Return statically sound integer constant value of `e` without chasing mutable vars."""
   if depth > 8:
     return None
   if isinstance(e, ir.Const) and isinstance(e.value, (int, bool)):
@@ -150,7 +150,7 @@ def _expr_upper_bound(
   mutable_uids: frozenset[int] = frozenset(),
   in_def: bool = False,
 ) -> int | None:
-  """Return a statically sound constant upper bound on integer expression ``e``."""
+  """Return a statically sound constant upper bound on integer expression `e`."""
   if depth > 8:
     return None
   c = _const_int(e, facts, mutable_uids=mutable_uids)
@@ -205,8 +205,8 @@ def _shape_upper_bound(
   *,
   mutable_uids: frozenset[int] = frozenset(),
 ) -> int | None:
-  """Return a static compile-time upper bound on ``prod(shape)`` from constants,
-  pure single-assignment integer definitions, and dominating ``Check`` / ``If``
+  """Return a static compile-time upper bound on `prod(shape)` from constants,
+  pure single-assignment integer definitions, and dominating `Check` / `If`
   guards (without adding demand-driven shape specialization guards)."""
   total = 1
   for d in shape:
@@ -226,7 +226,7 @@ def _record_cond_upper(
   *,
   mutable_uids: frozenset[int] = frozenset(),
 ) -> None:
-  """Record constant upper bounds ``v <= c`` implied by a true boolean ``cond``."""
+  """Record constant upper bounds `v <= c` implied by a true boolean `cond`."""
   if isinstance(cond, ir.Prim):
     if cond.op == "and" and len(cond.args) == 2:
       _record_cond_upper(cond.args[0], facts, upper, mutable_uids=mutable_uids)
@@ -254,7 +254,7 @@ def _positivity_guard_var(
   *,
   mutable_uids: frozenset[int] = frozenset(),
 ) -> ir.Var | None:
-  """If ``cond`` is equivalent to ``v > 0`` (or ``v >= 1``), return ``v``."""
+  """If `cond` is equivalent to `v > 0` (or `v >= 1`), return `v`."""
   if not (isinstance(cond, ir.Prim) and len(cond.args) == 2):
     return None
   lhs, rhs = cond.args
@@ -276,9 +276,9 @@ def _record_if_check_upper(
   *,
   mutable_uids: frozenset[int] = frozenset(),
 ) -> None:
-  """If ``s`` is ``if (v > 0): ... check (v <= C) ...`` with empty ``orelse`` and
-  ``C >= 0`` and ``v`` is never mutated anywhere inside ``s.then``, then
-  ``v <= C`` holds unconditionally after ``s``."""
+  """If `s` is `if (v > 0): ... check (v <= C) ...` with empty `orelse` and
+  `C >= 0` and `v` is never mutated anywhere inside `s.then`, then
+  `v <= C` holds unconditionally after `s`."""
   if s.orelse:
     return
   v = _positivity_guard_var(s.cond, facts, mutable_uids=mutable_uids)
@@ -841,7 +841,7 @@ def _schedule_block(
 
 
 def schedule_ops(fn: ir.Function, options=None, target=None, ctx=None) -> None:
-  """Attach a target-aware :class:`OpSchedule` to every operator in ``fn``."""
+  """Attach a target-aware `OpSchedule` to every operator in `fn`."""
   from .analysis_context import current_analysis_context
 
   if ctx is None:

@@ -1,27 +1,27 @@
-"""Verified ``KernelIR`` GPU SRAM-tiled lowerer for :class:`~parakeet.syntax.ir.MonoidalTilePlan`.
+"""Verified `KernelIR` GPU SRAM-tiled lowerer for `MonoidalTilePlan`.
 
 Lowers all four Law 1 / Law 2 / Law 5 rescaled-monoid plans onto statically
-verified :class:`~parakeet.backends.kernel_ir.KernelFn` contracts (via
-:func:`~parakeet.backends.kernel_verify.verify_kernel_ir`):
+verified `KernelFn` contracts (via
+`verify_kernel_ir`):
 
-* ``"flash_monoid"``: 1-pass FlashAttention / pairwise kernel smoothing with
-  online ``(m, l, O)`` monoid, Law 5 tile-interval / boolean-ballot mask
-  pruning, direct 128B-swizzled Hopper ``wgmma`` & Blackwell ``tcgen05`` +
-  2-stage TMEM staging (zero per-step ``cm_*`` scratch copies), and SM90+/SM100+
+* `"flash_monoid"`: 1-pass FlashAttention / pairwise kernel smoothing with
+  online `(m, l, O)` monoid, Law 5 tile-interval / boolean-ballot mask
+  pruning, direct 128B-swizzled Hopper `wgmma` & Blackwell `tcgen05` +
+  2-stage TMEM staging (zero per-step `cm_*` scratch copies), and SM90+/SM100+
   warp-specialized TMA KV-streaming with verified non-cluster fallback.
-* ``"flash_monoid_bwd"``: ``D_i``-recomputed FlashAttention backward (outer KV
-  tiles keep ``dK`` and ``dV`` atomic-free in registers; ``dQ`` uses
-  ``atomicAdd``) with Law 5 tile pruning.
-* ``"monoid_lse"``: 1-pass Cut Cross-Entropy / pairwise LogSumExp forward with
-  online ``(m, l)`` monoid, optional target gather, and multi-stage ``cp.async``
-  / WS-TMA streaming (zero ``M x V`` HBM).
-* ``"cce_bwd"``: SRAM-recomputed Cut Cross-Entropy backward (outer vocab tiles
-  keep ``dW`` atomic-free in registers; ``dH`` uses ``atomicAdd``).
+* `"flash_monoid_bwd"`: `D_i`-recomputed FlashAttention backward (outer KV
+  tiles keep `dK` and `dV` atomic-free in registers; `dQ` uses
+  `atomicAdd`) with Law 5 tile pruning.
+* `"monoid_lse"`: 1-pass Cut Cross-Entropy / pairwise LogSumExp forward with
+  online `(m, l)` monoid, optional target gather, and multi-stage `cp.async`
+  / WS-TMA streaming (zero `M x V` HBM).
+* `"cce_bwd"`: SRAM-recomputed Cut Cross-Entropy backward (outer vocab tiles
+  keep `dW` atomic-free in registers; `dH` uses `atomicAdd`).
 
-All generated kernels attach a verified ``extra["kernel_fn"]`` (including
-recursively verified ``fallback_variant`` when clustered/WS-TMA) alongside
-``extra["tiled"]`` metadata compatible with ``CudaDevice`` / ``NativeCudaRuntime``
-and ``MetalDevice``.
+All generated kernels attach a verified `extra["kernel_fn"]` (including
+recursively verified `fallback_variant` when clustered/WS-TMA) alongside
+`extra["tiled"]` metadata compatible with `CudaDevice` / `NativeCudaRuntime`
+and `MetalDevice`.
 """
 
 from __future__ import annotations
@@ -114,7 +114,7 @@ def _verify_monoidal_kernel_fn(
   *,
   fallback_fn: KernelFn | None = None,
 ) -> KernelFn:
-  """Construct and statically verify the typed :class:`KernelFn` for a monoidal GPU kernel."""
+  """Construct and statically verify the typed `KernelFn` for a monoidal GPU kernel."""
   tm = kp.extra["tiled"]
   threads = int(tm.get("threads", MONOID_THREADS))
   bk = max(1, int(tm.get("bk", MONOID_BK)))
@@ -404,7 +404,7 @@ def _attach_monoidal_fallback(
   *,
   default_bk: int,
 ) -> KernelPlan:
-  """Verify ``fb_kp``, attach ``non_cluster_fallback``, and verify ``primary_kp`` recursively."""
+  """Verify `fb_kp`, attach `non_cluster_fallback`, and verify `primary_kp` recursively."""
   fb_fn = fb_kp.extra.get("kernel_fn")
   if fb_fn is None:
     fb_fn = _verify_monoidal_kernel_fn(plan, fb_kp, profile)
@@ -424,8 +424,8 @@ def _attach_monoidal_fallback(
 
 
 def _emit_flash_store_p_swiz128_helper() -> str:
-  """Emit inline CUDA helper storing softmax ``P`` fragments directly into 2-slab 128B-swizzled SMEM
-  with hardware RTNE TF32 pre-rounding (zero intermediate unswizzled buffer or ``cm_p`` copy)."""
+  """Emit inline CUDA helper storing softmax `P` fragments directly into 2-slab 128B-swizzled SMEM
+  with hardware RTNE TF32 pre-rounding (zero intermediate unswizzled buffer or `cm_p` copy)."""
   return """__device__ __forceinline__ void parakeet_flash_store_p_swiz128(
     float* sh_p,
     const float s_frag[4][8],
@@ -460,10 +460,10 @@ def emit_wgmma_monoidal_qk_pv_helpers(
   qk_n: int = 64,
   pv_n: int = 64,
 ) -> str:
-  """Build direct-staged Hopper SM90a ``wgmma`` device helpers for FlashAttention ``Q @ K^T`` and ``P @ V``.
+  """Build direct-staged Hopper SM90a `wgmma` device helpers for FlashAttention `Q @ K^T` and `P @ V`.
 
-  Reads 1024B-aligned 2-slab 128B-swizzled SMEM tiles directly (zero ``cm_q`` / ``cm_k`` /
-  ``cm_p`` / ``cm_vt`` per-step scratch SMEM copies and zero inner ``__syncthreads()``).
+  Reads 1024B-aligned 2-slab 128B-swizzled SMEM tiles directly (zero `cm_q` / `cm_k` /
+  `cm_p` / `cm_vt` per-step scratch SMEM copies and zero inner `__syncthreads()`).
   """
   if mma_dtype != "float32":
     raise ValueError(f"wgmma monoidal QK/PV helpers only support mma_dtype='float32' (TF32), got {mma_dtype!r}")
@@ -617,11 +617,11 @@ def emit_tcgen05_monoidal_qk_pv_helpers(
   qk_n: int = 64,
   pv_n: int = 64,
 ) -> str:
-  """Build direct-staged Blackwell SM100a ``tcgen05`` + 2-stage TMEM helpers for FlashAttention.
+  """Build direct-staged Blackwell SM100a `tcgen05` + 2-stage TMEM helpers for FlashAttention.
 
-  Eliminates all per-step ``cm_q`` / ``cm_k`` / ``cm_p`` / ``cm_vt`` scratch SMEM copies and
-  per-step ``step_mbar`` init/inval/wait stalls: issues all 128B-swizzled subtiles in one
-  async ``tcgen05.mma`` burst directly into dedicated QK (slot 0) and PV (slot 1) TMEM buffers.
+  Eliminates all per-step `cm_q` / `cm_k` / `cm_p` / `cm_vt` scratch SMEM copies and
+  per-step `step_mbar` init/inval/wait stalls: issues all 128B-swizzled subtiles in one
+  async `tcgen05.mma` burst directly into dedicated QK (slot 0) and PV (slot 1) TMEM buffers.
   """
   if mma_dtype != "float32":
     raise ValueError(f"tcgen05 monoidal QK/PV helpers only support mma_dtype='float32' (TF32), got {mma_dtype!r}")
@@ -839,8 +839,8 @@ def _emit_decl_locals(em: CFamilyEmitter, stmts: list[ir.Stmt], skip_uids: set[i
 
 
 def _stage_prefers_dim0_fast(st: TileStage) -> bool:
-  """True when staging ``st`` loads memory with unit stride along dim 0 rather
-  than dim 1 (e.g., C-contiguous ``W[k, j]`` where ``index = (j, k)``)."""
+  """True when staging `st` loads memory with unit stride along dim 0 rather
+  than dim 1 (e.g., C-contiguous `W[k, j]` where `index = (j, k)`)."""
   if len(st.index) != 2:
     return False
   idx0_uid = st.index[0].uid
@@ -896,7 +896,7 @@ def _emit_stage_load_2d(
   pad: str,
   zero_lit: str,
 ) -> None:
-  """Cooperatively load a ``r_size x c_size`` tile of ``st`` into ``sh_name[r * c_stride + c]``."""
+  """Cooperatively load a `r_size x c_size` tile of `st` into `sh_name[r * c_stride + c]`."""
   r_shift = r_size.bit_length() - 1
   c_shift = c_size.bit_length() - 1
   d0_fast = _stage_prefers_dim0_fast(st)
@@ -927,7 +927,7 @@ def _prepare_kernel_args(
   em: CFamilyEmitter,
   max_buffers: int | None,
 ) -> tuple[list[Var], list[Var]]:
-  """Split ``free`` into ``(scalars, bufs)``, validate backend buffer limits and types,
+  """Split `free` into `(scalars, bufs)`, validate backend buffer limits and types,
   and sort Metal struct scalars by descending alignment."""
   is_cuda = target == "cuda"
   scalars = [v for v in free if not isinstance(v.type, BufType)]
@@ -952,7 +952,7 @@ def _emit_inline_stage_args(
   *,
   declare_target: bool = True,
 ) -> None:
-  """Evaluate an N-argument ``TileStage`` inline at ``arg_exprs`` into ``target_var``."""
+  """Evaluate an N-argument `TileStage` inline at `arg_exprs` into `target_var`."""
   if declare_target:
     lines.append(f"{pad}{ct} {target_var};")
   lines.append(f"{pad}{{")
@@ -975,7 +975,7 @@ def _emit_inline_stage_2d(
   lines: list[str],
   pad: str,
 ) -> None:
-  """Evaluate 2D ``TileStage`` ``st`` inline at ``(r_expr, c_expr)`` into ``target_var``."""
+  """Evaluate 2D `TileStage` `st` inline at `(r_expr, c_expr)` into `target_var`."""
   _emit_inline_stage_args(em, st, (r_expr, c_expr), target_var, ct, lines, pad)
 
 
@@ -1072,7 +1072,7 @@ def _emit_batch_unravel(
   idx_t: str,
   lines: list[str],
 ) -> None:
-  """Unravel ``parakeet_blk`` into ``plan.batch_index`` and ``parakeet_blk_r`` (tile index along ``row_dim_var``)."""
+  """Unravel `parakeet_blk` into `plan.batch_index` and `parakeet_blk_r` (tile index along `row_dim_var`)."""
   lines.append(f"  const {idx_t} parakeet_nb_r = ({row_dim_var} + {bm - 1}) / {bm};")
   lines.append(f"  const {idx_t} parakeet_blk_r = parakeet_blk % parakeet_nb_r;")
   if plan.batch_shape:
@@ -1137,7 +1137,7 @@ def _make_monoidal_kernel_plan(
   threads: int = MONOID_THREADS,
   extra_tiled: dict | None = None,
 ) -> KernelPlan:
-  """Package generated GPU source and grid metadata into a :class:`KernelPlan`."""
+  """Package generated GPU source and grid metadata into a `KernelPlan`."""
   written = {b.uid for b in out_bufs.values()}
   grid_shape = [*batch_shape, row_dim, ir.Const(1, ops.I)]
   shape_meta = [("c", int(d.value)) if isinstance(d, ir.Const) else ("v", d.name) for d in grid_shape]
@@ -1172,8 +1172,8 @@ def _emit_mask_cls_lookup(
   lines: list[str],
   pad: str = "    ",
 ) -> None:
-  """Combine 32x32 2-bit bitwise-OR monoid mask-tile classes into ``parakeet_mcls``
-  for tile ``[parakeet_i0, parakeet_i0+bm) x [parakeet_j0, parakeet_j0+bn)``.
+  """Combine 32x32 2-bit bitwise-OR monoid mask-tile classes into `parakeet_mcls`
+  for tile `[parakeet_i0, parakeet_i0+bm) x [parakeet_j0, parakeet_j0+bn)`.
   Bit 0 = has_true, bit 1 = has_false: (mcls & 1)==0 -> all-false, (mcls & 2)==0 -> all-true."""
   cls_buf = plan.aux_exprs["mask_tile_cls_buf"]
   ntm_e = plan.aux_exprs["mask_tile_cls_ntm"]
@@ -1317,7 +1317,7 @@ def _emit_score_inner_step(
   lines: list[str],
   pad: str,
 ) -> None:
-  """Emit one K-step accumulation into ``parakeet_dot`` from ``parakeet_sh_a`` and ``parakeet_sh_b``."""
+  """Emit one K-step accumulation into `parakeet_dot` from `parakeet_sh_a` and `parakeet_sh_b`."""
   if plan.score_op == "sqdist":
     lines.append(
       f"{pad}{ct} parakeet_df = parakeet_sh_a[parakeet_r * {stride} + parakeet_kk] - parakeet_sh_b[parakeet_jc * {stride} + parakeet_kk];"
@@ -1371,12 +1371,12 @@ def _emit_score_tile_eval(
   has_hoisted_q: bool,
   lines: list[str],
 ) -> None:
-  """Compute the ``32 x 32`` tile scores into each thread's 8-element ``parakeet_s_acc`` array.
+  """Compute the `32 x 32` tile scores into each thread's 8-element `parakeet_s_acc` array.
 
   Supports:
-  * Factored SMEM-tiled contractions (``"dot"``, ``"sqdist"``, and general
-    ``"score_elem"`` with ``add``/``max``/``min``/``mul`` feature reductions).
-  * Arbitrary unfactored pairwise score stages (``stages["score"]``).
+  * Factored SMEM-tiled contractions (`"dot"`, `"sqdist"`, and general
+    `"score_elem"` with `add`/`max`/`min`/`mul` feature reductions).
+  * Arbitrary unfactored pairwise score stages (`stages["score"]`).
   """
   init_e = plan.aux_exprs.get("score_reduce_init")
   acc_init = f"({ct})({em.expr(init_e)})" if init_e is not None else zero_lit
@@ -1515,7 +1515,7 @@ def _emit_score_post_and_mask(
   lines: list[str],
   pad: str,
 ) -> None:
-  """Apply ``score_scale``, ``score_post``, IPA 3D distance bias, additive ``bias``, and masks to ``parakeet_sv``."""
+  """Apply `score_scale`, `score_post`, IPA 3D distance bias, additive `bias`, and masks to `parakeet_sv`."""
   if plan.score_scale is not None:
     lines.append(f"{pad}parakeet_sv *= parakeet_scale;")
   if "score_post" in plan.stages:
@@ -1576,9 +1576,9 @@ def _emit_online_row_monoid_update(
   store_p_to_sh_s: bool,
   emit_alpha: bool,
 ) -> None:
-  """Reduce the 4-lane/row local max into ``parakeet_sh_m``, update ``parakeet_sh_l``
-  (optionally weighted via ``stages["weight"]``), and optionally materialize ``P_tile``
-  and ``parakeet_sh_alpha`` for ``O = alpha * O + P_tile @ V_tile``."""
+  """Reduce the 4-lane/row local max into `parakeet_sh_m`, update `parakeet_sh_l`
+  (optionally weighted via `stages["weight"]`), and optionally materialize `P_tile`
+  and `parakeet_sh_alpha` for `O = alpha * O + P_tile @ V_tile`."""
   lines.append("    parakeet_sh_red[parakeet_r * 4 + parakeet_t] = parakeet_lmax;")
   lines.append(f"    {barrier}")
   lines.append("    if (parakeet_t == 0 && parakeet_gi < parakeet_M) {")
@@ -1650,10 +1650,10 @@ def _plan_tma_cluster_for_monoidal(
   threads: int,
   stage_checks: list[tuple[TileStage, tuple[Var, list[ir.Stmt], ir.Expr] | None, int, int, int]],
 ) -> tuple[ClusterPlan, WarpRolePlan, bool] | None:
-  """Derive ``(ClusterPlan, WarpRolePlan, uses_tma)`` for SM90+/SM100+ monoidal GPU kernels.
+  """Derive `(ClusterPlan, WarpRolePlan, uses_tma)` for SM90+/SM100+ monoidal GPU kernels.
 
-  Returns ``None`` on pre-Hopper / Metal / CPU targets so SM80 behavior is
-  untouched. On TMA targets, clusters query CTAs along M (``(2, 1)``) so K/V or
+  Returns `None` on pre-Hopper / Metal / CPU targets so SM80 behavior is
+  untouched. On TMA targets, clusters query CTAs along M (`(2, 1)`) so K/V or
   vocab W tiles are TMA-multicast across paired query blocks, falling back
   cleanly when any stage has a fused prologue.
   """
@@ -1700,10 +1700,10 @@ def _emit_flash_ws_tma_kv_kernel(
 ) -> KernelPlan | None:
   """Emit an SM90+/SM100+ warp-specialized TMA KV-streaming FlashAttention kernel.
 
-  Supports full arbitrary ``K`` and ``D`` without truncation: the leading
-  ``bk_tma`` columns of ``K`` and ``bd_tma`` columns of ``V`` stream through
-  TMA shared memory across all ``j0`` tiles, while any dynamic tail ``k >= bk_tma``
-  or ``d >= bd_tma`` is evaluated accurately inline so outputs are never truncated.
+  Supports full arbitrary `K` and `D` without truncation: the leading
+  `bk_tma` columns of `K` and `bd_tma` columns of `V` stream through
+  TMA shared memory across all `j0` tiles, while any dynamic tail `k >= bk_tma`
+  or `d >= bd_tma` is evaluated accurately inline so outputs are never truncated.
   """
   if (
     plan.elt != Float32
@@ -2014,9 +2014,9 @@ def _generate_flash_monoid(
 ) -> KernelPlan:
   """Generate 1-pass SRAM-tiled FlashAttention / pairwise kernel smoothing GPU kernel.
 
-  Supports plain ``"dot"`` and ``"sqdist"`` contractions as well as general
-  user-defined pairwise scores (``stages["score_elem"]``, ``stages["score_post"]``,
-  ``stages["score"]``) and direct weight contractions (``aux_exprs["direct_weight"]``).
+  Supports plain `"dot"` and `"sqdist"` contractions as well as general
+  user-defined pairwise scores (`stages["score_elem"]`, `stages["score_post"]`,
+  `stages["score"]`) and direct weight contractions (`aux_exprs["direct_weight"]`).
   """
   is_cuda = target == "cuda"
   elt = plan.elt
@@ -2420,8 +2420,8 @@ def _emit_flash_bwd_out_layout(
   idx_t: str,
   lines: list[str],
 ):
-  """Emit optional strided output base/stride locals for ``dq``/``dk``/``dv`` and return
-  ``(idx_fn(row_c, col_c), store_op)`` where ``store_op`` is ``'+='`` or ``'='``."""
+  """Emit optional strided output base/stride locals for `dq`/`dk`/`dv` and return
+  `(idx_fn(row_c, col_c), store_op)` where `store_op` is `'+='` or `'='`."""
   aux = plan.aux_exprs
   if f"{kind}_out_rs" not in aux:
     return (
@@ -3328,10 +3328,10 @@ def _generate_monoid_lse(
 ) -> KernelPlan:
   """Generate 1-pass Cut Cross-Entropy / pairwise LogSumExp forward GPU kernel.
 
-  Supports plain ``"dot"`` and ``"sqdist"`` contractions as well as general
-  user-defined pairwise scores (``stages["score_elem"]``, ``stages["score_post"]``,
-  ``stages["score"]``), weighted LSE (``stages["weight"]``), target gather,
-  and fused ``row_sum`` outputs.
+  Supports plain `"dot"` and `"sqdist"` contractions as well as general
+  user-defined pairwise scores (`stages["score_elem"]`, `stages["score_post"]`,
+  `stages["score"]`), weighted LSE (`stages["weight"]`), target gather,
+  and fused `row_sum` outputs.
   """
   is_cuda = target == "cuda"
   elt = plan.elt
@@ -3858,8 +3858,8 @@ def _generate_cce_bwd(
 
 
 def _use_monoidal_matrix_unit(plan: MonoidalTilePlan, target: str, profile: TargetProfile | None) -> bool:
-  """True when ``plan`` can use hardware matrix units (Metal ``32x32x32``
-  ``simdgroup_matrix`` or CUDA ``64x32x32`` / ``64x64`` Tensor Cores)."""
+  """True when `plan` can use hardware matrix units (Metal `32x32x32`
+  `simdgroup_matrix` or CUDA `64x32x32` / `64x64` Tensor Cores)."""
   if profile is None or (profile.matrix_unit is None and not profile.matrix_units):
     return False
   if plan.elt != Float32 or plan.score_op != "dot":
@@ -3883,7 +3883,7 @@ def _derive_mm_law5_guards(
   bm: int = MM_BM,
   bn: int = MM_BN,
 ) -> tuple[ir.Expr | None, ir.Expr | None, tuple[Var, Var] | None]:
-  """Re-derive Law 5 tile-interval guards for ``(bm, bn)`` from ``plan.mask_cond``."""
+  """Re-derive Law 5 tile-interval guards for `(bm, bn)` from `plan.mask_cond`."""
   if plan.mask_cond is None or plan.mask_index_vars is None:
     return None, None, None
   mi_v, mj_v = plan.mask_index_vars
@@ -3927,16 +3927,16 @@ def _emit_mm_stage_load_2d(
   swiz128: bool = False,
   round_tf32: bool = False,
 ) -> None:
-  """Cooperatively load ``r_size x c_size`` tile of ``st`` into shared memory
-  (optionally transposed as ``sh[c * out_stride + r]``). Uses 128-bit ``float4``
-  or ``cp.async.cg`` DMA loads on CUDA whenever the stage is row-major contiguous.
-  When ``to_tf32=True`` (CUDA only), converts each float to TF32 bits in-flight before
-  storing into shared memory so inner MMA loops need zero ``cvt.rna.tf32.f32``.
-  When ``swizzle_v=True`` (CUDA only), applies ``parakeet_lc ^ ((parakeet_lr & 3) << 3)``
-  via :data:`_FLASH_V_SWIZZLE` for bank-conflict-free transposed V reads.
-  When ``swiz128=True`` (CUDA SM90a/SM100a direct FlashAttention-4 staging), loads
-  directly into 1024B-aligned 2-slab 128B-swizzled ``64x32`` SMEM (optionally
-  transposed for ``V^T``) with optional hardware RTNE ``parakeet_round_tf32_f32``."""
+  """Cooperatively load `r_size x c_size` tile of `st` into shared memory
+  (optionally transposed as `sh[c * out_stride + r]`). Uses 128-bit `float4`
+  or `cp.async.cg` DMA loads on CUDA whenever the stage is row-major contiguous.
+  When `to_tf32=True` (CUDA only), converts each float to TF32 bits in-flight before
+  storing into shared memory so inner MMA loops need zero `cvt.rna.tf32.f32`.
+  When `swizzle_v=True` (CUDA only), applies `parakeet_lc ^ ((parakeet_lr & 3) << 3)`
+  via `_FLASH_V_SWIZZLE` for bank-conflict-free transposed V reads.
+  When `swiz128=True` (CUDA SM90a/SM100a direct FlashAttention-4 staging), loads
+  directly into 1024B-aligned 2-slab 128B-swizzled `64x32` SMEM (optionally
+  transposed for `V^T`) with optional hardware RTNE `parakeet_round_tf32_f32`."""
   if is_cuda and swiz128:
     assert c_size in (32, 64) and r_size == 64
     unit = _extract_unit_stride_load(st, st.index[1])
@@ -4264,7 +4264,7 @@ def _generate_flash_monoid_matrix_unit(
   allow_persistent: bool = True,
 ) -> KernelPlan:
   """Generate low-register, hoisted-Q hardware matrix-unit FlashAttention kernel
-  (Metal ``32x32`` ``simdgroup_matrix`` / CUDA ``64x64`` dynamic-SMEM ``mma.sync`` TF32)."""
+  (Metal `32x32` `simdgroup_matrix` / CUDA `64x64` dynamic-SMEM `mma.sync` TF32)."""
   is_cuda = target == "cuda"
   use_bn64 = is_cuda and max_shared_mem_bytes >= 76 * 1024
   modern_kind = (
@@ -5776,7 +5776,7 @@ def _generate_monoid_lse_matrix_unit(
   warp_specialized: bool = False,
 ) -> KernelPlan:
   """Generate low-register hardware matrix-unit Cut Cross-Entropy / LogSumExp kernel
-  (Metal ``32x32x32`` ``simdgroup_matrix`` / CUDA ``64x128x32`` XOR-swizzled register-direct TF32 MMA)."""
+  (Metal `32x32x32` `simdgroup_matrix` / CUDA `64x128x32` XOR-swizzled register-direct TF32 MMA)."""
   is_cuda = target == "cuda"
   if is_cuda:
     # CUDA 64x128x{32,16} (4x2 warp grid, 8 warps = 256 threads, 4x 16x16 MMA/warp)
@@ -6775,13 +6775,13 @@ def _generate_flash_monoid_bwd_matrix_unit(
   max_buffers: int | None,
   profile: TargetProfile | None = None,
 ) -> KernelPlan:
-  """Generate CUDA TF32 ``mma.sync`` FlashAttention backward kernel (bn=64, bm=32, 4 warps).
+  """Generate CUDA TF32 `mma.sync` FlashAttention backward kernel (bn=64, bm=32, 4 warps).
 
-  Computes all five tile GEMMs (``S = K Q^T``, ``dP = V dO^T``, ``dV += P dO``,
-  ``dK += dS Q``, ``dQ += dS^T K``) on Tensor Cores. Each of the 4 warps owns
-  a 16x32 stripe of ``P`` and ``dS`` in 16 registers (avoiding spills) and feeds
-  ``dV`` and ``dK`` directly via warp shuffles (zero ``sh_p`` SMEM), aliasing
-  ``sh_ds`` onto dead ``sh_do`` for ``dQ += dS^T K`` (52.2 KiB dynamic SMEM ->
+  Computes all five tile GEMMs (`S = K Q^T`, `dP = V dO^T`, `dV += P dO`,
+  `dK += dS Q`, `dQ += dS^T K`) on Tensor Cores. Each of the 4 warps owns
+  a 16x32 stripe of `P` and `dS` in 16 registers (avoiding spills) and feeds
+  `dV` and `dK` directly via warp shuffles (zero `sh_p` SMEM), aliasing
+  `sh_ds` onto dead `sh_do` for `dQ += dS^T K` (52.2 KiB dynamic SMEM ->
   3 blocks/SM on A100 while still cutting Q/dO loads and dQ atomics by 2x).
   """
   bm, bn, threads = 32, 64, 128
@@ -7721,7 +7721,7 @@ def _generate_cce_bwd_matrix_unit(
   max_buffers: int | None,
   profile: TargetProfile | None = None,
 ) -> KernelPlan:
-  """Generate CUDA TF32 ``mma.sync`` Cut Cross-Entropy backward kernel (32x32, 4 warps)."""
+  """Generate CUDA TF32 `mma.sync` Cut Cross-Entropy backward kernel (32x32, 4 warps)."""
   bm, bn, bk, threads = 32, 32, 32, 128
   cce_m_chunk = 128
   k_stride = bk + 4  # 16-byte aligned for float4 coalesced loads
@@ -8099,7 +8099,7 @@ def generate_monoidal_gpu_kernel(
   warp_specialized: bool = False,
   allow_modern_mma: bool | None = None,
 ) -> KernelPlan | None:
-  """Generate a statically verified cooperative SRAM-tiled CUDA or Metal kernel for ``loop.monoidal_tile``."""
+  """Generate a statically verified cooperative SRAM-tiled CUDA or Metal kernel for `loop.monoidal_tile`."""
   plan = loop.monoidal_tile
   if plan is None:
     return None

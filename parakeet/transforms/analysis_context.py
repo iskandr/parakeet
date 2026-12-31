@@ -1,24 +1,24 @@
-"""Shared incremental :class:`AnalysisContext` and mandatory incremental-vs-fresh verifier.
+"""Shared incremental `AnalysisContext` and mandatory incremental-vs-fresh verifier.
 
 Maintains lazily-computed, incrementally updated middle-end analyses for a
-single :class:`~parakeet.syntax.ir.Function` across optimization passes:
+single `Function` across optimization passes:
 
-* :class:`DefUseInfo` — variable/buffer defs, uses, exact reference counts, and
+* `DefUseInfo` — variable/buffer defs, uses, exact reference counts, and
   per-statement indexing for O(|stmt|) single-statement expression updates.
-* :class:`~parakeet.transforms.analysis.IndexFacts` — scoped affine equalities,
+* `IndexFacts` — scoped affine equalities,
   bounds, and shape-lattice divisibility facts (copy-on-write forkable).
-* :class:`~parakeet.transforms.analysis.BufferInfo` — local allocations, root
+* `BufferInfo` — local allocations, root
   aliases, escapes, store counts, and reader counts.
-* ``algebraic_laws`` — structural cache mapping alpha-canonical combiner IR keys
-  to proven :class:`~parakeet.transforms.algebraic_properties.CoupledGroupLaw`
-  tuples (survives block/statement edits and ``invalidate_all()``).
-* :class:`~parakeet.transforms.algebraic_graph.AlgebraicGraph` — lifted operator
+* `algebraic_laws` — structural cache mapping alpha-canonical combiner IR keys
+  to proven `CoupledGroupLaw`
+  tuples (survives block/statement edits and `invalidate_all()`).
+* `AlgebraicGraph` — lifted operator
   DAG with connected-component dirty tracking.
 
-When ``options.verify=True`` or ``PARAKEET_VERIFY_ANALYSIS=1``,
-:meth:`AnalysisContext.verify_against_fresh` recomputes every currently
-populated clean cache from scratch via :meth:`AnalysisContext.fresh` and raises
-:class:`~parakeet.errors.InternalError` with a diagnostic diff on any
+When `options.verify=True` or `PARAKEET_VERIFY_ANALYSIS=1`,
+`AnalysisContext.verify_against_fresh` recomputes every currently
+populated clean cache from scratch via `AnalysisContext.fresh` and raises
+`InternalError` with a diagnostic diff on any
 divergence.
 """
 
@@ -65,7 +65,7 @@ _ACTIVE_CONTEXT: contextvars.ContextVar[AnalysisContext | None] = contextvars.Co
 
 
 def current_analysis_context() -> AnalysisContext | None:
-  """Return the currently active :class:`AnalysisContext`, if any."""
+  """Return the currently active `AnalysisContext`, if any."""
   return _ACTIVE_CONTEXT.get()
 
 
@@ -122,7 +122,7 @@ def _stmt_direct_uses(s: ir.Stmt) -> dict[int, int]:
 
 
 def _stmt_buffer_readers(s: ir.Stmt) -> dict[int, int]:
-  """Variable reads contributed directly by ``s`` to ``BufferInfo.readers``."""
+  """Variable reads contributed directly by `s` to `BufferInfo.readers`."""
   counts: dict[int, int] = {}
   if isinstance(s, ir.Store):
     _count_expr_vars(s.index, counts)
@@ -151,7 +151,7 @@ def _stmt_buffer_readers(s: ir.Stmt) -> dict[int, int]:
 
 
 def _stmt_affects_index_facts(s: ir.Stmt) -> bool:
-  """True if changing/adding/removing ``s`` could affect :class:`IndexFacts`."""
+  """True if changing/adding/removing `s` could affect `IndexFacts`."""
   if isinstance(s, ir.Assign):
     return not isinstance(s.var.type, ir.BufType) and s.var.type.kind in "iu"
   if isinstance(s, (ir.Check, ir.CallSub)):
@@ -208,8 +208,8 @@ def _stmt_deep_sig(subs: list[ir.Stmt]) -> tuple:
 
 
 def snapshot_block(body: list[ir.Stmt]) -> tuple[list[ir.Stmt], dict[int, list[ir.Stmt]], dict[int, tuple]]:
-  """Snapshot ``body`` before an in-place pass so :meth:`AnalysisContext.notify_block_diff`
-  can emit an exact ``(removed, added, modified)`` incremental delta."""
+  """Snapshot `body` before an in-place pass so `AnalysisContext.notify_block_diff`
+  can emit an exact `(removed, added, modified)` incremental delta."""
   top = list(body)
   sub_by_top: dict[int, list[ir.Stmt]] = {}
   sigs: dict[int, tuple] = {}
@@ -315,22 +315,22 @@ class DefUseInfo:
       self.use_counts[uid] = self.use_counts.get(uid, 0) + cnt
 
   def reindex_subtree(self, stmt: ir.Stmt) -> None:
-    """Re-index ``stmt`` and every nested statement inside it."""
+    """Re-index `stmt` and every nested statement inside it."""
     for sub in ir.walk_stmts([stmt]):
       self.index_stmt(sub)
 
   def remove_subtree(self, stmt: ir.Stmt) -> None:
-    """Remove ``stmt`` and every nested statement inside it."""
+    """Remove `stmt` and every nested statement inside it."""
     for sub in ir.walk_stmts([stmt]):
       self.remove_stmt(sub)
 
   def add_subtree(self, stmt: ir.Stmt) -> None:
-    """Insert ``stmt`` and every nested statement inside it."""
+    """Insert `stmt` and every nested statement inside it."""
     for sub in ir.walk_stmts([stmt]):
       self.index_stmt(sub)
 
   def refresh_results(self, fn: ir.Function) -> None:
-    """Re-sync ``fn.results`` uses in ``use_counts``."""
+    """Re-sync `fn.results` uses in `use_counts`."""
     for uid, cnt in self.result_use_counts.items():
       nc = self.use_counts.get(uid, 0) - cnt
       if nc > 0:
@@ -347,7 +347,7 @@ class DefUseInfo:
     return {uid for uid, cnt in self.use_counts.items() if cnt > 0}
 
   def reference_counts(self) -> Counter[int]:
-    """Total read + explicit ``Release`` counts per variable UID."""
+    """Total read + explicit `Release` counts per variable UID."""
     out: Counter[int] = Counter({uid: cnt for uid, cnt in self.use_counts.items() if cnt > 0})
     for uid, cnt in self.release_counts.items():
       if cnt > 0:
@@ -561,25 +561,25 @@ def _diff_algebraic_graph(cached: AlgebraicGraph, fresh: AlgebraicGraph) -> str 
 
 
 class AnalysisContext:
-  """Shared lazily-computed, incrementally maintained analysis cache for ``fn``.
+  """Shared lazily-computed, incrementally maintained analysis cache for `fn`.
 
   Invalidation contract (Wave 6 Spec Section 4):
 
-  * :meth:`notify_expr_changed` — re-indexes ``def_use`` for ``stmt`` only,
-    incrementally updates ``buffer_info`` reader counts where sound, marks
-    affected ``algebraic_graph`` connected components dirty, and keeps
-    ``index_facts`` and ``algebraic_laws`` unless bounds/integer-facts changed.
-  * :meth:`notify_block_changed` — updates/invalidates ``def_use``,
-    ``buffer_info``, ``index_facts`` (if fact-bearing statements changed), and
-    marks affected ``algebraic_graph`` components dirty while keeping
-    ``algebraic_laws``.
-  * :meth:`notify_bounds_changed` — invalidates ``index_facts`` (and marks
-    ``algebraic_graph`` dirty) while keeping ``algebraic_laws``.
-  * :meth:`notify_buffer_changed` — invalidates ``buffer_info`` and ``def_use``
-    (and marks ``algebraic_graph`` dirty) while keeping ``algebraic_laws``.
-  * :meth:`invalidate_all` — clears all function-scoped caches while preserving
-    the structural ``algebraic_laws`` cache.
-  * :meth:`clear_all` — clears every cache including ``algebraic_laws``.
+  * `notify_expr_changed` — re-indexes `def_use` for `stmt` only,
+    incrementally updates `buffer_info` reader counts where sound, marks
+    affected `algebraic_graph` connected components dirty, and keeps
+    `index_facts` and `algebraic_laws` unless bounds/integer-facts changed.
+  * `notify_block_changed` — updates/invalidates `def_use`,
+    `buffer_info`, `index_facts` (if fact-bearing statements changed), and
+    marks affected `algebraic_graph` components dirty while keeping
+    `algebraic_laws`.
+  * `notify_bounds_changed` — invalidates `index_facts` (and marks
+    `algebraic_graph` dirty) while keeping `algebraic_laws`.
+  * `notify_buffer_changed` — invalidates `buffer_info` and `def_use`
+    (and marks `algebraic_graph` dirty) while keeping `algebraic_laws`.
+  * `invalidate_all` — clears all function-scoped caches while preserving
+    the structural `algebraic_laws` cache.
+  * `clear_all` — clears every cache including `algebraic_laws`.
   """
 
   def __init__(
@@ -629,7 +629,7 @@ class AnalysisContext:
 
   @classmethod
   def fresh(cls, fn: ir.Function, *, populate: Iterable[str] = ()) -> AnalysisContext:
-    """Create a brand-new :class:`AnalysisContext` with empty caches and
+    """Create a brand-new `AnalysisContext` with empty caches and
     optionally compute the requested analyses from scratch."""
     ctx = cls(fn)
     with ctx.activate():
@@ -680,7 +680,7 @@ class AnalysisContext:
     return self._index_facts
 
   def fork_index_facts(self) -> IndexFacts:
-    """Return an O(1) copy-on-write fork of the cached :class:`IndexFacts`."""
+    """Return an O(1) copy-on-write fork of the cached `IndexFacts`."""
     return self.index_facts.fork()
 
   @property
@@ -763,11 +763,11 @@ class AnalysisContext:
 
   @property
   def dirty_graph_nodes(self) -> frozenset[str]:
-    """Node IDs in the cached :class:`AlgebraicGraph` currently flagged dirty."""
+    """Node IDs in the cached `AlgebraicGraph` currently flagged dirty."""
     return frozenset(self._dirty_graph_nodes)
 
   def has_cached(self, name: str) -> bool:
-    """True if cache ``name`` is currently populated and clean."""
+    """True if cache `name` is currently populated and clean."""
     if name == "def_use":
       return self._def_use is not None
     if name == "index_facts":
@@ -864,8 +864,8 @@ class AnalysisContext:
     self._dirty_graph_nodes.update(comp_nodes)
 
   def _update_buffer_readers_for_stmt(self, stmt: ir.Stmt) -> None:
-    """Incrementally update ``_buffer_info.readers`` for ``stmt``'s subtree,
-    or invalidate ``_buffer_info`` if any sub-statement affects allocations,
+    """Incrementally update `_buffer_info.readers` for `stmt`'s subtree,
+    or invalidate `_buffer_info` if any sub-statement affects allocations,
     escapes, aliases, or store targets."""
     if self._buffer_info is None:
       return
@@ -949,7 +949,7 @@ class AnalysisContext:
       )
 
   def analyze_fold(self, fold: ir.Fold, body: list[ir.Stmt] | tuple[ir.Stmt, ...] = ()) -> tuple[CoupledGroupLaw, ...]:
-    """Analyze an :class:`~parakeet.syntax.ir.Fold` (plus carries) with structural caching."""
+    """Analyze an `Fold` (plus carries) with structural caching."""
     left_vars = [fold.a, *(c.a for c in fold.carries)]
     right_vars = [fold.b, *(c.b for c in fold.carries)]
     out_exprs = [fold.combined, *(c.combined for c in fold.carries)]
@@ -965,16 +965,16 @@ class AnalysisContext:
   # ------------------------------------------------------------------
 
   def notify_expr_changed(self, stmt: ir.Stmt) -> None:
-    """Notify that an expression inside ``stmt`` was replaced in place.
+    """Notify that an expression inside `stmt` was replaced in place.
 
-    * Re-indexes ``def_use`` for ``stmt`` only (O(|stmt|)).
-    * Incrementally updates ``buffer_info.readers`` for simple scalar/store/op
-      expression edits, invalidating ``buffer_info`` otherwise.
-    * Keeps ``index_facts`` unless ``stmt`` defines/checks integer facts or
+    * Re-indexes `def_use` for `stmt` only (O(|stmt|)).
+    * Incrementally updates `buffer_info.readers` for simple scalar/store/op
+      expression edits, invalidating `buffer_info` otherwise.
+    * Keeps `index_facts` unless `stmt` defines/checks integer facts or
       bounds.
-    * Marks only the affected ``algebraic_graph`` connected component dirty
+    * Marks only the affected `algebraic_graph` connected component dirty
       for incremental per-component re-lifting.
-    * Always preserves ``algebraic_laws``.
+    * Always preserves `algebraic_laws`.
     """
     self.mutation_epoch += 1
     if self._def_use is not None:
@@ -999,10 +999,10 @@ class AnalysisContext:
   ) -> None:
     """Notify that statements were inserted, deleted, fused, or outlined.
 
-    When explicit ``removed`` / ``added`` / ``modified`` iterables are supplied,
-    ``def_use`` is updated incrementally in O(|delta|) and ``index_facts`` is
+    When explicit `removed` / `added` / `modified` iterables are supplied,
+    `def_use` is updated incrementally in O(|delta|) and `index_facts` is
     retained whenever none of the touched statements carry integer facts or
-    bounds. Always preserves the structural ``algebraic_laws`` cache.
+    bounds. Always preserves the structural `algebraic_laws` cache.
     """
     self.mutation_epoch += 1
     removed_list = list(removed)
@@ -1043,9 +1043,9 @@ class AnalysisContext:
     self,
     snapshot: tuple[list[ir.Stmt], dict[int, list[ir.Stmt]], dict[int, tuple]],
   ) -> bool:
-    """Compare ``self.fn.body`` against ``snapshot`` from :func:`snapshot_block` and
-    apply an exact incremental ``(removed, added, modified)`` update to ``def_use``,
-    ``index_facts``, and ``algebraic_graph``. Returns ``True`` if any change occurred."""
+    """Compare `self.fn.body` against `snapshot` from `snapshot_block` and
+    apply an exact incremental `(removed, added, modified)` update to `def_use`,
+    `index_facts`, and `algebraic_graph`. Returns `True` if any change occurred."""
     before_top, before_sub_by_top, before_sigs = snapshot
     after_body = self.fn.body
     after_top_ids = {id(s) for s in after_body}
@@ -1115,15 +1115,15 @@ class AnalysisContext:
     return True
 
   def notify_bounds_changed(self, stmt: ir.Stmt | None = None) -> None:
-    """Notify that loop bounds, shapes, or hoisted ``Check``s changed.
+    """Notify that loop bounds, shapes, or hoisted `Check`s changed.
 
-    * When ``stmt`` is provided, re-indexes ``stmt`` in ``def_use`` and
-      incrementally updates ``buffer_info.readers`` (invalidating
-      ``buffer_info`` only if unsafe), invalidates ``index_facts``, and marks
-      the affected ``algebraic_graph`` connected component dirty.
-    * When ``stmt`` is ``None``, invalidates ``index_facts``, ``def_use``, and
-      ``buffer_info`` and marks ``algebraic_graph`` full-dirty.
-    * Always preserves ``algebraic_laws``.
+    * When `stmt` is provided, re-indexes `stmt` in `def_use` and
+      incrementally updates `buffer_info.readers` (invalidating
+      `buffer_info` only if unsafe), invalidates `index_facts`, and marks
+      the affected `algebraic_graph` connected component dirty.
+    * When `stmt` is `None`, invalidates `index_facts`, `def_use`, and
+      `buffer_info` and marks `algebraic_graph` full-dirty.
+    * Always preserves `algebraic_laws`.
     """
     self.mutation_epoch += 1
     self._index_facts = None
@@ -1144,8 +1144,8 @@ class AnalysisContext:
   def notify_buffer_changed(self) -> None:
     """Notify that buffer allocations, aliases, or stores changed.
 
-    Invalidates ``buffer_info`` and ``def_use`` (and marks ``algebraic_graph``
-    dirty) while keeping ``algebraic_laws``.
+    Invalidates `buffer_info` and `def_use` (and marks `algebraic_graph`
+    dirty) while keeping `algebraic_laws`.
     """
     self.mutation_epoch += 1
     self._buffer_info = None
@@ -1155,7 +1155,7 @@ class AnalysisContext:
     self._mark_graph_dirty_full()
 
   def invalidate_all(self) -> None:
-    """Clear all function-scoped caches while preserving ``algebraic_laws``."""
+    """Clear all function-scoped caches while preserving `algebraic_laws`."""
     self.mutation_epoch += 1
     self._def_use = None
     self._index_facts = None
@@ -1174,7 +1174,7 @@ class AnalysisContext:
     self._graph_adj.clear()
 
   def clear_all(self) -> None:
-    """Clear every cache including the structural ``algebraic_laws`` cache."""
+    """Clear every cache including the structural `algebraic_laws` cache."""
     self.invalidate_all()
     self.algebraic_laws.clear()
 
@@ -1191,7 +1191,7 @@ class AnalysisContext:
     """Recompute every currently populated clean cache from scratch and assert
     exact structural equivalence with the incrementally maintained caches.
 
-    Raises :class:`~parakeet.errors.InternalError` with a detailed diagnostic
+    Raises `InternalError` with a detailed diagnostic
     diff naming every diverged cache and the offending pass.
     """
     target_fn = self.fn if fn is None else fn

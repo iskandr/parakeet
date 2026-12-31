@@ -1,11 +1,11 @@
 """Modular SubFunction elaboration for repeated user calls and homogeneous tree_map groups.
 
 Instead of unrolling L identical copies of repeated model layers (such as
-``for block in params["blocks"]: x = transformer_block(x, block, mask)``) or N
-identical ``par.tree_map`` leaf updates (such as AdamW over homogeneous
-``(rank, dtype, layout)`` parameter groups), this module elaborates each unique
-signature ONCE into a reusable :class:`~parakeet.syntax.ir.Function` stored in
-``subfunctions`` and emits :class:`~parakeet.syntax.ir.CallSub` at every site.
+`for block in params["blocks"]: x = transformer_block(x, block, mask)`) or N
+identical `par.tree_map` leaf updates (such as AdamW over homogeneous
+`(rank, dtype, layout)` parameter groups), this module elaborates each unique
+signature ONCE into a reusable `Function` stored in
+`subfunctions` and emits `CallSub` at every site.
 """
 
 from __future__ import annotations
@@ -35,12 +35,12 @@ _NOT_MODULAR = object()
 
 @dataclass(frozen=True, slots=True)
 class SubABI:
-  """Structured array-view metadata for a flat-Var :class:`~parakeet.syntax.ir.CallSub` target.
+  """Structured array-view metadata for a flat-Var `CallSub` target.
 
-  ``sub_fn.params`` and ``sub_fn.results`` stay plain flat :class:`~parakeet.syntax.ir.Var`
+  `sub_fn.params` and `sub_fn.results` stay plain flat `Var`
   objects so C/CUDA/Metal codegen, verifier, and outlining all work uniformly, while
-  :class:`~parakeet.frontend.ssa_emit.DirectSSAEmitter` and SSA bufferization read
-  exact ``(offset, shape, strides, contig)`` metadata from ``SubABI``.
+  `DirectSSAEmitter` and SSA bufferization read
+  exact `(offset, shape, strides, contig)` metadata from `SubABI`.
   """
 
   # param_idx (of BufType Var in sub_fn.params) -> (offset, shape, strides, contig)
@@ -184,10 +184,10 @@ def _max_path_block_counts(stmts: list[ast.stmt]) -> Counter[tuple]:
 
 
 def _max_path_call_counts(node: ast.AST, *, is_root: bool = False) -> Counter[tuple]:
-  """Count maximum calls to each call key along any single dynamic execution path in ``node``.
+  """Count maximum calls to each call key along any single dynamic execution path in `node`.
 
-  Sequential statements add counts; mutually exclusive ``if``/``else`` branches (including
-  early-return ``if`` guards followed by fall-through statements) take the elementwise
+  Sequential statements add counts; mutually exclusive `if`/`else` branches (including
+  early-return `if` guards followed by fall-through statements) take the elementwise
   maximum so a helper called once per path counts as 1; nested function/lambda/class
   definitions are skipped because they belong to separate frames.
   """
@@ -270,7 +270,7 @@ def _static_key(v: Any) -> tuple:
 
 
 def _value_sig(v: Any, not_one_uids: set[int] | frozenset[int] = frozenset()) -> tuple | None:
-  """Return a hashable structural+type signature for ``v``, or ``None`` if unsupported."""
+  """Return a hashable structural+type signature for `v`, or `None` if unsupported."""
   if isinstance(v, ArrayVal):
     dim_tags = tuple(
       ("c", d.value) if isinstance(d, ir.Const) else ("n1" if isinstance(d, ir.Var) and d.uid in not_one_uids else None)
@@ -315,9 +315,9 @@ def _unrolled_item_sig(v: Any, not_one_uids: set[int] | frozenset[int]) -> tuple
 
   Distinct compile-time dispatch keys (strings, callables, types, booleans, distinct
   array shapes/dtypes) stay distinct so heterogeneous dispatch loops such as
-  ``for col, op in aggs.items():`` do not trigger modular outlining on single-use
+  `for col, op in aggs.items():` do not trigger modular outlining on single-use
   specializations (which would eagerly materialize delayed column views and sever fusion).
-  Scalar integer loop indices (``range(L)``, ``enumerate(blocks)``) are wildcarded because
+  Scalar integer loop indices (`range(L)`, `enumerate(blocks)`) are wildcarded because
   they commonly index into homogeneous layer tuples.
   """
   if isinstance(v, int) and not isinstance(v, bool):
@@ -337,7 +337,7 @@ def _unrolled_item_sig(v: Any, not_one_uids: set[int] | frozenset[int]) -> tuple
 
 
 def unrolled_item_repeat_counts(items: tuple, not_one_uids: set[int] | frozenset[int] = frozenset()) -> list[int]:
-  """Return per-item homogeneity counts across an unrolled ``for`` loop's static ``items``."""
+  """Return per-item homogeneity counts across an unrolled `for` loop's static `items`."""
   sigs = [_unrolled_item_sig(item, not_one_uids) for item in items]
   counts = Counter(sigs)
   return [counts[s] for s in sigs]
@@ -398,7 +398,7 @@ def _callable_key(fnval: Any, fnode: ast.AST, cells: dict | None, lexical: Any) 
 
 
 def _extract_call_args(el, v: Any, call_args: list[ir.Expr]) -> None:
-  """Materialize delayed arrays and append flat runtime ``CallSub`` arguments matching ``_value_sig``."""
+  """Materialize delayed arrays and append flat runtime `CallSub` arguments matching `_value_sig`."""
   if isinstance(v, ArrayVal):
     if v.buf is None:
       v = el.as_concrete(v)
@@ -443,7 +443,7 @@ def _build_sub_params_and_env(
   caller_dim_facts: dict[int, tuple],
   caller_not_one: set[int],
 ) -> Any:
-  """Build fresh flat ``ir.Var`` subfunction parameters and a matching symbolic value tree."""
+  """Build fresh flat `ir.Var` subfunction parameters and a matching symbolic value tree."""
   if isinstance(v, ArrayVal):
     is_contig_arr = True if v.buf is None else v.contig
     p_idx = len(sub_params)
@@ -563,7 +563,7 @@ def _collect_free_ir_vars(
   sub_results: list[ir.Var],
   sub_params: list[ir.Var],
 ) -> tuple[list[ir.Var], list[ir.Var]]:
-  """Return ``(free_scalars, free_bufs)`` referenced in ``sub_block``/``sub_results`` outside ``sub_params``."""
+  """Return `(free_scalars, free_bufs)` referenced in `sub_block`/`sub_results` outside `sub_params`."""
   defined: set[int] = {p.uid for p in sub_params}
   for st in ir.walk_stmts(sub_block):
     for v in ir.stmt_defs(st):
@@ -605,7 +605,7 @@ def _check_sub_soundness_and_cost(
   tree_map_group: int,
   dim_samples: dict[int, int] | None = None,
 ) -> bool:
-  """Verify purity/isolation invariants and non-trivial IR cost for modularizing ``sub_block``."""
+  """Verify purity/isolation invariants and non-trivial IR cost for modularizing `sub_block`."""
   local_allocs: set[int] = set()
   heavy_maps = 0
   heavy_non_maps = 0
@@ -819,9 +819,9 @@ def try_call_modular(
   parent_path: tuple,
   sig: tuple,
 ) -> tuple[bool, Any]:
-  """Attempt to elaborate or reuse ``fnval`` as a modular :class:`~parakeet.syntax.ir.Function`.
+  """Attempt to elaborate or reuse `fnval` as a modular `Function`.
 
-  Returns ``(True, result)`` on modular hit/build, or ``(False, None)`` to fall back
+  Returns `(True, result)` on modular hit/build, or `(False, None)` to fall back
   transparently to normal inline elaboration.
   """
   if "modular subfunctions" in el.options.skip:

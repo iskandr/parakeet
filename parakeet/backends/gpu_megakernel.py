@@ -7,13 +7,13 @@ separated by normal kernel launch boundaries (which Parakeet captures in CUDA Gr
 Design invariants
 -----------------
 * **Zero hardcoded operator or layer allowlists**: decisions depend strictly on
-  :class:`~parakeet.target.TargetProfile` hardware parameters and stage geometry /
+  `TargetProfile` hardware parameters and stage geometry /
   resource / memory-footprint / dependency facts.
 * **Deadlock-free by construction**: any persistent cross-CTA synchronization barrier
-  enforces ``resident_ctas <= num_compute_units * combined_ctas_per_sm`` so all
+  enforces `resident_ctas <= num_compute_units * combined_ctas_per_sm` so all
   participating CTAs are guaranteed concurrently resident on device.
 * **Explicit memory ordering**: the sense-reversing global epoch barrier pairs
-  ``__syncthreads()`` with ``fence.acq_rel.gpu`` (PTX) / ``std::atomic_thread_fence``
+  `__syncthreads()` with `fence.acq_rel.gpu` (PTX) / `std::atomic_thread_fence`
   (host C++ simulator) and a monotonically increasing generation counter, never
   resetting shared counters before every CTA leaves the previous epoch.
 """
@@ -37,7 +37,7 @@ MAX_MEGAKERNEL_OPS = 48
 
 
 def cuda_megakernel_mode(allow_megakernel: bool | None = None) -> str:
-  """Return active CUDA megakernel policy: ``"auto"``, ``"on"``, or ``"off"``."""
+  """Return active CUDA megakernel policy: `"auto"`, `"on"`, or `"off"`."""
   if allow_megakernel is True:
     return "on"
   if allow_megakernel is False:
@@ -77,11 +77,11 @@ class MegakernelNode:
 class MegakernelEdge:
   """Producer-consumer dependency edge between two scheduled GPU stages.
 
-  ``dependency_kind`` classifies the tightest statically proven synchronization granularity:
-  * ``"tile_local"``: consumer tile ``t`` depends only on producer tile ``t`` (0 global atomics).
-  * ``"row_group"``: consumer group depends on a bounded row/group counter (~0.6 us).
-  * ``"epoch"``: consumer stage needs a full sense-reversing epoch barrier across persistent CTAs (~1.5 us).
-  * ``"all_to_all"``: global all-to-all transpose/reduction requiring 100% of producer completion.
+  `dependency_kind` classifies the tightest statically proven synchronization granularity:
+  * `"tile_local"`: consumer tile `t` depends only on producer tile `t` (0 global atomics).
+  * `"row_group"`: consumer group depends on a bounded row/group counter (~0.6 us).
+  * `"epoch"`: consumer stage needs a full sense-reversing epoch barrier across persistent CTAs (~1.5 us).
+  * `"all_to_all"`: global all-to-all transpose/reduction requiring 100% of producer completion.
   """
 
   src: int
@@ -138,7 +138,7 @@ class MegakernelPartitionPlan:
 
 def _profile_gpu_params(profile: TargetProfile | None) -> tuple[int, int, int, int, int, float, float, bool]:
   """Extract ``(sm_count, l2_bytes, smem_per_sm, regs_per_sm, max_threads_per_sm,
-  launch_us, hbm_gbps, supports_setmaxnreg)`` purely from ``TargetProfile``."""
+  launch_us, hbm_gbps, supports_setmaxnreg)` purely from `TargetProfile``."""
   if profile is None or profile.kind != "cuda":
     return 80, 40 * 1024 * 1024, 164 * 1024, 65536, 2048, 4.5, 1500.0, False
   sm = max(1, int(profile.num_compute_units))
@@ -191,7 +191,7 @@ def evaluate_megakernel_fold(
   *,
   allow_megakernel: bool | None = None,
 ) -> MegakernelDecision:
-  """Evaluate whether folding ``candidate`` into ``region_nodes`` beats keeping a launch boundary.
+  """Evaluate whether folding `candidate` into `region_nodes` beats keeping a launch boundary.
 
   Implements all 5 hard safety guards and all 6 quantitative heuristics from Issue #752.
   """
@@ -467,7 +467,7 @@ def _would_create_region_cycle(
   cand_id: int,
   edges: Sequence[MegakernelEdge],
 ) -> bool:
-  """Return True if merging ``cand_id`` into ``target_reg`` would introduce a cycle in the region DAG."""
+  """Return True if merging `cand_id` into `target_reg` would introduce a cycle in the region DAG."""
   # Cycle exists iff there is a path target_reg -> ... -> other_reg -> cand_id where other_reg != target_reg.
   adj: dict[int, set[int]] = {}
   for e in edges:
@@ -638,8 +638,8 @@ def partition_megakernel_dag(
 def emit_persistent_epoch_barrier_helpers() -> str:
   """Return CUDA C++ + host-simulator sense-reversing lock-free grid epoch barrier.
 
-  Requires ``gridDim.x <= num_compute_units * ctas_per_sm`` so every CTA is
-  concurrently resident. Pairs ``__syncthreads()`` with ``fence.acq_rel.gpu``
+  Requires `gridDim.x <= num_compute_units * ctas_per_sm` so every CTA is
+  concurrently resident. Pairs `__syncthreads()` with `fence.acq_rel.gpu`
   and a monotonically advancing generation counter (zero ABA / early-reset hazard).
   """
   return r"""
@@ -992,13 +992,13 @@ def emit_persistent_iterative_megakernel(
   threads_per_block: int = 256,
   max_resident_ctas: int = 128,
 ) -> str:
-  """Emit a 1-launch persistent iterative CUDA megakernel executing ``stage_bodies``
-  for ``parakeet_iters`` epochs across ``gridDim.x <= max_resident_ctas`` persistent CTAs.
+  """Emit a 1-launch persistent iterative CUDA megakernel executing `stage_bodies`
+  for `parakeet_iters` epochs across `gridDim.x <= max_resident_ctas` persistent CTAs.
 
   Each stage body receives:
-  * ``parakeet_iter`` (current epoch ``0 .. parakeet_iters - 1``),
-  * ``parakeet_cta`` (``blockIdx.x``), ``parakeet_n_ctas`` (``gridDim.x``),
-  * ``parakeet_tid`` (``threadIdx.x``), ``parakeet_nt`` (``blockDim.x``).
+  * `parakeet_iter` (current epoch `0 .. parakeet_iters - 1`),
+  * `parakeet_cta` (`blockIdx.x`), `parakeet_n_ctas` (`gridDim.x`),
+  * `parakeet_tid` (`threadIdx.x`), `parakeet_nt` (`blockDim.x`).
   """
   if not stage_bodies:
     raise ValueError("stage_bodies must be non-empty")

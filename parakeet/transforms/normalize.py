@@ -4,15 +4,15 @@ Runs right after dead-code elimination so every downstream pass (fusion,
 reduction interchange, tiling, and GPU shared-memory extraction) sees clean,
 canonical operator statements:
 
-* :func:`hoist_invariant_checks`: lifts loop-invariant ``Check`` statements
-  out of ``IndexMap`` / ``IndexReduce`` / ``IndexFilter`` bodies, guarded by
-  ``if prod(shape) > 0`` to preserve exact empty-array exception semantics.
-* :func:`squeeze_unit_map`: drops ``Const(1)`` axes from ``IndexMap`` (turning
-  ``keepdims=True`` ``(M, 1)`` maps into ``(M,)`` so they fuse cleanly).
-* :func:`split_invariant_map`: hoists inner ``IndexReduce``s out of any
-  ``IndexMap`` axes they do not depend on (leading, middle, or trailing),
-  eliminating ``O(M * N^2)`` / ``O(M^2 * N)`` redundant recomputation in
-  ``softmax``, ``layer_norm``, and column variance.
+* `hoist_invariant_checks`: lifts loop-invariant `Check` statements
+  out of `IndexMap` / `IndexReduce` / `IndexFilter` bodies, guarded by
+  `if prod(shape) > 0` to preserve exact empty-array exception semantics.
+* `squeeze_unit_map`: drops `Const(1)` axes from `IndexMap` (turning
+  `keepdims=True` `(M, 1)` maps into `(M,)` so they fuse cleanly).
+* `split_invariant_map`: hoists inner `IndexReduce`s out of any
+  `IndexMap` axes they do not depend on (leading, middle, or trailing),
+  eliminating `O(M * N^2)` / `O(M^2 * N)` redundant recomputation in
+  `softmax`, `layer_norm`, and column variance.
 """
 
 from __future__ import annotations
@@ -84,12 +84,12 @@ def _try_lift_check(
   inner_defs: set[int],
   facts: IndexFacts,
 ) -> tuple[bool, Check | None]:
-  """Try to eliminate or hoist ``chk`` out of an operator loop.
+  """Try to eliminate or hoist `chk` out of an operator loop.
 
-  Returns ``(ok, hoisted_or_None)`` where ``(True, None)`` means ``chk`` is
-  provably implied by the loop bounds and can be dropped, ``(True, new_chk)``
-  means ``new_chk`` is an equivalent loop-invariant check (valid when
-  ``prod(shape) > 0``), and ``(False, None)`` means ``chk`` cannot be lifted.
+  Returns `(ok, hoisted_or_None)` where `(True, None)` means `chk` is
+  provably implied by the loop bounds and can be dropped, `(True, new_chk)`
+  means `new_chk` is an equivalent loop-invariant check (valid when
+  `prod(shape) > 0`), and `(False, None)` means `chk` cannot be lifted.
   """
   if not (is_pure_expr(chk.cond) and all(is_pure_expr(a) for a in chk.args)):
     return False, None
@@ -125,9 +125,9 @@ def _try_lift_check(
     return False
 
   def _bounded_nonneg_max(expr: Expr, used_uids: set[int]) -> Expr | None:
-    """If ``expr`` is a non-negative sum of independent bounded loop expressions
-    (loop indices ``v in [0, dim)`` or ``floordiv(v, d)`` with ``d > 0``), return its
-    exact attained maximum expression ``max_expr`` over the non-empty loop box."""
+    """If `expr` is a non-negative sum of independent bounded loop expressions
+    (loop indices `v in [0, dim)` or `floordiv(v, d)` with `d > 0`), return its
+    exact attained maximum expression `max_expr` over the non-empty loop box."""
     while (
       isinstance(expr, ir.Cast) and expr.type.kind == expr.arg.type.kind == "i" and expr.type.bits == expr.arg.type.bits
     ):
@@ -254,7 +254,7 @@ def _try_lift_check_stmt(
   inner_defs: set[int],
   facts: IndexFacts,
 ) -> tuple[bool, ir.Stmt | None]:
-  """Recursively lift a ``Check`` or pure check-only ``If`` statement out of an operator loop."""
+  """Recursively lift a `Check` or pure check-only `If` statement out of an operator loop."""
   if isinstance(st, Check):
     return _try_lift_check(st, local_defs, bound_dims, inner_defs, facts)
   if isinstance(st, If) and not st.orelse and st.then and is_pure_expr(st.cond):
@@ -277,8 +277,8 @@ def _try_lift_check_stmt(
 def hoist_checks_from_op(
   s: IndexMap | IndexReduce | IndexFilter | IndexScatter, facts: IndexFacts
 ) -> tuple[list[ir.Stmt], bool]:
-  """Lift loop-invariant and loop-bound-implied :class:`Check` statements from the leading
-  straight-line prefix of ``s`` before ``s``, guarded by ``if prod(shape) > 0``."""
+  """Lift loop-invariant and loop-bound-implied `Check` statements from the leading
+  straight-line prefix of `s` before `s`, guarded by `if prod(shape) > 0`."""
   if isinstance(s, IndexMap):
     if s.ordered:
       return [s], False
@@ -345,7 +345,7 @@ def hoist_checks_from_op(
 
 
 def squeeze_unit_reduce(s: IndexReduce) -> IndexReduce | None:
-  """Drop ``Const(1)`` axes from a multi-axis ``IndexReduce`` by substituting ``0``."""
+  """Drop `Const(1)` axes from a multi-axis `IndexReduce` by substituting `0`."""
   if s.where is not None or len(s.shape) < 2 or not any(isinstance(d, Const) and d.value == 1 for d in s.shape):
     return None
   kept_shape: list[Expr] = []
@@ -394,10 +394,10 @@ def squeeze_unit_reduce(s: IndexReduce) -> IndexReduce | None:
 
 
 def squeeze_unit_map(s: IndexMap) -> IndexMap | None:
-  """Drop ``Const(1)`` axes from an ``IndexMap`` by substituting ``0``.
+  """Drop `Const(1)` axes from an `IndexMap` by substituting `0`.
 
-  Turns ``keepdims=True`` maps like ``map i, j over (M, 1)`` into ``map i over (M,)``,
-  enabling vertical and sibling fusion with ``(M,)`` consumers (e.g. ``layer_norm``)."""
+  Turns `keepdims=True` maps like `map i, j over (M, 1)` into `map i over (M,)`,
+  enabling vertical and sibling fusion with `(M,)` consumers (e.g. `layer_norm`)."""
   if len(s.shape) < 2 or not any(isinstance(d, Const) and d.value == 1 for d in s.shape):
     return None
   kept_shape: list[Expr] = []
@@ -419,12 +419,12 @@ def squeeze_unit_map(s: IndexMap) -> IndexMap | None:
 
 
 def split_invariant_map(s: IndexMap) -> list[ir.Stmt] | None:
-  """Hoist an ``IndexReduce`` (and its setup) out of any ``IndexMap`` axes
+  """Hoist an `IndexReduce` (and its setup) out of any `IndexMap` axes
   that it does not depend on (leading, middle, or trailing).
 
-  Fixes ``O(M * N^2)`` / ``O(M^2 * N)`` redundant recomputation in expressions
-  like ``x - np.max(x, axis=1, keepdims=True)`` (``softmax``, ``layer_norm``)
-  and ``x - np.mean(x, axis=0, keepdims=True)`` (column variance / batch norm)."""
+  Fixes `O(M * N^2)` / `O(M^2 * N)` redundant recomputation in expressions
+  like `x - np.max(x, axis=1, keepdims=True)` (`softmax`, `layer_norm`)
+  and `x - np.mean(x, axis=0, keepdims=True)` (column variance / batch norm)."""
   if s.ordered or s.scope.owned or not s.shape:
     return None
   if all(isinstance(d, Const) and d.value == 1 for d in s.shape):
@@ -551,9 +551,9 @@ def _row_major_flat(coords: tuple[Expr, ...], shape: tuple[Expr, ...]) -> Expr:
 def _split_individual_invariant_reduces(
   s: IndexMap, body: list[ir.Stmt], red_positions: list[int]
 ) -> list[ir.Stmt] | None:
-  """Hoist individual ``IndexReduce`` statements inside ``s`` that depend on a strict subset
-  of ``s.index`` axes (e.g. ``pop_q[:, None] + pop_l[None, :]`` where two independent per-axis
-  reductions together cover all axes of ``s``)."""
+  """Hoist individual `IndexReduce` statements inside `s` that depend on a strict subset
+  of `s.index` axes (e.g. `pop_q[:, None] + pop_l[None, :]` where two independent per-axis
+  reductions together cover all axes of `s`)."""
   parent_scope = s.scope.parent
   if parent_scope is None or len(s.shape) < 2:
     return None
@@ -729,7 +729,7 @@ def _split_individual_invariant_reduces(
 
 
 def _inline_pure_expr(e: Expr, defs: dict[int, Expr], depth: int = 16) -> Expr:
-  """Substitute straight-line pure local definitions into ``e``."""
+  """Substitute straight-line pure local definitions into `e`."""
   if depth <= 0:
     return e
   if isinstance(e, Var):
@@ -747,7 +747,7 @@ def _inline_pure_expr(e: Expr, defs: dict[int, Expr], depth: int = 16) -> Expr:
 
 
 def _expr_matches_indexed(e: Expr, template: Expr, idx_uid: int, arg_aliases: set[int]) -> bool:
-  """True if ``e`` is identical to ``template`` with ``idx_uid`` replaced by a var in ``arg_aliases``."""
+  """True if `e` is identical to `template` with `idx_uid` replaced by a var in `arg_aliases`."""
   if isinstance(template, Var) and template.uid == idx_uid:
     return isinstance(e, Var) and e.uid in arg_aliases
   if type(e) is not type(template):
@@ -780,7 +780,7 @@ def _expr_matches_indexed(e: Expr, template: Expr, idx_uid: int, arg_aliases: se
 
 
 def _is_inbounds_check_for(cond: Expr, aliases: set[int], shape_k) -> bool:
-  """True for ``(a >= 0) and (a < shape)`` where ``a`` is in ``aliases``."""
+  """True for `(a >= 0) and (a < shape)` where `a` is in `aliases`."""
   if not (isinstance(cond, ir.Prim) and cond.op == "and" and len(cond.args) == 2):
     return False
   lo, hi = cond.args
@@ -794,11 +794,11 @@ def _is_inbounds_check_for(cond: Expr, aliases: set[int], shape_k) -> bool:
 
 
 def reuse_extrema_values(block: list[ir.Stmt], binfo: BufferInfo | None = None) -> tuple[list[ir.Stmt], bool]:
-  """Replace ``f(arg)`` after a pure 1-D ``argmin``/``argmax`` reduction ``(best, arg)``
-  with ``best`` and drop the redundant bounds check on ``arg``.
+  """Replace `f(arg)` after a pure 1-D `argmin`/`argmax` reduction `(best, arg)`
+  with `best` and drop the redundant bounds check on `arg`.
 
-  Eliminates redundant recomputation of patterns like ``i = np.argmax(gain); return i, gain[i]``
-  and avoids host-side array downloads when ``gain`` lives on a GPU."""
+  Eliminates redundant recomputation of patterns like `i = np.argmax(gain); return i, gain[i]`
+  and avoids host-side array downloads when `gain` lives on a GPU."""
   # Active records: list of dicts with keys idx_uid, shape_k, val_expr, best_var, read_bufs, read_vars, aliases
   active: list[dict] = []
   out: list[ir.Stmt] = []
@@ -943,12 +943,12 @@ def reuse_extrema_values(block: list[ir.Stmt], binfo: BufferInfo | None = None) 
 
 
 def unswitch_invariant_if_map(s: IndexMap, owner: ir.Scope | None = None) -> list[ir.Stmt] | None:
-  """Unswitch a top-level loop-invariant ``If`` containing an ``IndexReduce`` out of ``IndexMap``.
+  """Unswitch a top-level loop-invariant `If` containing an `IndexReduce` out of `IndexMap`.
 
-  For example, ``loop_lift`` wraps unseeded/carried reductions (like online LSE or argmin)
-  in ``If(n > 0, then=[IndexReduce(n, ...)], orelse=[])``.  When ``n > 0`` does not depend
-  on the enclosing ``IndexMap`` indices or locals, hoisting the ``If`` outside the ``IndexMap``
-  exposes the ``IndexReduce`` directly to ``pairwise_fold`` (CPU) and ``WarpRowReducePlan`` (GPU)."""
+  For example, `loop_lift` wraps unseeded/carried reductions (like online LSE or argmin)
+  in `If(n > 0, then=[IndexReduce(n, ...)], orelse=[])`.  When `n > 0` does not depend
+  on the enclosing `IndexMap` indices or locals, hoisting the `If` outside the `IndexMap`
+  exposes the `IndexReduce` directly to `pairwise_fold` (CPU) and `WarpRowReducePlan` (GPU)."""
   if s.ordered or s.scope.owned:
     return None
   body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
@@ -1014,14 +1014,14 @@ def unswitch_invariant_if_map(s: IndexMap, owner: ir.Scope | None = None) -> lis
 
 
 def unroll_small_nested_reduce(r: IndexReduce, facts: IndexFacts, *, allow_carried: bool = False) -> bool:
-  """Unroll a small static-constant 1-D inner ``IndexReduce`` (``1 <= K <= 8``) inside ``r.body``.
+  """Unroll a small static-constant 1-D inner `IndexReduce` (`1 <= K <= 8`) inside `r.body`.
 
   Turns inner tiny feature dot-products / squared distances (e.g. 3-D Sinkhorn / N-body) into
-  straight-line scalar assignments, enabling GPU ``WarpRowReducePlan`` and SIMD vectorization.
+  straight-line scalar assignments, enabling GPU `WarpRowReducePlan` and SIMD vectorization.
 
-  By default, skips outer carried reductions so ``pairwise_fold`` can match and register-tile
-  pairwise score reductions (e.g. ``pairwise_knn`` with ``D <= 8``) first; ``pairwise_fold``
-  invokes this with ``allow_carried=True`` on any surviving untiled carried reductions."""
+  By default, skips outer carried reductions so `pairwise_fold` can match and register-tile
+  pairwise score reductions (e.g. `pairwise_knn` with `D <= 8`) first; `pairwise_fold`
+  invokes this with `allow_carried=True` on any surviving untiled carried reductions."""
   if not allow_carried and any(f.carries for f in r.folds):
     return False
   changed = False
@@ -1114,8 +1114,8 @@ def _mul_factors(e: Expr) -> list[Expr]:
 
 
 def _rewrite_flat_loads(e: Expr, flat_root: Expr, src_flat: Expr, loop_uids: set[int], loc: IndexFacts) -> Expr | None:
-  """Rewrite pure value expression ``e`` so loop-dependent ``Load`` indices matching ``flat_root``
-  use ``src_flat``; return ``None`` if any other loop-dependent variable remains."""
+  """Rewrite pure value expression `e` so loop-dependent `Load` indices matching `flat_root`
+  use `src_flat`; return `None` if any other loop-dependent variable remains."""
   if isinstance(e, (Const, ir.Null)):
     return e
   if isinstance(e, Var):
@@ -1142,7 +1142,7 @@ def _rewrite_flat_loads(e: Expr, flat_root: Expr, src_flat: Expr, loop_uids: set
 
 
 def _scatter_update_groups(updates: list[ir.ScatterUpdate]) -> list[tuple[ir.ScatterUpdate, ...]] | None:
-  """Group scatter updates into independent scalar updates or coupled ``(fold, *fold_carry)`` tuples."""
+  """Group scatter updates into independent scalar updates or coupled `(fold, *fold_carry)` tuples."""
   groups: list[tuple[ir.ScatterUpdate, ...]] = []
   i = 0
   n = len(updates)
@@ -1195,8 +1195,8 @@ def _zero_is_strict_ieee_left_identity(
   outs: list[Expr],
   elts: list,
 ) -> bool:
-  """Verify bit-exact IEEE-754 left identity ``combine(0, b) == b`` (preserving ``±inf``,
-  ``NaN``, and signed zero ``-0.0``) for any floating-point field in ``elts``."""
+  """Verify bit-exact IEEE-754 left identity `combine(0, b) == b` (preserving `±inf`,
+  `NaN`, and signed zero `-0.0`) for any floating-point field in `elts`."""
   if all(elt.kind != "f" for elt in elts):
     return True
   from .algebraic_properties import _cast_concrete, _eval_ir_block_concrete
@@ -1238,7 +1238,7 @@ def _zero_is_strict_ieee_left_identity(
 
 
 def _zero_is_left_identity_for_group(group: tuple[ir.ScatterUpdate, ...]) -> bool:
-  """True iff an initial all-zero destination state is a proven bit-exact left identity for ``group``."""
+  """True iff an initial all-zero destination state is a proven bit-exact left identity for `group`."""
   if len(group) == 1:
     u = group[0]
     if u.op == "assign":
@@ -1301,7 +1301,7 @@ def _cast_to(expr: Expr, elt) -> Expr:
 
 
 def _fold_captures_any(f: ir.Fold, outer_uids: set[int]) -> bool:
-  """True iff ``f.combine`` or any combined output expression references a var in ``outer_uids``."""
+  """True iff `f.combine` or any combined output expression references a var in `outer_uids`."""
   bound: set[int] = {
     f.a.uid,
     f.b.uid,
@@ -1331,12 +1331,12 @@ def _emit_injective_group_stores(
   fresh_zero_uids: set[int],
   extra_subst: dict[int, Expr] | None = None,
 ) -> list[ir.Stmt]:
-  """Emit lock-free statements applying ``group`` to ``dst_pos`` with precomputed ``vals``.
+  """Emit lock-free statements applying `group` to `dst_pos` with precomputed `vals`.
 
-  When destination buffers are fresh zero allocations, no HBM ``Load(dst)`` is ever emitted:
-  - if ``0`` is a strict bit-exact left identity (preserving IEEE ``±inf``, ``NaN``, and ``-0.0``),
-    the combiner itself is elided and ``vals`` are stored directly;
-  - otherwise, ``Const(0, elt)`` is substituted for the old state so the combiner preserves exact
+  When destination buffers are fresh zero allocations, no HBM `Load(dst)` is ever emitted:
+  - if `0` is a strict bit-exact left identity (preserving IEEE `±inf`, `NaN`, and `-0.0`),
+    the combiner itself is elided and `vals` are stored directly;
+  - otherwise, `Const(0, elt)` is substituted for the old state so the combiner preserves exact
     IEEE floating-point behavior without loading zeros from memory.
   """
   cast_vals = [_cast_to(val, u.buf.type.elt) for u, val in zip(group, vals)]
@@ -1389,7 +1389,7 @@ def _prove_direct_injective_affine(
   tvars: dict[int, tuple[Var, Expr]],
   loc: IndexFacts,
 ) -> bool:
-  """True iff ``tvars`` maps ``s.index`` strictly injectively via positive non-overlapping
+  """True iff `tvars` maps `s.index` strictly injectively via positive non-overlapping
   mixed-radix strides (including permutations and hole-leaving strided targets)."""
   idx_uids = {v.uid for v in s.index}
   if set(tvars.keys()) != idx_uids:
@@ -1434,15 +1434,15 @@ def promote_bijective_scatter(
   binfo: BufferInfo | None,
   zero_alloc_uids: set[int],
 ) -> IndexMap | None:
-  """Promote any strictly injective ``IndexScatter`` to a lock-free ``IndexMap``
-  (and to a coalesced N-D ``IndexMap`` with zero ``floordiv``s when bijective over
-  ``dest_size``).
+  """Promote any strictly injective `IndexScatter` to a lock-free `IndexMap`
+  (and to a coalesced N-D `IndexMap` with zero `floordiv`s when bijective over
+  `dest_size`).
 
   Destination injectivity is proved independently of the update payload: once every
   iteration is guaranteed to target a distinct destination index, ANY update — built-in
-  operators, ``assign``, or arbitrary multi-field order-sensitive custom folds — runs
+  operators, `assign`, or arbitrary multi-field order-sensitive custom folds — runs
   lock-free without synchronization. Old-value loads are elided only when the destination
-  is a fresh zero allocation and ``0`` is a proven left identity of the update."""
+  is a fresh zero allocation and `0` is a proven left identity of the update."""
   if s.scope.owned or not s.updates or not s.shape:
     return None
   groups = _scatter_update_groups(s.updates)
@@ -1619,7 +1619,7 @@ def promote_bijective_scatter(
           break
       if reached_root and len(chain) + 1 == len(tvars):
         # Compute d_top = prod(s.shape) / prod(chain divisors) so q_top can appear at ANY
-        # position in the target permutation (including 2-D transposes ``r * M + q``!).
+        # position in the target permutation (including 2-D transposes `r * M + q`!).
         shape_factors: list[Expr] = []
         for dim_e in s.shape:
           shape_factors.extend(_mul_factors(dim_e))
@@ -1789,7 +1789,7 @@ def promote_bijective_scatter(
 
 
 def _dce_local_pure_assigns(stmts: list[ir.Stmt]) -> None:
-  """Drop dead single-assignment pure scalar ``Assign`` statements inside an operator body."""
+  """Drop dead single-assignment pure scalar `Assign` statements inside an operator body."""
   assign_counts: dict[int, int] = {}
   for sub in ir.walk_stmts(stmts):
     if isinstance(sub, Assign) and not isinstance(sub.var.type, ir.BufType):
@@ -1845,7 +1845,7 @@ def _expand_mul_factors_with_eqs(e: Expr, local_defs: dict[int, Expr], loc: Inde
       if rhs is not None and isinstance(rhs, ir.Prim) and rhs.op == "mul":
         stack.append((rhs, d - 1))
         continue
-      # Expand checked product equalities (e.g. ``weight_n2 == width * signal_n2``)
+      # Expand checked product equalities (e.g. `weight_n2 == width * signal_n2`)
       k_cur = loc.expr_key(cur)
       prod_rhs = loc.defs.get(cur.uid)
       if prod_rhs is not None and isinstance(prod_rhs, ir.Prim) and prod_rhs.op == "mul":
@@ -1869,9 +1869,9 @@ def _expand_mul_factors_with_eqs(e: Expr, local_defs: dict[int, Expr], loc: Inde
 def _div_exact_term(
   term: Expr, divisor: Expr, local_defs: dict[int, Expr], loc: IndexFacts, prod_eqs: dict[int, Expr]
 ) -> Expr | None:
-  """If ``divisor`` divides ``term`` symbolically, return the exact quotient expression."""
+  """If `divisor` divides `term` symbolically, return the exact quotient expression."""
 
-  # Expand multiplicative factors, including Var aliases and product equalities from ``prod_eqs``
+  # Expand multiplicative factors, including Var aliases and product equalities from `prod_eqs`
   def _factors(e: Expr) -> list[Expr]:
     res: list[Expr] = []
     stk: list[tuple[Expr, int]] = [(e, 8)]
@@ -1915,9 +1915,9 @@ def _div_exact_term(
 
 
 def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
-  """Simplify mixed-radix ``floordiv``/remainder chains inside an ``IndexMap`` (and its
-  nested ``IndexReduce`` / ``IndexMap`` / ``ForRange`` blocks) using loop bounds and active
-  non-empty shape product equalities (e.g. ``reshape`` over a slice/gather)."""
+  """Simplify mixed-radix `floordiv`/remainder chains inside an `IndexMap` (and its
+  nested `IndexReduce` / `IndexMap` / `ForRange` blocks) using loop bounds and active
+  non-empty shape product equalities (e.g. `reshape` over a slice/gather)."""
   if not s.shape or not any(
     isinstance(st, Assign) and isinstance(st.value, ir.Prim) and st.value.op == "floordiv"
     for st in ir.walk_stmts(s.body)
@@ -1986,8 +1986,8 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
       return loc.is_proven_nonneg(e, extra_nonneg=set(upper_bound))
 
     def _mixed_radix_ub(e: Expr, depth: int = 10) -> Expr | None:
-      """Return a provable strict upper bound ``B`` such that ``0 <= e < B``, supporting
-      mixed-radix sums ``q * B_r + r`` where ``0 <= q < U_q`` and ``0 <= r < B_r``."""
+      """Return a provable strict upper bound `B` such that `0 <= e < B`, supporting
+      mixed-radix sums `q * B_r + r` where `0 <= q < U_q` and `0 <= r < B_r`."""
       if isinstance(e, Var):
         if e.uid in upper_bound:
           return upper_bound[e.uid]
@@ -2041,8 +2041,8 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
       return not isinstance(ty, ir.BufType) and ty.kind == "i" and ty.bits == 64
 
     def _const_interval_no_wrap(e: Expr, ty_lo: int, ty_hi: int, depth: int = 8) -> tuple[int, int] | None:
-      """Return concrete integer interval ``(lo, hi)`` proving ``e`` and every intermediate
-      operation inside ``e`` fit in ``[ty_lo, ty_hi]`` without fixed-width wrapping."""
+      """Return concrete integer interval `(lo, hi)` proving `e` and every intermediate
+      operation inside `e` fit in `[ty_lo, ty_hi]` without fixed-width wrapping."""
       if isinstance(e, Const) and not isinstance(e.value, bool) and isinstance(e.value, int):
         v = int(e.value)
         return (v, v) if ty_lo <= v <= ty_hi else None
@@ -2093,7 +2093,7 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
       return None
 
     def _is_int64_index_expr(e: Expr, depth: int = 8) -> bool:
-      """True when ``e`` and every intermediate arithmetic op in ``e`` is ``int64``."""
+      """True when `e` and every intermediate arithmetic op in `e` is `int64`."""
       if not _is_int64_ty(e.type):
         return False
       if isinstance(e, Const):
@@ -2115,8 +2115,8 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
       return False
 
     def _numerator_no_overflow(x_e: Expr, d_e: Expr, target_ty) -> bool:
-      """Prove fixed-width numerator ``x_e`` cannot wrap at ``target_ty`` width before
-      applying mathematical Euclidean divmod identities ``(Q * D + R) // D == Q + R // D``."""
+      """Prove fixed-width numerator `x_e` cannot wrap at `target_ty` width before
+      applying mathematical Euclidean divmod identities `(Q * D + R) // D == Q + R // D`."""
       bits = target_ty.bits
       if target_ty.kind == "i":
         ty_lo, ty_hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
@@ -2129,8 +2129,8 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
       if _is_int64_ty(target_ty) and _is_int64_index_expr(x_e):
         if _mixed_radix_ub(x_e) is not None:
           return True
-        # Also allow pure shape-stride products ``q * d`` (zero remainder) where ``q`` is a
-        # bounded index and ``d`` is an active positive shape extent.
+        # Also allow pure shape-stride products `q * d` (zero remainder) where `q` is a
+        # bounded index and `d` is an active positive shape extent.
         x_terms = _split_add_terms(x_e, local_defs)
         if len(x_terms) == 1:
           qt = _div_exact_term(x_terms[0], d_e, local_defs, loc, prod_eqs)
@@ -2143,7 +2143,7 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
     for st in stmts:
       if isinstance(st, Assign) and not isinstance(st.var.type, ir.BufType) and st.var.type.kind in "iu":
         val = st.value
-        # Simplify remainder ``X - q * D`` or ``mod(X, D)`` whose ``q`` was simplified
+        # Simplify remainder `X - q * D` or `mod(X, D)` whose `q` was simplified
         if isinstance(val, ir.Prim) and val.op == "sub" and len(val.args) == 2:
           x_e, sub_r = val.args
           if isinstance(sub_r, ir.Prim) and sub_r.op == "mul" and len(sub_r.args) == 2:
@@ -2261,7 +2261,7 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
       return cur
 
     def _cancel_divmod_addr(expr: Expr) -> Expr:
-      """Cancel ``(a + q) * d + (r - q * d) -> a * d + r`` in integer address expressions."""
+      """Cancel `(a + q) * d + (r - q * d) -> a * d + r` in integer address expressions."""
       if isinstance(expr, Load):
         return Load(expr.buf, _cancel_divmod_addr(expr.index))
       if isinstance(expr, ir.Cast):
@@ -2308,7 +2308,7 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
       return expr
 
     if blk_changed:
-      # Cancel any remaining ``(a + q) * d + (r - q * d) -> a * d + r`` in Store/Assign Loads
+      # Cancel any remaining `(a + q) * d + (r - q * d) -> a * d + r` in Store/Assign Loads
       final_body: list[ir.Stmt] = []
       for st in new_body:
         if isinstance(st, ir.Store):
@@ -2402,7 +2402,7 @@ def _elide_invariant_loop_phis_block(
   expr_canon: dict[tuple, tuple[Var, frozenset[int]]] | None = None,
 ) -> tuple[list[ir.Stmt], bool]:
   """Eliminate loop-carried scalar phi cycles whose initial values and back-edge copies all equal
-  the same loop-invariant ``Var`` or ``Const`` (e.g. ``u, nxt = nxt, u`` shape/stride swaps)."""
+  the same loop-invariant `Var` or `Const` (e.g. `u, nxt = nxt, u` shape/stride swaps)."""
   changed = False
   if expr_canon is None:
     expr_canon = {}
@@ -2607,7 +2607,7 @@ def _is_speculatable_scalar(e: Expr) -> bool:
 
 
 def _stmts_upward_reads(stmts: list[ir.Stmt]) -> set[int]:
-  """Variables read in ``stmts`` that may read a value defined before ``stmts``."""
+  """Variables read in `stmts` that may read a value defined before `stmts`."""
   reads: set[int] = set()
   defd: set[int] = set()
   for st in stmts:
@@ -2635,7 +2635,7 @@ def _stmts_upward_reads(stmts: list[ir.Stmt]) -> set[int]:
 
 
 def _eval_pure_branch(stmts: list[ir.Stmt]) -> dict[int, tuple[Var, Expr]] | None:
-  """Symbolically evaluate a straight-line block of pure speculatable scalar ``Assign``s."""
+  """Symbolically evaluate a straight-line block of pure speculatable scalar `Assign`s."""
   env: dict[int, tuple[Var, Expr]] = {}
   repl: dict[int, Expr] = {}
   for st in stmts:
@@ -2650,7 +2650,7 @@ def _eval_pure_branch(stmts: list[ir.Stmt]) -> dict[int, tuple[Var, Expr]] | Non
 
 
 def _if_convert_scalar_block(stmts: list[ir.Stmt], live_after: set[int]) -> tuple[list[ir.Stmt], bool]:
-  """Convert pure speculatable scalar ``If`` diamonds (including nested clamps) into ``Select``."""
+  """Convert pure speculatable scalar `If` diamonds (including nested clamps) into `Select`."""
   changed = False
   n = len(stmts)
   # Precompute upward-exposed live-after sets backwards so branch-local temps never appear live
@@ -2732,7 +2732,7 @@ def _is_zero_const_expr(e: Expr) -> bool:
 
 
 def _match_clamp_0_n(e: Expr, n_expr: Expr, facts: IndexFacts) -> bool:
-  """Return True if ``e`` clamps an integer into ``[0, n_expr - 1]`` (assuming ``n_expr > 0``)."""
+  """Return True if `e` clamps an integer into `[0, n_expr - 1]` (assuming `n_expr > 0`)."""
   e = _strip_lossless_int_cast(e)
   if not isinstance(e, ir.Prim):
     return False
@@ -2829,8 +2829,8 @@ def _is_positive_sym(e: Expr, bound_dims: dict[int, Expr], facts: IndexFacts) ->
 
 
 def _affine_lower_bound_uncond(e: Expr, facts: IndexFacts, nonneg_uids: set[int] | None) -> int | None:
-  """Return a provable constant lower bound for ``e`` using only single-def affine
-  expressions and unconditionally non-negative variables (never ``Check`` facts)."""
+  """Return a provable constant lower bound for `e` using only single-def affine
+  expressions and unconditionally non-negative variables (never `Check` facts)."""
   aff = facts.affine(e)
   const_c = 0
   for term, coeff in aff.terms:
@@ -2844,8 +2844,8 @@ def _affine_lower_bound_uncond(e: Expr, facts: IndexFacts, nonneg_uids: set[int]
 
 
 def _unsigned_widening_bits(e: Expr) -> int | None:
-  """If ``e`` is an unsigned integer or a widening unsigned->signed cast of <= 32 bits,
-  return the unsigned bit width ``b`` so ``0 <= e < (1 << b)`` holds unconditionally."""
+  """If `e` is an unsigned integer or a widening unsigned->signed cast of <= 32 bits,
+  return the unsigned bit width `b` so `0 <= e < (1 << b)` holds unconditionally."""
   if isinstance(e, ir.Cast) and not isinstance(e.type, ir.BufType) and not isinstance(e.arg.type, ir.BufType):
     if e.arg.type.kind == "u" and e.arg.type.bits <= 32:
       if (e.type.kind == "i" and e.type.bits > e.arg.type.bits) or (
@@ -2858,7 +2858,7 @@ def _unsigned_widening_bits(e: Expr) -> int | None:
 
 
 def _unwrap_loop_hi_max0(hi: Expr, local_defs: dict[int, Expr], facts: IndexFacts) -> Expr:
-  """Inside a loop ``lo <= v < hi`` with ``lo >= 0``, ``hi > 0``, so ``max(A, 0) == A``."""
+  """Inside a loop `lo <= v < hi` with `lo >= 0`, `hi > 0`, so `max(A, 0) == A`."""
   hi_u = _strip_lossless_int_cast(hi)
   seen_hi: set[int] = set()
   while isinstance(hi_u, Var) and hi_u.uid not in seen_hi:
@@ -2882,10 +2882,10 @@ def _affine_interval_bounds(
   facts: IndexFacts,
   nonneg_uids: set[int] | None = None,
 ) -> tuple[Expr, Expr] | None:
-  """Compute symbolic inclusive ``(lo_bound, hi_bound)`` for ``e`` by substituting
+  """Compute symbolic inclusive `(lo_bound, hi_bound)` for `e` by substituting
   enclosing bounded loop variables in reverse nesting order (innermost first), so
   dependent inner bounds cancel cleanly with outer loop variables (e.g. triangular
-  loops and multi-axis stencils like ``i - a + 2``)."""
+  loops and multi-axis stencils like `i - a + 2`)."""
   if not range_bounds:
     return None
   aff0 = facts.affine(e)
@@ -2934,9 +2934,9 @@ def _affine_interval_bounds(
     return [ex_in]
 
   def _pick_canceling_branch(bound_expr: Expr, op: str, cur_aff, skip_uid: int, coeff: int) -> Expr:
-    """For an upper bound ``min(a, b)`` (or lower bound ``max(a, b)``), every branch
-    ``br`` is individually a sound bound. Prefer a branch that cancels an enclosing
-    variable already present in ``cur_aff`` (e.g. ``k < min(T, N - T*b)`` cancels ``T*b``)."""
+    """For an upper bound `min(a, b)` (or lower bound `max(a, b)`), every branch
+    `br` is individually a sound bound. Prefer a branch that cancels an enclosing
+    variable already present in `cur_aff` (e.g. `k < min(T, N - T*b)` cancels `T*b`)."""
     branches = _flatten_prim(bound_expr, op)
     if len(branches) <= 1:
       return bound_expr
@@ -3012,7 +3012,7 @@ def _proven_nonneg_inner(
   bound_dims: dict[int, Expr] | None = None,
   _depth: int = 0,
 ) -> bool:
-  """Return True if ``expr >= 0`` is provably satisfied under enclosing loop bounds."""
+  """Return True if `expr >= 0` is provably satisfied under enclosing loop bounds."""
   if _depth > 8:
     return False
   e = _strip_lossless_int_cast(_inline_pure_expr(expr, local_defs))
@@ -3083,8 +3083,8 @@ def _proven_nonneg_inner(
 
 
 def _is_const_true_cmp(cond: Expr, facts: IndexFacts) -> bool:
-  """Return True if ``cond`` is a comparison between integer expressions whose difference
-  is a compile-time constant satisfying the operator (e.g. ``0 < 4`` or ``n_red > 0`` for ``n_red = 3``)."""
+  """Return True if `cond` is a comparison between integer expressions whose difference
+  is a compile-time constant satisfying the operator (e.g. `0 < 4` or `n_red > 0` for `n_red = 3`)."""
   c = _strip_lossless_int_cast(cond)
   if not (isinstance(c, ir.Prim) and len(c.args) == 2 and c.op in ("lt", "le", "gt", "ge", "eq", "ne")):
     return False
@@ -3105,7 +3105,7 @@ def _is_const_true_cmp(cond: Expr, facts: IndexFacts) -> bool:
 
 
 def _extract_pos_expr(cond: Expr) -> Expr | None:
-  """If ``cond`` asserts ``x > 0`` or ``x >= 1``, return ``x``."""
+  """If `cond` asserts `x > 0` or `x >= 1`, return `x`."""
   c = _strip_lossless_int_cast(cond)
   if not (isinstance(c, ir.Prim) and len(c.args) == 2):
     return None
@@ -3131,7 +3131,7 @@ def _proven_lt_bound_inner(
   nonneg_uids: set[int] | None = None,
   _depth: int = 0,
 ) -> bool:
-  """Return True if ``expr < n_expr`` is provably satisfied under enclosing loop bounds."""
+  """Return True if `expr < n_expr` is provably satisfied under enclosing loop bounds."""
   if _depth > 8:
     return False
   e = _strip_lossless_int_cast(_inline_pure_expr(expr, local_defs))
@@ -3208,7 +3208,7 @@ def _proven_in_range_inner(
   nonneg_uids: set[int] | None = None,
   depth: int = 2,
 ) -> bool:
-  """Return True if ``0 <= expr < n_expr`` is provably satisfied under enclosing loop bounds."""
+  """Return True if `0 <= expr < n_expr` is provably satisfied under enclosing loop bounds."""
   e = _strip_lossless_int_cast(_inline_pure_expr(expr, local_defs))
   # Unwrap negative-index wraparound select(raw < 0, raw + N, raw) when N matches n_expr
   if (
@@ -3405,7 +3405,7 @@ def _proven_in_range_inner(
         if min_lb is not None and min_lb >= 0 and max_lb is not None and max_lb >= 0:
           return True
   # 4.5. Multi-variable linear interval bounds over all enclosing loop variables
-  #      simultaneously (e.g. 2D/3D stencils ``i - a + 2`` or strided ``2*i + a``).
+  #      simultaneously (e.g. 2D/3D stencils `i - a + 2` or strided `2*i + a`).
   if not has_nonlinear_rb:
     iv = _affine_interval_bounds(e, local_defs, range_bounds, facts, nonneg_uids)
     if iv is not None:
@@ -3438,8 +3438,8 @@ def _elim_inner_bounds_block(
   proven_in: dict[int, Expr] | None = None,
   nonneg_uids: set[int] | None = None,
 ) -> bool:
-  """Eliminate provably-redundant negative-index wraparounds and bounds ``Check``s inside
-  operator bodies and nested ``ForRange`` / ``If`` blocks (including clamped, unsigned,
+  """Eliminate provably-redundant negative-index wraparounds and bounds `Check`s inside
+  operator bodies and nested `ForRange` / `If` blocks (including clamped, unsigned,
   ceil-div, and signed-range indices)."""
   changed = False
   ldefs = {} if local_defs is None else dict(local_defs)
@@ -3616,9 +3616,9 @@ def _elim_inner_bounds_block(
 
 
 def hoist_checks_from_for(s: ir.ForRange, facts: IndexFacts) -> tuple[list[ir.Stmt], bool]:
-  """Lift loop-invariant and affine loop-bound-implied :class:`Check` statements from the
-  leading prefix of a unit-stride :class:`ir.ForRange` before the loop, guarded by
-  ``if start < stop``."""
+  """Lift loop-invariant and affine loop-bound-implied `Check` statements from the
+  leading prefix of a unit-stride `ir.ForRange` before the loop, guarded by
+  `if start < stop`."""
   if not (isinstance(s.step, Const) and not isinstance(s.step.value, bool) and s.step.value == 1):
     return [s], False
   inner_defs = set(defined(s.body)) | {s.var.uid}
@@ -3636,8 +3636,8 @@ def hoist_checks_from_for(s: ir.ForRange, facts: IndexFacts) -> tuple[list[ir.St
 
   def _lift_for_expr(e: Expr, local_defs: dict[int, Expr]) -> Expr | None:
     """Inline fresh loop-local pure defs and verify no loop-mutated var remains.
-    Never consults ``facts.defs`` for variables in ``inner_defs`` so loop-carried phis
-    whose pre-loop initializers appear in ``facts.defs`` are never falsely treated as invariant."""
+    Never consults `facts.defs` for variables in `inner_defs` so loop-carried phis
+    whose pre-loop initializers appear in `facts.defs` are never falsely treated as invariant."""
     inlined = _inline_pure_expr(e, local_defs) if local_defs else e
     if any(isinstance(x, Var) and x.uid in inner_defs for x in ir.walk_expr(inlined)):
       return None
@@ -3766,11 +3766,11 @@ def _const_nonneg_int(e: Expr, ldefs: dict[int, Expr], facts: IndexFacts, depth:
 def _is_nonneg_uncond(
   e: Expr, ldefs: dict[int, Expr], facts: IndexFacts, nonneg_uids: set[int], depth: int = 6
 ) -> bool:
-  """Return True only if ``e`` is unconditionally ``>= 0`` at its point of evaluation.
+  """Return True only if `e` is unconditionally `>= 0` at its point of evaluation.
 
-  Never consults ``facts.dim_info(e)`` because ``IndexFacts`` records post-dominating
-  or branch-local ``Check`` bounds (e.g. a later ``n >= 0`` check must not erase an
-  earlier ``max(n, 0)`` clamp in ``range(n)`` when ``n < 0``).
+  Never consults `facts.dim_info(e)` because `IndexFacts` records post-dominating
+  or branch-local `Check` bounds (e.g. a later `n >= 0` check must not erase an
+  earlier `max(n, 0)` clamp in `range(n)` when `n < 0`).
   """
   if depth <= 0:
     return False
@@ -3818,8 +3818,8 @@ def _match_min_const(e: Expr, base: Expr, ldefs: dict[int, Expr], facts: IndexFa
 def _extract_clamped_sub(
   e: Expr, ldefs: dict[int, Expr], facts: IndexFacts, nonneg_uids: set[int], depth: int = 8
 ) -> tuple[Expr, int] | None:
-  """Recognize integer slice-length expressions algebraically equal to ``max(N - k, 0)``
-  for unconditionally non-negative ``N >= 0`` and constant ``k >= 0``."""
+  """Recognize integer slice-length expressions algebraically equal to `max(N - k, 0)`
+  for unconditionally non-negative `N >= 0` and constant `k >= 0`."""
   if depth <= 0:
     return None
   e = _strip_lossless_int_cast(e)
@@ -3901,7 +3901,7 @@ def _is_canonical_clamped_sub(e: Expr, base: Expr, k: int) -> bool:
 
 
 def _match_bmul_dim(e: Expr, ldefs: dict[int, Expr], facts: IndexFacts, depth: int = 4) -> Expr | None:
-  """If ``e`` is ``select(dim == 1, 0, 1)``, return ``dim``."""
+  """If `e` is `select(dim == 1, 0, 1)`, return `dim`."""
   if depth <= 0:
     return None
   e = _strip_lossless_int_cast(e)
@@ -3932,7 +3932,7 @@ def _match_bmul_dim(e: Expr, ldefs: dict[int, Expr], facts: IndexFacts, depth: i
 
 
 def _inline_by_defs(e: Expr, ldefs: dict[int, Expr], depth: int = 12) -> Expr:
-  """Substitute only pure ``Assign`` definitions in ``ldefs`` (never ``Check``-derived equalities)."""
+  """Substitute only pure `Assign` definitions in `ldefs` (never `Check`-derived equalities)."""
   if depth <= 0:
     return e
   if isinstance(e, Var):
@@ -3946,14 +3946,14 @@ def _inline_by_defs(e: Expr, ldefs: dict[int, Expr], depth: int = 12) -> Expr:
 
 
 def _same_by_defs(a: Expr, b: Expr, ldefs: dict[int, Expr]) -> bool:
-  """True iff ``a`` and ``b`` are structurally identical after pure ``Assign`` substitution."""
+  """True iff `a` and `b` are structurally identical after pure `Assign` substitution."""
   return _ekey(_inline_by_defs(a, ldefs)) == _ekey(_inline_by_defs(b, ldefs))
 
 
 def _is_trivial_broadcast_check(cond: Expr, ldefs: dict[int, Expr]) -> bool:
-  """True when ``cond`` is a disjunction containing ``eq(A, B)`` where ``A`` and ``B``
-  are algebraically identical by pure ``Assign`` definitions alone (never consulting
-  ``Check``-derived equalities, which would circularly delete the ``Check`` itself)."""
+  """True when `cond` is a disjunction containing `eq(A, B)` where `A` and `B`
+  are algebraically identical by pure `Assign` definitions alone (never consulting
+  `Check`-derived equalities, which would circularly delete the `Check` itself)."""
   if not isinstance(cond, ir.Prim):
     return False
   if cond.op == "eq" and len(cond.args) == 2:
@@ -3966,7 +3966,7 @@ def _is_trivial_broadcast_check(cond: Expr, ldefs: dict[int, Expr]) -> bool:
 def _strip_unit_bmul_expr(
   e: Expr, bound_dims: dict[int, Expr], ldefs: dict[int, Expr], facts: IndexFacts
 ) -> tuple[Expr, bool]:
-  """Simplify ``idx * select(dim == 1, 0, 1)`` to ``idx`` when ``0 <= idx < dim``."""
+  """Simplify `idx * select(dim == 1, 0, 1)` to `idx` when `0 <= idx < dim`."""
   if isinstance(e, ir.Prim):
     ch = False
     new_args: list[Expr] = []
@@ -4075,8 +4075,8 @@ def _expr_uses_uids_norm(e: Expr, uids: set[int]) -> bool:
 
 
 def _extract_floordiv_mul_min(e: Expr, ldefs: dict[int, Expr], facts: IndexFacts, nonneg_uids: set[int]) -> Expr | None:
-  """Simplify ``min((N // K) * K, N)`` or ``min(N, (N // K) * K)`` to ``(N // K) * K``
-  for unconditionally non-negative ``N >= 0`` and positive constant ``K > 0``."""
+  """Simplify `min((N // K) * K, N)` or `min(N, (N // K) * K)` to `(N // K) * K`
+  for unconditionally non-negative `N >= 0` and positive constant `K > 0`."""
   e = _strip_lossless_int_cast(e)
   if not (isinstance(e, ir.Prim) and e.op == "min" and len(e.args) == 2):
     return None
@@ -4111,10 +4111,10 @@ def canonicalize_slice_lengths_and_broadcasts(
   ldefs: dict[int, Expr] | None = None,
   mut_uids: set[int] | None = None,
 ) -> tuple[list[ir.Stmt], bool]:
-  """Canonicalize non-negative slice length expressions (``max(N - min(k, N), 0)`` and
-  ``max(max(N - a, 0) - min(b, N), 0)`` -> ``max(N - (a + b), 0)``, ``min((N // K) * K, N)``
-  -> ``(N // K) * K``), drop provably-true same-dimension broadcast checks, fold
-  ``select(A == 1, A, A) -> A``, and strip unit broadcast multipliers."""
+  """Canonicalize non-negative slice length expressions (`max(N - min(k, N), 0)` and
+  `max(max(N - a, 0) - min(b, N), 0)` -> `max(N - (a + b), 0)`, `min((N // K) * K, N)`
+  -> `(N // K) * K`), drop provably-true same-dimension broadcast checks, fold
+  `select(A == 1, A, A) -> A`, and strip unit broadcast multipliers."""
   changed = False
   cur_defs = {} if ldefs is None else dict(ldefs)
   mut = set() if mut_uids is None else set(mut_uids)
@@ -4231,7 +4231,7 @@ def normalize_block(
   proven_pos: tuple[Expr, ...] = (),
   mut_uids: set[int] | None = None,
 ) -> tuple[list[ir.Stmt], bool]:
-  """Recursively normalize every operator in ``block``."""
+  """Recursively normalize every operator in `block`."""
   changed = False
   block, reused = reuse_extrema_values(block, binfo)
   changed |= reused
@@ -4384,7 +4384,7 @@ def normalize_block(
 
 
 def hoist_invariant_checks(fn: ir.Function) -> None:
-  """Lift loop-invariant ``Check`` statements out of operator bodies across ``fn``."""
+  """Lift loop-invariant `Check` statements out of operator bodies across `fn`."""
   facts = IndexFacts.from_function(fn)
 
   def walk(block: list[ir.Stmt], f: IndexFacts) -> list[ir.Stmt]:
@@ -4420,7 +4420,7 @@ def _subst_fold_in_place(f: ir.Fold, repl: dict[int, Expr]) -> None:
 
 
 def _subst_buf_vars_in_stmts(stmts: list[ir.Stmt], repl: dict[int, Expr]) -> None:
-  """Rewrite read-only references to eliminated buffer ``Var``s in ``stmts`` in place."""
+  """Rewrite read-only references to eliminated buffer `Var`s in `stmts` in place."""
   sx = subst_expr
   for s in stmts:
     if isinstance(s, Assign):
@@ -4552,7 +4552,7 @@ def _subst_buf_vars_in_stmts(stmts: list[ir.Stmt], repl: dict[int, Expr]) -> Non
 
 
 def _match_identity_copy_map(s: IndexMap, facts: IndexFacts) -> tuple[Var, Var, Expr] | None:
-  """If ``s`` is a pure flat 1:1 copy ``dst[idx] = src[idx]``, return ``(dst, src, dst_idx)``."""
+  """If `s` is a pure flat 1:1 copy `dst[idx] = src[idx]`, return `(dst, src, dst_idx)`."""
   if s.scope.owned:
     return None
   local_defs: dict[int, Expr] = {}
@@ -4591,7 +4591,7 @@ def _match_identity_copy_map(s: IndexMap, facts: IndexFacts) -> tuple[Var, Var, 
 
 
 def _stmt_buf_summary(s: ir.Stmt, subfns: tuple[ir.Function, ...]) -> tuple[set[int], set[int], set[int]]:
-  """Return ``(refs, writes, impure_bufs)`` for a single top-level statement."""
+  """Return `(refs, writes, impure_bufs)` for a single top-level statement."""
   reads, writes = buffer_accesses([s])
   if isinstance(s, ir.CallSub):
     summary = getattr(subfns[s.sub_idx], "_outline_summary", None) if 0 <= s.sub_idx < len(subfns) else None
@@ -4624,13 +4624,13 @@ def _stmt_buf_summary(s: ir.Stmt, subfns: tuple[ir.Function, ...]) -> tuple[set[
 
 
 def elide_identity_copies(fn: ir.Function, facts: IndexFacts, binfo: BufferInfo) -> bool:
-  """Eliminate read-only flat 1:1 identity-copy ``IndexMap``s (``dst[idx] = src[idx]``).
+  """Eliminate read-only flat 1:1 identity-copy `IndexMap`s (`dst[idx] = src[idx]`).
 
-  When ``dst`` is a non-escaping, single-write local ``Alloc`` that is never mutated
-  after the copy, and neither ``src`` nor any buffer that may alias ``src`` is written
-  between the copy and ``dst``'s last use, all reads of ``dst`` are redirected to ``src``
-  and the copy plus ``Alloc(dst)`` are removed.  Escaping copies (e.g. returned
-  ``.copy()`` arrays) are strictly preserved because they appear in ``binfo.escapes``.
+  When `dst` is a non-escaping, single-write local `Alloc` that is never mutated
+  after the copy, and neither `src` nor any buffer that may alias `src` is written
+  between the copy and `dst`'s last use, all reads of `dst` are redirected to `src`
+  and the copy plus `Alloc(dst)` are removed.  Escaping copies (e.g. returned
+  `.copy()` arrays) are strictly preserved because they appear in `binfo.escapes`.
   """
   body = fn.body
   if not body:
@@ -4856,9 +4856,9 @@ def normalize(fn: ir.Function, options, ctx=None) -> None:
 
 
 def elim_dominating_pos_checks(fn: ir.Function) -> bool:
-  """Eliminate post-lowering ``Check(x > 0)`` / ``Check(x >= 1)`` statements (such as
+  """Eliminate post-lowering `Check(x > 0)` / `Check(x >= 1)` statements (such as
   unseeded reduction non-empty checks emitted during lowering) that are strictly
-  dominated by an earlier ``Check(x > 0)`` or ``If(x > 0)`` guard."""
+  dominated by an earlier `Check(x > 0)` or `If(x > 0)` guard."""
   if not any(isinstance(st, Check) for st in ir.walk_stmts(fn.body)):
     return False
   facts = IndexFacts.from_function(fn)

@@ -1,8 +1,8 @@
 """Scalar types and NumPy-compatible type promotion.
 
-Parakeet follows NumPy 2 (NEP 50) promotion.  Python ``int``/``float``/``bool``
-values are *weak*: they adapt to the other operand (``float32_array * 2.0``
-stays ``float32``), exactly as in NumPy.  Weakness is tracked in the type so the
+Parakeet follows NumPy 2 (NEP 50) promotion.  Python `int`/`float`/`bool`
+values are *weak*: they adapt to the other operand (`float32_array * 2.0`
+stays `float32`), exactly as in NumPy.  Weakness is tracked in the type so the
 result dtypes of compiled code match what NumPy would have produced.
 """
 
@@ -128,7 +128,7 @@ class ScalarType:
 
 
 class BufType:
-  """Type of a variable holding a reference to a buffer of ``elt`` values."""
+  """Type of a variable holding a reference to a buffer of `elt` values."""
 
   __slots__ = ("elt",)
   _cache: dict[ScalarType, BufType] = {}
@@ -178,7 +178,7 @@ def is_supported_dtype(dtype) -> bool:
 
 
 def from_dtype(dtype) -> ScalarType:
-  """Convert anything ``np.dtype`` accepts into a (strong) :class:`ScalarType`."""
+  """Convert anything `np.dtype` accepts into a (strong) `ScalarType`."""
   dt = np.dtype(dtype)
   if dt.name not in _SUPPORTED:
     raise TypeError(f"dtype {dt.name!r} is not supported by Parakeet (supported: {', '.join(sorted(_SUPPORTED))})")
@@ -211,9 +211,9 @@ def join(a: ScalarType, b: ScalarType) -> ScalarType:
 def resolve_ufunc(
   ufunc: np.ufunc, in_types: tuple[ScalarType, ...]
 ) -> tuple[tuple[ScalarType, ...], tuple[ScalarType, ...]]:
-  """Ask NumPy which loop ``ufunc`` would pick for these operand types.
+  """Ask NumPy which loop `ufunc` would pick for these operand types.
 
-  Returns ``(cast_input_types, output_types)``; raises ``TypeError`` (with
+  Returns `(cast_input_types, output_types)`; raises `TypeError` (with
   NumPy's own message) when no loop exists.
   """
   # Python bools are passed as the bool dtype: it is NumPy's lowest type, so

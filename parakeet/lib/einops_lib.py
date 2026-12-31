@@ -1,10 +1,10 @@
-"""Thin adapters for ``einops`` (``rearrange``, ``repeat``, ``reduce``) and ``opt_einsum``.
+"""Thin adapters for `einops` (`rearrange`, `repeat`, `reduce`) and `opt_einsum`.
 
 All operations lower directly onto Parakeet's core zero-copy views
-(``reshape``, ``transpose``, ``expand_dims``, ``broadcast_to``) and general
-data-parallel reductions (``IndexMap`` / ``IndexReduce``), with pure-NumPy
-eager execution outside ``@par.jit`` so they work even when the optional
-third-party ``einops`` or ``opt_einsum`` packages are not installed.
+(`reshape`, `transpose`, `expand_dims`, `broadcast_to`) and general
+data-parallel reductions (`IndexMap` / `IndexReduce`), with pure-NumPy
+eager execution outside `@par.jit` so they work even when the optional
+third-party `einops` or `opt_einsum` packages are not installed.
 """
 
 from __future__ import annotations
@@ -32,12 +32,12 @@ _ELLIPSIS = "..."
 class _ParsedSide:
   """One side (LHS or RHS) of an einops pattern.
 
-  Each entry in ``groups`` is either:
-  - ``_ELLIPSIS`` (the literal ``"..."`` marker), or
-  - a ``tuple[str | int, ...]`` representing the atomic axes in that group
-    (a single named axis is ``("b",)``, an anonymous unit axis ``1`` or ``()``
-    is ``(1,)`` or ``()``, and a parenthesized composition ``(h d)`` is
-    ``("h", "d")``).
+  Each entry in `groups` is either:
+  - `_ELLIPSIS` (the literal `"..."` marker), or
+  - a `tuple[str | int, ...]` representing the atomic axes in that group
+    (a single named axis is `("b",)`, an anonymous unit axis `1` or `()`
+    is `(1,)` or `()`, and a parenthesized composition `(h d)` is
+    `("h", "d")`).
   """
 
   groups: tuple[str | tuple[str | int, ...], ...]
@@ -214,7 +214,7 @@ def _validate_pattern(parsed: _ParsedPattern, mode: str, axes_keys: set[str], pa
 
 
 def _is_axis_reduction_callable(fn) -> bool:
-  """Return True when ``fn`` follows ``fn(arr, axis=...)`` rather than binary ``fn(a, b)``."""
+  """Return True when `fn` follows `fn(arr, axis=...)` rather than binary `fn(a, b)`."""
   py_fn = fn.fn if isinstance(fn, PyFunc) else fn
   if isinstance(py_fn, (np.ufunc, prims.UFunc)):
     return False
@@ -340,15 +340,17 @@ def _eager_rhs_shape(parsed: _ParsedPattern, dims: dict[Any, int], ell_ndim: int
 
 
 def rearrange(tensor, pattern: str, **axes_lengths):
-  """Rearrange tensor axes according to an ``einops`` pattern.
+  """Rearrange tensor axes according to an `einops` pattern.
 
-  Inside ``@par.jit`` this lowers to zero-copy ``reshape`` and ``transpose``
-  views.  Outside ``@par.jit`` it runs directly on NumPy arrays without
-  requiring the third-party ``einops`` package.
+  Inside `@par.jit` this lowers to zero-copy `reshape` and `transpose`
+  views.  Outside `@par.jit` it runs directly on NumPy arrays without
+  requiring the third-party `einops` package.
 
-  Example::
+  Example:
 
-      rearrange(x, "b t (h d) -> b h t d", h=4)
+  ```python
+  rearrange(x, "b t (h d) -> b h t d", h=4)
+  ```
   """
   arr = np.asarray(tensor)
   parsed = _parse_pattern(pattern)
@@ -377,15 +379,17 @@ def rearrange(tensor, pattern: str, **axes_lengths):
 
 
 def repeat(tensor, pattern: str, **axes_lengths):
-  """Repeat and rearrange tensor axes according to an ``einops`` pattern.
+  """Repeat and rearrange tensor axes according to an `einops` pattern.
 
-  Inside ``@par.jit`` this lowers to zero-copy ``expand_dims`` / broadcast
+  Inside `@par.jit` this lowers to zero-copy `expand_dims` / broadcast
   views (materializing only when merged across a broadcast axis or returned as
-  a contiguous buffer).  Outside ``@par.jit`` it runs directly on NumPy arrays.
+  a contiguous buffer).  Outside `@par.jit` it runs directly on NumPy arrays.
 
-  Example::
+  Example:
 
-      repeat(x, "h w -> b (h 2) (w 2)", b=4)
+  ```python
+  repeat(x, "h w -> b (h 2) (w 2)", b=4)
+  ```
   """
   arr = np.asarray(tensor)
   parsed = _parse_pattern(pattern)
@@ -441,15 +445,17 @@ def repeat(tensor, pattern: str, **axes_lengths):
 
 
 def reduce(tensor, pattern: str, reduction, **axes_lengths):
-  """Reduce and rearrange tensor axes according to an ``einops`` pattern.
+  """Reduce and rearrange tensor axes according to an `einops` pattern.
 
-  ``reduction`` may be ``"sum"``, ``"mean"``, ``"min"``, ``"max"``, ``"prod"``,
-  ``"any"``, ``"all"``, an axis-reduction callable ``f(arr, axis=...)``, or any
-  user-defined binary scalar combiner ``combine(acc, elem)``.
+  `reduction` may be `"sum"`, `"mean"`, `"min"`, `"max"`, `"prod"`,
+  `"any"`, `"all"`, an axis-reduction callable `f(arr, axis=...)`, or any
+  user-defined binary scalar combiner `combine(acc, elem)`.
 
-  Example::
+  Example:
 
-      reduce(x, "b c (h 2) (w 2) -> b c h w", "max")
+  ```python
+  reduce(x, "b c (h 2) (w 2) -> b c h w", "max")
+  ```
   """
   arr = np.asarray(tensor)
   parsed = _parse_pattern(pattern)
@@ -818,7 +824,7 @@ def _repeat_staged(el, tensor, pattern, **axes_lengths):
 
 
 def _reduce_custom_binary(el, arr: ArrayVal, axes: list[int], reduction, what: str):
-  """Lower an arbitrary user-defined binary combiner over ``axes`` via ``IndexMap`` / ``IndexReduce``."""
+  """Lower an arbitrary user-defined binary combiner over `axes` via `IndexMap` / `IndexReduce`."""
   for k in axes:
     el.check(cmp("gt", arr.shape[k], 0), "ValueError", f"zero-size array to {what}, which has no identity")
 
@@ -960,7 +966,7 @@ def _parse_shape_tokens(pattern: str) -> tuple[list[str], bool]:
 
 
 def parse_shape(x, pattern: str) -> dict[str, int]:
-  """Parse axis lengths of ``x`` according to an ``einops.parse_shape`` pattern."""
+  """Parse axis lengths of `x` according to an `einops.parse_shape` pattern."""
   arr = np.asarray(x)
   tokens, has_ellipsis = _parse_shape_tokens(pattern)
   n_non_ell = sum(1 for t in tokens if t != _ELLIPSIS)
@@ -1043,7 +1049,7 @@ def _parse_pack_pattern(pattern: str) -> tuple[int, int]:
 
 
 def pack(tensors, pattern: str):
-  """Pack a sequence of tensors along the ``*`` axis per ``einops.pack``."""
+  """Pack a sequence of tensors along the `*` axis per `einops.pack`."""
   n_prefix, n_suffix = _parse_pack_pattern(pattern)
   arrs = [np.asarray(t) for t in tensors]
   if not arrs:
@@ -1117,7 +1123,7 @@ def _pack_staged(el, tensors, pattern):
 
 
 def unpack(tensor, packed_shapes, pattern: str) -> list[np.ndarray]:
-  """Unpack a packed tensor along the ``*`` axis per ``einops.unpack``."""
+  """Unpack a packed tensor along the `*` axis per `einops.unpack`."""
   n_prefix, n_suffix = _parse_pack_pattern(pattern)
   arr = np.asarray(tensor)
   if arr.ndim != n_prefix + 1 + n_suffix:
@@ -1255,7 +1261,7 @@ def _opt_einsum_contract_staged(
   casting="safe",
   use_blas=True,
 ):
-  """Lower ``opt_einsum.contract`` directly onto Parakeet's ``einsum`` + ``index_network`` GVE."""
+  """Lower `opt_einsum.contract` directly onto Parakeet's `einsum` + `index_network` GVE."""
   _ = (optimize, backend, memory_limit, order, use_blas)
   if out is not None and not (isinstance(out, Const) and out.value is None):
     raise el.error(TypeInferenceError, "opt_einsum.contract: out= argument is not supported in compiled code")
@@ -1283,7 +1289,7 @@ def _opt_einsum_contract_path_staged(
   memory_limit=None,
   shapes=False,
 ):
-  """Evaluate ``opt_einsum.contract_path`` at compile time from static ranks/shapes."""
+  """Evaluate `opt_einsum.contract_path` at compile time from static ranks/shapes."""
   if not operands:
     raise el.error(TypeInferenceError, "opt_einsum.contract_path requires subscripts and at least one operand")
   opt_val = el.require_static(optimize, "optimize") if not isinstance(optimize, (str, bool, list, tuple)) else optimize
@@ -1381,7 +1387,7 @@ def _opt_einsum_contract_expression_staged(
   memory_limit=None,
   use_blas=True,
 ):
-  """Stage ``opt_einsum.contract_expression`` as a compile-time callable lowering to ``einsum``."""
+  """Stage `opt_einsum.contract_expression` as a compile-time callable lowering to `einsum`."""
   _ = (optimize, memory_limit, use_blas)
   sub_str = el.require_static(subscripts, "subscripts of opt_einsum.contract_expression")
   const_indices: set[int] = set()
@@ -1401,7 +1407,7 @@ def _opt_einsum_contract_expression_staged(
 
 
 def _call_external_contract_expression(expr_obj):
-  """Wrap an eagerly constructed ``opt_einsum.contract.ContractExpression`` for ``@par.jit``."""
+  """Wrap an eagerly constructed `opt_einsum.contract.ContractExpression` for `@par.jit`."""
 
   def _impl(el, *arrays, backend="numpy", out=None):
     _ = backend
@@ -1429,7 +1435,7 @@ def _call_external_contract_expression(expr_obj):
 
 
 def _register_optional_einops() -> None:
-  """Register ``einops`` helpers when ``einops`` is imported."""
+  """Register `einops` helpers when `einops` is imported."""
   mod = sys.modules.get("einops")
   if mod is None:
     return
@@ -1447,7 +1453,7 @@ def _register_optional_einops() -> None:
 
 
 def _register_optional_opt_einsum() -> None:
-  """Register ``opt_einsum`` helpers when ``opt_einsum`` is imported."""
+  """Register `opt_einsum` helpers when `opt_einsum` is imported."""
   mod = sys.modules.get("opt_einsum")
   if mod is None:
     return

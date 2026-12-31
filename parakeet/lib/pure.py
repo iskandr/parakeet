@@ -90,7 +90,7 @@ def argsort1d(a):
 
 @source(np.searchsorted)
 def searchsorted(a, v):
-  """Index of the first element of sorted 1-d ``a`` that is >= scalar ``v``."""
+  """Index of the first element of sorted 1-d `a` that is >= scalar `v`."""
   lo = 0
   hi = len(a)
   while lo < hi:
@@ -109,7 +109,7 @@ def cross(a, b):
 
 @source(np.convolve)
 def convolve(a, v, mode="full"):
-  """Discrete linear convolution of two 1-d arrays (``mode`` in ``'full'``, ``'same'``, ``'valid'``)."""
+  """Discrete linear convolution of two 1-d arrays (`mode` in `'full'`, `'same'`, `'valid'`)."""
   n = len(a)
   m = len(v)
   if n == 0:
@@ -155,7 +155,7 @@ def convolve(a, v, mode="full"):
 
 @source()
 def _mul_mod(a, b, m):
-  """Overflow-safe ``(a * b) % m`` for positive 64-bit ``m``."""
+  """Overflow-safe `(a * b) % m` for positive 64-bit `m`."""
   if m <= 3037000499:
     return (a * b) % m
   res = 0
@@ -175,7 +175,7 @@ def _mul_mod(a, b, m):
 
 @source()
 def _pow_mod(base, exp, mod):
-  """Three-argument modular exponentiation ``pow(base, exp, mod)`` matching Python semantics."""
+  """Three-argument modular exponentiation `pow(base, exp, mod)` matching Python semantics."""
   if mod == 0:
     raise ValueError("pow() 3rd argument cannot be 0")
   neg_mod = mod < 0
@@ -217,7 +217,7 @@ builtins_range = __builtins__["range"] if isinstance(__builtins__, dict) else __
 
 
 def pmap1(f, x, w=3):
-  """Apply ``f`` to a sliding window of width ``w`` around every element of a
+  """Apply `f` to a sliding window of width `w` around every element of a
   1-d array (windows are truncated at the borders)."""
   n = x.shape[0]
   half = w // 2
@@ -231,7 +231,7 @@ def pmap1(f, x, w=3):
 
 
 def pmap2(f, x, width=(3, 3)):
-  """Apply ``f`` to the ``width``-sized neighbourhood of every element of a
+  """Apply `f` to the `width`-sized neighbourhood of every element of a
   2-d array (neighbourhoods are truncated at the borders)."""
   width_x, width_y = width
   n_rows, n_cols = x.shape
@@ -250,7 +250,7 @@ def pmap2(f, x, width=(3, 3)):
 
 
 def pmap2_trim(f, x, width=(3, 3), step=(1, 1)):
-  """Like :func:`pmap2` but only over interior windows (no border)."""
+  """Like `pmap2` but only over interior windows (no border)."""
   width_x, width_y = width
   step_x, step_y = step
   n_rows, n_cols = x.shape

@@ -36,7 +36,7 @@ class KernelInfo:
 
 
 def _mul_factor_uids(expr: ir.Expr, defs: dict[int, ir.Expr], depth: int = 0) -> set[int]:
-  """Collect variable UIDs appearing as multiplicative factors of ``expr``."""
+  """Collect variable UIDs appearing as multiplicative factors of `expr`."""
   if depth > 8:
     return set()
   if isinstance(expr, ir.Var):
@@ -55,11 +55,11 @@ def _is_small_par_fallback_if(
   loop_info: dict[int, tuple[bool, bool, ir.Expr | None]],
   defs: dict[int, ir.Expr],
 ) -> bool:
-  """Return True if ``s`` is a compiler-generated runtime parallel-threshold
-  dispatch ``if (total >= C) { ParLoop(...); ... } else { small serial fallback }``
-  where ``C <= 4096``, ``orelse`` has no ``While``, and every ``ForRange`` in
-  ``orelse`` is bounded by a multiplicative factor of ``total`` or a constant
-  ``<= C``."""
+  """Return True if `s` is a compiler-generated runtime parallel-threshold
+  dispatch `if (total >= C) { ParLoop(...); ... } else { small serial fallback }`
+  where `C <= 4096`, `orelse` has no `While`, and every `ForRange` in
+  `orelse` is bounded by a multiplicative factor of `total` or a constant
+  `<= C`."""
   if not (
     isinstance(s.cond, ir.Prim)
     and s.cond.op in ("ge", "gt")
@@ -92,9 +92,9 @@ def _entry_has_cpu_loops(
   loop_info: dict[int, tuple[bool, bool, ir.Expr | None]],
   defs: dict[int, ir.Expr] | None = None,
 ) -> bool:
-  """Return True if ``stmts`` contains a direct CPU loop in ``parakeet_entry`` (ignoring
-  ``ParLoop`` bodies, which emit as separate static functions, 1-D chunk-combine
-  loops over ``nchunks``, and small-N serial fallbacks of parallel-threshold
+  """Return True if `stmts` contains a direct CPU loop in `parakeet_entry` (ignoring
+  `ParLoop` bodies, which emit as separate static functions, 1-D chunk-combine
+  loops over `nchunks`, and small-N serial fallbacks of parallel-threshold
   dispatches)."""
   if defs is None:
     counts: dict[int, int] = {}
@@ -126,8 +126,8 @@ _EXT_BUF_SENTINEL = -1
 
 
 def _compute_fresh_bufs(fn: ir.Function) -> frozenset[int]:
-  """Return UIDs of ``Alloc``-defined buffers that never participate in a buffer-to-buffer
-  ``Assign`` or ``CallSub`` output (thus statically disjoint from every other buffer)."""
+  """Return UIDs of `Alloc`-defined buffers that never participate in a buffer-to-buffer
+  `Assign` or `CallSub` output (thus statically disjoint from every other buffer)."""
   alloc_uids: set[int] = set()
   aliased_bufs: set[int] = set()
   for blk in (fn.body, *(sub.body for sub in fn.subfunctions)):
@@ -151,10 +151,10 @@ def _analyze_parloop_distinct_bufs(
 ) -> tuple[dict[int, frozenset[tuple[int, int]]], frozenset[int]]:
   """Fast O(N) forward dataflow analysis for non-fresh buffer variables only.
 
-  Fresh ``Alloc`` buffers (``fresh_bufs``) are already statically disjoint from every
+  Fresh `Alloc` buffers (`fresh_bufs`) are already statically disjoint from every
   other buffer in O(1) without quadratic pair tracking. Only the small set of buffers
-  that participate in ``Assign(BufType)`` (e.g. Jacobi ping-pong swaps) are tracked as
-  pairs, with all external parameter buffers collapsed to ``_EXT_BUF_SENTINEL = -1``.
+  that participate in `Assign(BufType)` (e.g. Jacobi ping-pong swaps) are tracked as
+  pairs, with all external parameter buffers collapsed to `_EXT_BUF_SENTINEL = -1`.
   """
   result: dict[int, frozenset[tuple[int, int]]] = {}
   all_tracked_aliased: set[int] = set()
@@ -289,8 +289,8 @@ _CPU_UID_TOKEN_RE = re.compile(r"\b[a-zA-Z_][a-zA-Z0-9_]*_\d+(?:_d)?\b")
 
 
 def _canonicalize_cpu_worker(k: int, context: str, signature: str, definition: str) -> tuple[str, str]:
-  """Alpha-canonicalize a CPU ``ParLoop`` worker so structurally identical kernels
-  across depths, shapes, or specializations share one content-addressed ``.o`` file."""
+  """Alpha-canonicalize a CPU `ParLoop` worker so structurally identical kernels
+  across depths, shapes, or specializations share one content-addressed `.o` file."""
   raw = f'{context}\n__attribute__((visibility("hidden"))) {signature} {definition}'
   raw = re.sub(rf"\bparakeet_ctx_{k}\b", "parakeet_wctx", raw)
   raw = re.sub(rf"\bparakeet_body_{k}\b", "PARAKEET_WORKER_SYM", raw)
@@ -388,7 +388,7 @@ class HostEmitter(CFamilyEmitter):
   _SIMD_SELECT_MATH_OPS = frozenset({"exp", "log", "tanh"})
 
   def _is_pure_speculative_math_arg(self, e: ir.Expr) -> bool:
-    """True iff ``e`` can be evaluated speculatively before a ternary ``select`` without
+    """True iff `e` can be evaluated speculatively before a ternary `select` without
     risking OOB loads, runtime calls, division/shift traps, or float-to-int cast UB."""
     for x in ir.walk_expr(e):
       if isinstance(x, (ir.Load, ir.RtCall)):
@@ -400,7 +400,7 @@ class HostEmitter(CFamilyEmitter):
     return True
 
   def _hoist_simd_select_math(self, root: ir.Expr, out: list[str], pad: str) -> dict[int, str]:
-    """Hoist pure float32/float64 ``parakeet_simd_{exp,log,tanh}[f]`` calls out of ternary ``select``
+    """Hoist pure float32/float64 `parakeet_simd_{exp,log,tanh}[f]` calls out of ternary `select`
     branches inside SIMD loops so GCC and Clang can vectorize without short-circuit CFGs."""
     hoisted: dict[int, str] = {}
     if self._simd_depth <= 0:
@@ -459,7 +459,7 @@ class HostEmitter(CFamilyEmitter):
 
   @staticmethod
   def _is_affine_loop_index(e: ir.Expr, ind_vars: set[int], body_defs: set[int]) -> tuple[bool, bool]:
-    """Return ``(ok, uses_ind_var)``: True iff ``e`` is a pure affine expression of
+    """Return `(ok, uses_ind_var)`: True iff `e` is a pure affine expression of
     enclosing loop induction vars and loop-invariant vars (no loads, calls, selects,
     or loop-body-defined locals)."""
     if isinstance(e, ir.Const):
@@ -482,10 +482,10 @@ class HostEmitter(CFamilyEmitter):
 
   @staticmethod
   def _lhs_guards_load(e: ir.Expr, ind_vars: set[int], red_accs: set[int] = ()) -> bool:
-    """Conservatively return True if ``e`` may be a bounds or validity guard
-    (e.g. a comparison mentioning an active induction variable outside a ``Load``
-    index, or a bare ``Bool`` variable like ``in_bounds`` / ``nonempty``).
-    Reduction accumulators (``acc = acc || rhs``) are never bounds guards."""
+    """Conservatively return True if `e` may be a bounds or validity guard
+    (e.g. a comparison mentioning an active induction variable outside a `Load`
+    index, or a bare `Bool` variable like `in_bounds` / `nonempty`).
+    Reduction accumulators (`acc = acc || rhs`) are never bounds guards."""
     if isinstance(e, ir.Load):
       return False
     if isinstance(e, ir.Var):
@@ -515,8 +515,8 @@ class HostEmitter(CFamilyEmitter):
     return False
 
   def _can_bitwise_simd_bool(self, lhs: ir.Expr, rhs: ir.Expr) -> bool:
-    """True iff ``lhs && rhs`` / ``lhs || rhs`` inside a ``ForRange(simd=True)`` loop
-    can safely evaluate ``rhs`` unconditionally as bitwise ``&`` / ``|`` without
+    """True iff `lhs && rhs` / `lhs || rhs` inside a `ForRange(simd=True)` loop
+    can safely evaluate `rhs` unconditionally as bitwise `&` / `|` without
     risking traps, division by zero, or unguarded out-of-bounds loads."""
     has_load = False
     for x in ir.walk_expr(rhs):
@@ -553,10 +553,10 @@ class HostEmitter(CFamilyEmitter):
             counts[x.uid] = counts.get(x.uid, 0) + 1
 
   def _analyze_outer_vector_strip(self, s: ir.ForRange):
-    """Analyze a data-parallel outer ``ForRange(simd=True, step=1)`` containing nested
-    invariant-bound scalar ``ForRange`` loops for outer-loop vector strip-mining.
+    """Analyze a data-parallel outer `ForRange(simd=True, step=1)` containing nested
+    invariant-bound scalar `ForRange` loops for outer-loop vector strip-mining.
 
-    Strip-mining the outer loop by ``V`` and interchanging the fixed ``0..V`` SIMD lane
+    Strip-mining the outer loop by `V` and interchanging the fixed `0..V` SIMD lane
     loop inside the nested scalar loops preserves exact per-element evaluation order
     (bit-for-bit identical floating-point results, no associativity required) while
     hoisting uniform index/weight computations and exposing contiguous vector loads."""
@@ -848,7 +848,7 @@ class HostEmitter(CFamilyEmitter):
       return not any(isinstance(x, ir.Var) and x.uid in varying for x in ir.walk_expr(e))
 
     def _extract_unit_shift(e: ir.Expr) -> tuple[ir.Expr | None, bool]:
-      """If ``e`` is ``s.var + uniform`` (or ``uniform + s.var`` or ``s.var``), return ``(uniform_off, True)``."""
+      """If `e` is `s.var + uniform` (or `uniform + s.var` or `s.var`), return `(uniform_off, True)`."""
       if isinstance(e, ir.Var) and e.uid == s.var.uid:
         return None, True
       if isinstance(e, ir.Prim) and e.op == "add" and len(e.args) == 2:
@@ -862,8 +862,8 @@ class HostEmitter(CFamilyEmitter):
     def _match_clamp_unit_shift(
       val: ir.Expr, vdefs: dict[int, ir.Expr]
     ) -> tuple[ir.Expr, ir.Expr | None, ir.Expr] | None:
-      """If ``val`` clamps ``raw = s.var + off`` into ``[0, N - 1]`` with uniform ``off`` and ``N``,
-      return ``(raw_var_or_expr, off_expr, n_expr)``."""
+      """If `val` clamps `raw = s.var + off` into `[0, N - 1]` with uniform `off` and `N`,
+      return `(raw_var_or_expr, off_expr, n_expr)`."""
       if not (isinstance(val, ir.Prim) and val.op == "select" and len(val.args) == 3):
         return None
       c0 = _inline_vlocal(val.args[0], vdefs)
@@ -1012,9 +1012,9 @@ class HostEmitter(CFamilyEmitter):
     out.append(f"{pad}}}")
 
   def _emit_bool_simd_reduction(self, s: ir.ForRange, out: list[str], indent: int) -> bool:
-    """Emit a ``uint8_t`` bitwise accumulator loop for pure boolean ``or``/``and``
+    """Emit a `uint8_t` bitwise accumulator loop for pure boolean `or`/`and`
     reductions so GCC/Clang auto-vectorize them at full byte width (16-64 lanes)
-    instead of bailing on C99 ``bool`` (``i1``) normalization cycles."""
+    instead of bailing on C99 `bool` (`i1`) normalization cycles."""
     red = s.reduction
     if not s.simd or red is None or self._lane_var_exprs:
       return False
@@ -1218,8 +1218,8 @@ class HostEmitter(CFamilyEmitter):
     super().assign(s, out, pad)
 
   def buf_ctype(self, t: ScalarType) -> str:
-    """Use ``uint8_t*`` for host ``Bool`` buffers (ABI-identical to NumPy ``bool_``
-    with 1-byte 0/1 elements, avoiding C99 ``_Bool*`` GCC auto-vectorization stalls)."""
+    """Use `uint8_t*` for host `Bool` buffers (ABI-identical to NumPy `bool_`
+    with 1-byte 0/1 elements, avoiding C99 `_Bool*` GCC auto-vectorization stalls)."""
     return "uint8_t" if t is Bool else self.ctype(t)
 
   def _needs_d(self, uid: int) -> bool:
@@ -1232,11 +1232,11 @@ class HostEmitter(CFamilyEmitter):
     return f"(({ct}*)({buf.name} ? {buf.name}->data : NULL))"
 
   def _compute_need_data_ptr(self, stmts: list[ir.Stmt]) -> set[int]:
-    """Return buffer UIDs that actually use a local ``<buf>_d`` data pointer in host C.
+    """Return buffer UIDs that actually use a local `<buf>_d` data pointer in host C.
 
-    Buffers passed exclusively to device-offloaded ``ParLoop``s, ``CallSub``s, or
-    ``parakeet_export`` never dereference ``<buf>_d`` on the host; omitting unused
-    ``_d`` locals eliminates hundreds of dead pointer variables and ternary updates.
+    Buffers passed exclusively to device-offloaded `ParLoop`s, `CallSub`s, or
+    `parakeet_export` never dereference `<buf>_d` on the host; omitting unused
+    `_d` locals eliminates hundreds of dead pointer variables and ternary updates.
     """
     need: set[int] = set(self.stack_bufs)
     copy_edges: dict[int, set[int]] = {}
@@ -1404,8 +1404,8 @@ class HostEmitter(CFamilyEmitter):
       )
 
   def _emit_host_sync(self, stmts: list[ir.Stmt], out: list[str], pad: str, local_defs: set[int]) -> bool:
-    """Emit per-buffer ``PARAKEET_DEV_SYNC_READ`` / ``PARAKEET_DEV_SYNC_WRITE`` for outer
-    buffers touched by ``stmts``.  Returns True if handled (or no sync needed)."""
+    """Emit per-buffer `PARAKEET_DEV_SYNC_READ` / `PARAKEET_DEV_SYNC_WRITE` for outer
+    buffers touched by `stmts`.  Returns True if handled (or no sync needed)."""
     writes: dict[int, ir.Var] = {}
     reads: dict[int, ir.Var] = {}
     for st in stmts:
@@ -1446,14 +1446,14 @@ class HostEmitter(CFamilyEmitter):
     return True
 
   def _try_emit_scalar_dev_reads(self, s: ir.Stmt, out: list[str], indent: int) -> bool:
-    """For a top-level host scalar read outside loops (e.g. ``x = buf[idx]`` or
-    ``check(buf[0] == 0)``), read only the single element via ``parakeet_dev_read_elem``
+    """For a top-level host scalar read outside loops (e.g. `x = buf[idx]` or
+    `check(buf[0] == 0)`), read only the single element via `parakeet_dev_read_elem`
     (with automatic full-buffer fallback) instead of syncing the entire GPU tensor.
 
     Soundness: never hoists loads out of short-circuit / conditional expressions
-    (``select``, ``and``, ``or``), skips stack-allocated buffers (no ``parakeet_buf*``),
-    and reads fresh ``buf->data`` on the fallback path in case ``parakeet_ensure_host``
-    materialized a ``PARAKEET_DEV_ONLY`` buffer.
+    (`select`, `and`, `or`), skips stack-allocated buffers (no `parakeet_buf*`),
+    and reads fresh `buf->data` on the fallback path in case `parakeet_ensure_host`
+    materialized a `PARAKEET_DEV_ONLY` buffer.
     """
     if not isinstance(s, (ir.Assign, ir.Check)):
       return False
@@ -1635,14 +1635,14 @@ class HostEmitter(CFamilyEmitter):
   # ---- parallel loops ------------------------------------------------------
 
   def loop_signature(self, s: ir.ParLoop, defined: dict[int, ir.Var]) -> tuple[tuple, list[ir.Var]]:
-    """Return ``(signature_key, free_vars)`` for structural body deduplication.
+    """Return `(signature_key, free_vars)` for structural body deduplication.
 
-    ``signature_key`` is a hashable tuple representing ``s.body`` up to
+    `signature_key` is a hashable tuple representing `s.body` up to
     alpha-renaming of local and free variables (preserving scalar/buffer types,
-    constants, ops, checks, and owned buffers).  ``free_vars`` lists the
-    captured outer variables in their order of first appearance in ``s.body``,
-    so any two ``ParLoop``s with equal ``signature_key`` share one compiled C
-    context struct and ``parakeet_body_k`` function without re-emitting C text."""
+    constants, ops, checks, and owned buffers).  `free_vars` lists the
+    captured outer variables in their order of first appearance in `s.body`,
+    so any two `ParLoop`s with equal `signature_key` share one compiled C
+    context struct and `parakeet_body_k` function without re-emitting C text."""
     free: list[ir.Var] = []
     free_index: dict[int, int] = {}
     local_index: dict[int, int] = {s.chunk.uid: -1, s.start.uid: -2, s.stop.uid: -3}
@@ -2048,8 +2048,8 @@ class HostEmitter(CFamilyEmitter):
   def _analyze_parloop_scratch_hoist(
     self, s: ir.ParLoop, free: list[ir.Var]
   ) -> list[tuple[tuple[str, ...], ir.Alloc, str]]:
-    """Find loop-invariant heap ``Alloc``s inside a CPU ``ParLoop`` chunk loop that can be
-    allocated once per chunk before ``for (i = start; i < stop; ++i)`` and released once after."""
+    """Find loop-invariant heap `Alloc`s inside a CPU `ParLoop` chunk loop that can be
+    allocated once per chunk before `for (i = start; i < stop; ++i)` and released once after."""
     non_empty = [st for st in s.body if not (isinstance(st, ir.ReleaseScope) and not st.scope.owned)]
     if len(non_empty) != 1 or not isinstance(non_empty[0], ir.ForRange):
       return []
@@ -2543,14 +2543,14 @@ class HostEmitter(CFamilyEmitter):
 
   def _analyze_device_temps(self) -> None:
     """Identify top-level non-escaping CUDA temporaries eligible for stack-allocated
-    ``PARAKEET_DEV_ONLY`` slots (zero host ``posix_memalign``/``free``) and check whether
-    the function's ``ParLoop`` sequence is statically graph-safe.
+    `PARAKEET_DEV_ONLY` slots (zero host `posix_memalign`/`free`) and check whether
+    the function's `ParLoop` sequence is statically graph-safe.
 
-    Distinguishes truly memory-dependent control flow (``ir.Load`` / impure
-    ``ir.RtCall`` / ``ir.While`` -> ``graph_safe = False``) from scalar/offset
-    input parameter control flow (``ctrl_ia_slots`` / ``ctrl_fa_slots`` hashed
-    into the CUDA Graph & arena ``call_key`` so graph capture remains 100% sound
-    without disabling graphs when constant control scalars like ``n_heads`` are
+    Distinguishes truly memory-dependent control flow (`ir.Load` / impure
+    `ir.RtCall` / `ir.While` -> `graph_safe = False`) from scalar/offset
+    input parameter control flow (`ctrl_ia_slots` / `ctrl_fa_slots` hashed
+    into the CUDA Graph & arena `call_key` so graph capture remains 100% sound
+    without disabling graphs when constant control scalars like `n_heads` are
     passed)."""
     fn = self.fn
     # Map each scalar input parameter and ArrayParam.offset to its ABI slot in ia/fa.
@@ -3114,7 +3114,7 @@ class HostEmitter(CFamilyEmitter):
 
   def _split_deferred_scalar_postlude(self, fn: ir.Function):
     """Split a pure host-scalar tail postlude (e.g. summing tiny GPU partial-reduction
-    buffers for a scalar loss output) into ``parakeet_finish`` so ``parakeet_entry`` can
+    buffers for a scalar loss output) into `parakeet_finish` so `parakeet_entry` can
     launch GPU work asynchronously and overlap Python output decoding behind the GPU."""
     if self.device is None:
       return fn.body, [], [], []
@@ -3493,7 +3493,7 @@ def _compile_lazy_cpu_fallback_worker(
   errors_list: list,
   stack_bufs: dict[int, int],
 ) -> tuple[ctypes.CDLL, object, int]:
-  """Compile a single deferred CPU fallback worker for GPU-eligible loop ``shared_idx``
+  """Compile a single deferred CPU fallback worker for GPU-eligible loop `shared_idx`
   at full host optimization (only invoked if runtime actually falls back to CPU)."""
   s, free, restrict_uids, context, needs_st_blas = recipe
   dummy_fn = ir.Function(f"fallback_{shared_idx}", [], [], [], ir.Scope("function"))
@@ -3689,7 +3689,7 @@ class CModule:
     lazy_source_fn=None,
     lazy_fallback_loader=None,
   ) -> CModule:
-    """Reconstruct a ``CModule`` directly from a disk-cached compiled library."""
+    """Reconstruct a `CModule` directly from a disk-cached compiled library."""
     mod = object.__new__(cls)
     mod._source = None
     mod._lazy_source_fn = lazy_source_fn

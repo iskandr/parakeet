@@ -1,22 +1,22 @@
 """Frontend IR-to-IR Autodiff driver routing all public AD APIs through 5-op SSA AD.
 
-Invoked from :mod:`parakeet.lib.adverbs` for ``par.grad``, ``par.value_and_grad``,
-``par.vjp``, ``par.jvp``, ``par.hvp``, ``par.jacfwd``, ``par.jacrev``, and
-``par.hessian``.
+Invoked from `parakeet.lib.adverbs` for `par.grad`, `par.value_and_grad`,
+`par.vjp`, `par.jvp`, `par.hvp`, `par.jacfwd`, `par.jacrev`, and
+`par.hessian`.
 
 Pipeline:
-  1. Resolve ``argnum`` / ``wrt`` / ``kwargs`` and flatten pytrees
-     (``RaggedArray``, ``Record`` / ``__parakeet_ad_fields__``, ``tuple``).
-  2. Sub-elaborate the primal cleanly inside ``el.in_block(sub_block, sub_scope)``
-     while ``el._ssa_ad_ctx`` captures ``stop_gradient``, ``checkpoint``, and
-     ``@custom_vjp`` / ``@custom_jvp`` / ``@vjp_for`` / ``@jvp_for`` boundaries.
+  1. Resolve `argnum` / `wrt` / `kwargs` and flatten pytrees
+     (`RaggedArray`, `Record` / `__parakeet_ad_fields__`, `tuple`).
+  2. Sub-elaborate the primal cleanly inside `el.in_block(sub_block, sub_scope)`
+     while `el._ssa_ad_ctx` captures `stop_gradient`, `checkpoint`, and
+     `@custom_vjp` / `@custom_jvp` / `@vjp_for` / `@jvp_for` boundaries.
   3. Lift outer captured closures/free variables as read-only parameters.
-  4. Emit 5-op Value SSA directly via ``el.ssa_emitter`` and run ``lift_ssa_loops``.
-  5. Run ``ssa_vjp`` / ``ssa_jvp`` / ``ssa_hvp`` (with ``verify_ssa`` when
-     ``config.verify``), then ``bufferize_ssa_to_ir(ad_ssa_fn)``.
-  6. Inline ``ad_ir_fn.body`` back into ``el.block`` via
-     ``parakeet.syntax.clone.Cloner(subst, home=el.scope)`` (preserving
-     ownership in ``el.scope.owned``) and unflatten results back to exact pytrees.
+  4. Emit 5-op Value SSA directly via `el.ssa_emitter` and run `lift_ssa_loops`.
+  5. Run `ssa_vjp` / `ssa_jvp` / `ssa_hvp` (with `verify_ssa` when
+     `config.verify`), then `bufferize_ssa_to_ir(ad_ssa_fn)`.
+  6. Inline `ad_ir_fn.body` back into `el.block` via
+     `parakeet.syntax.clone.Cloner(subst, home=el.scope)` (preserving
+     ownership in `el.scope.owned`) and unflatten results back to exact pytrees.
 """
 
 from __future__ import annotations
@@ -214,7 +214,7 @@ def _bind_wrt_tree(
   in_record: bool = False,
   allow_static: bool = False,
 ) -> tuple[Any, Any]:
-  """Replace differentiable float leaves with fresh IR params; return ``(bound_arg, slot_tree)``."""
+  """Replace differentiable float leaves with fresh IR params; return `(bound_arg, slot_tree)`."""
   if isinstance(v, RaggedArray):
     vals_in, vals_slot = _bind_wrt_tree(
       el, v.values, params, param_origs, wrt_indices, what, in_record=True, allow_static=allow_static
@@ -297,7 +297,7 @@ def _collect_free_vars(
   subfunctions: list[ir.Function],
   params: list[Var | ArrayParam],
 ) -> tuple[list[Var], list[Var]]:
-  """Return ``(free_scalar_vars, free_buf_vars)`` read in ``body``/``results`` without local def or param."""
+  """Return `(free_scalar_vars, free_buf_vars)` read in `body`/`results` without local def or param."""
   known: set[int] = set()
   for p in params:
     if isinstance(p, ArrayParam):
@@ -389,7 +389,7 @@ def _append_captured_params(
   free_bufs: list[Var],
   known_arrays: dict[int, ArrayVal] | None = None,
 ) -> None:
-  """Append captured outer scalar & buffer vars as read-only params of ``primal_fn``."""
+  """Append captured outer scalar & buffer vars as read-only params of `primal_fn`."""
   seen_s = {p.uid for p in params if isinstance(p, Var)}
   for v in free_scalars:
     if v.uid not in seen_s:
@@ -430,7 +430,7 @@ def _prepare_primal_outputs(
   param_buf_uids: set[int],
   local_buf_uids: set[int] | None = None,
 ) -> tuple[list[Any], Any, list[Expr | ArrayResult], list[tuple[str, int, Any]]]:
-  """Flatten ``raw_out`` and ensure every float/array output is a clean IR result."""
+  """Flatten `raw_out` and ensure every float/array output is a clean IR result."""
   leaves, spec = flatten_tree(raw_out)
   ir_results: list[Expr | ArrayResult] = []
   # Each entry in out_map: ("ir", ir_res_idx, leaf_template) or ("static", -1, leaf_val)
@@ -511,7 +511,7 @@ def _inline_ad_fn(
   split_idx_out: list[int] | None = None,
   ad_ssa_fn: ssa.Function | None = None,
 ) -> list[Any]:
-  """Inline ``ad_ir_fn`` into ``el.block`` using ``Cloner``, preserving buffer ownership."""
+  """Inline `ad_ir_fn` into `el.block` using `Cloner`, preserving buffer ownership."""
   if len(ad_ir_fn.params) != len(param_actuals):
     raise _SSAAdFallback(f"AD param count mismatch: {len(ad_ir_fn.params)} vs {len(param_actuals)}")
   subst: dict[int, Expr] = {}
@@ -589,7 +589,7 @@ def _inline_ad_fn(
 
 
 def _emit_or_lift_ssa(el, ir_fn: Function, *, run_loop_lift: bool = False) -> ssa.Function:
-  """Emit 5-op SSA directly via ``el.ssa_emitter`` (and run SSA loop lifting when requested)."""
+  """Emit 5-op SSA directly via `el.ssa_emitter` (and run SSA loop lifting when requested)."""
   if el is None or not hasattr(el, "ssa_emitter"):
     raise _SSAAdFallback("direct_ssa_unavailable")
   direct_fn, bailout = el.ssa_emitter.emit_function(ir_fn, lift_control_flow=True, verify=True, for_ad=True)
@@ -605,7 +605,7 @@ def _emit_or_lift_ssa(el, ir_fn: Function, *, run_loop_lift: bool = False) -> ss
 
 
 def _lift_and_check_ssa(primal_fn: Function, *, el=None) -> ssa.Function:
-  """Emit 5-op Value SSA directly and reject any unlifted ``LegacyStmt`` cleanly."""
+  """Emit 5-op Value SSA directly and reject any unlifted `LegacyStmt` cleanly."""
   ssa_fn = _emit_or_lift_ssa(el, primal_fn, run_loop_lift=True)
 
   stmt_blame: dict[int, str] = getattr(primal_fn.scope, "_ssa_stmt_blame", {})
@@ -689,7 +689,7 @@ def _lift_and_check_ssa(primal_fn: Function, *, el=None) -> ssa.Function:
 
 
 def _is_packed_callsub_leaf(leaf: Any) -> bool:
-  """Return True if ``_pack_callsub_args`` packs ``leaf`` as a runtime CallSub input."""
+  """Return True if `_pack_callsub_args` packs `leaf` as a runtime CallSub input."""
   if isinstance(leaf, ArrayVal):
     return True
   if isinstance(leaf, Expr):
@@ -785,7 +785,7 @@ def _array_matches_ref(leaf: ArrayVal, ref: ArrayVal) -> bool:
 
 
 def _collect_written_bufs_and_vars(stmts: list[Stmt]) -> tuple[set[int], set[int]]:
-  """Collect buffer and scalar variable UIDs mutated anywhere inside ``stmts``."""
+  """Collect buffer and scalar variable UIDs mutated anywhere inside `stmts`."""
   written_bufs: set[int] = set()
   written_vars: set[int] = set()
   for st in ir.walk_stmts(stmts):
@@ -877,7 +877,7 @@ def _bind_res_ssa_val(
 
 
 def _extract_uniform_scalar_adj(vjp_builder, adj_val: ssa.Val) -> tuple[bool, ssa.Val | Expr | None]:
-  """If ``adj_val`` is a pure loop-invariant broadcast tensor, return ``(True, scalar_expr)``."""
+  """If `adj_val` is a pure loop-invariant broadcast tensor, return `(True, scalar_expr)`."""
   if not isinstance(adj_val, ssa.Val) or not adj_val.is_tensor:
     return False, None
   def_map: dict[int, ssa.Stmt] = {}
@@ -1022,7 +1022,7 @@ def _extract_uniform_scalar_adj(vjp_builder, adj_val: ssa.Val) -> tuple[bool, ss
 
 
 def _make_uniform_scalar_array(dtype: ScalarType, shape: tuple[Expr, ...], scalar: Expr) -> ArrayVal:
-  """Create a zero-cost delayed ``ArrayVal`` representing a uniform broadcast of ``scalar``."""
+  """Create a zero-cost delayed `ArrayVal` representing a uniform broadcast of `scalar`."""
 
   def _fn(_idx: tuple[Expr, ...], _s: Expr = scalar) -> Expr:
     return _s
@@ -1043,7 +1043,7 @@ def _pack_callsub_outputs(
   res_input_map: dict[int, tuple[int, ArrayVal | None]] | None = None,
   res_output_map: dict[int, tuple[int, ArrayVal]] | None = None,
 ) -> tuple[list[Expr | ArrayResult], list[Var], Any]:
-  """Materialize outputs of a subfunction and create matching outer CallSub ``outs`` vars & pytree."""
+  """Materialize outputs of a subfunction and create matching outer CallSub `outs` vars & pytree."""
   leaves, spec = flatten_tree(raw_out)
   sub_results: list[Expr | ArrayResult] = []
   call_outs: list[Var] = []
@@ -1128,7 +1128,7 @@ def _capture_sub_free_vars(
 
 
 def trace_checkpoint_call(el, fn, args: list, kwargs: dict):
-  """Elaborate ``par.checkpoint(fn)(*args, **kwargs)`` as an SSA ``Checkpoint`` hook."""
+  """Elaborate `par.checkpoint(fn)(*args, **kwargs)` as an SSA `Checkpoint` hook."""
   ctx: _SSAADTraceCtx = el._ssa_ad_ctx
   sub_params: list[Var | ArrayParam] = []
   call_args: list[Expr] = []
@@ -1159,7 +1159,7 @@ def _make_ssa_array_val_from_val(v: ssa.Val, name: str) -> tuple[ArrayVal, Array
 
 
 def trace_custom_vjp_call(el, fn, fwd, bwd, args: list, kwargs: dict):
-  """Elaborate ``@custom_vjp`` / ``@vjp_for`` as an SSA ``CustomAD`` hook."""
+  """Elaborate `@custom_vjp` / `@vjp_for` as an SSA `CustomAD` hook."""
   ctx: _SSAADTraceCtx = el._ssa_ad_ctx
   if kwargs:
     raise el.error(UnsupportedError, "custom_vjp functions under grad do not yet accept keyword arguments")
@@ -1518,7 +1518,7 @@ def trace_custom_vjp_call(el, fn, fwd, bwd, args: list, kwargs: dict):
 
 
 def trace_custom_jvp_call(el, fn, jvp_rule, args: list, kwargs: dict, *, flat_args: bool = False):
-  """Elaborate ``@custom_jvp`` / ``@jvp_for`` as an SSA ``CustomAD`` hook."""
+  """Elaborate `@custom_jvp` / `@jvp_for` as an SSA `CustomAD` hook."""
   ctx: _SSAADTraceCtx = el._ssa_ad_ctx
   if kwargs:
     raise el.error(UnsupportedError, "custom_jvp() does not currently support keyword arguments inside jvp()")
@@ -1842,15 +1842,15 @@ def trace_builtin_custom_ad(
   vjp_fn=None,
   jvp_fn=None,
 ):
-  """Elaborate a builtin kernel op as an SSA ``CustomAD`` hook (zero legacy Tape/JVP needed).
+  """Elaborate a builtin kernel op as an SSA `CustomAD` hook (zero legacy Tape/JVP needed).
 
-  - When ``vjp_fn is None`` and ``jvp_fn is None`` (discrete/non-differentiable ops such as
-    ``argsort``, ``topk_indices``, ``filter_pairs``), ``primal_fn(*bound_inputs)`` returns
-    ``raw_out`` directly and SSA AD treats its non-float outputs as zero-derivative constants.
-  - When ``vjp_fn is not None``, ``primal_fn(*bound_inputs)`` returns ``(raw_out, residuals)``
-    and ``vjp_fn(el, residuals, g_out)`` returns a tuple of input cotangents (one per item in
-    ``inputs``, or ``None`` for non-differentiable / unused inputs).
-  - When ``jvp_fn is not None``, ``jvp_fn(el, bound_inputs, tangents)`` returns ``(primal_out, tangent_out)``.
+  - When `vjp_fn is None` and `jvp_fn is None` (discrete/non-differentiable ops such as
+    `argsort`, `topk_indices`, `filter_pairs`), `primal_fn(*bound_inputs)` returns
+    `raw_out` directly and SSA AD treats its non-float outputs as zero-derivative constants.
+  - When `vjp_fn is not None`, `primal_fn(*bound_inputs)` returns `(raw_out, residuals)`
+    and `vjp_fn(el, residuals, g_out)` returns a tuple of input cotangents (one per item in
+    `inputs`, or `None` for non-differentiable / unused inputs).
+  - When `jvp_fn is not None`, `jvp_fn(el, bound_inputs, tangents)` returns `(primal_out, tangent_out)`.
   """
   ctx: _SSAADTraceCtx = el._ssa_ad_ctx
   sub_params: list[Var | ArrayParam] = []
@@ -2375,7 +2375,7 @@ def trace_builtin_custom_ad(
 
 
 def trace_non_diff_call(el, name: str, inputs: list[Any], fn):
-  """Elaborate a discrete/non-differentiable builtin op (zero VJP/JVP) as an opaque ``CustomAD``."""
+  """Elaborate a discrete/non-differentiable builtin op (zero VJP/JVP) as an opaque `CustomAD`."""
   return trace_builtin_custom_ad(el, name, inputs, fn)
 
 
@@ -2385,7 +2385,7 @@ def trace_non_diff_call(el, name: str, inputs: list[Any], fn):
 
 
 def _primal_dim_samples(el, primal_params: list[Var | ArrayParam], param_origs: list[Any]) -> dict[int, int]:
-  """Propagate concrete sample dimensions from the outer elaborator to ``primal_fn`` parameters."""
+  """Propagate concrete sample dimensions from the outer elaborator to `primal_fn` parameters."""
   ds: dict[int, int] = dict(getattr(el, "dim_samples", {}))
   for p, orig in zip(primal_params, param_origs):
     if isinstance(p, ArrayParam) and isinstance(orig, ArrayVal):
@@ -2407,7 +2407,7 @@ def _sub_elaborate_primal(
   param_origs: list[Any] | None = None,
   all_in_vals: list[Any] | None = None,
 ):
-  """Run ``call_cb()`` in an isolated ``(sub_block, sub_scope)`` with legacy tape & JVP disabled."""
+  """Run `call_cb()` in an isolated `(sub_block, sub_scope)` with legacy tape & JVP disabled."""
   sub_block: list[Stmt] = []
   sub_scope = Scope("ssa_ad_primal")
   subfunctions: list[ir.Function] = []
@@ -2602,7 +2602,7 @@ def _check_no_input_buffer_mutation(
 
 
 def differentiate(el, f, argnum, args: list, kwargs: dict, with_value: bool, what: str):
-  """SSA-AD driver for ``par.grad`` and ``par.value_and_grad``."""
+  """SSA-AD driver for `par.grad` and `par.value_and_grad`."""
   targets, single = _resolve_targets(el, f, argnum, args, kwargs, what)
   bound_in_args = [el.bindable(a, "arg") for a in args]
   bound_in_kwargs = {k: el.bindable(v, k) for k, v in kwargs.items()}
@@ -2701,7 +2701,7 @@ def differentiate(el, f, argnum, args: list, kwargs: dict, with_value: bool, wha
 
 
 def vjp_apply(el, fn, primals, cotangent, what: str = "vjp"):
-  """SSA-AD driver for ``par.vjp``."""
+  """SSA-AD driver for `par.vjp`."""
   p_tuple = primals if isinstance(primals, tuple) else (primals,)
   args = [el.bindable(a, "arg") for a in p_tuple]
   ct = el.bindable(cotangent, "cotangent")
@@ -2876,7 +2876,7 @@ def _extract_tangent_actuals(
 
 
 def jvp_call(el, fn, primals, tangents, what: str = "jvp"):
-  """SSA-AD driver for ``par.jvp``."""
+  """SSA-AD driver for `par.jvp`."""
   p_tuple = primals if isinstance(primals, tuple) else (primals,)
   t_tuple = tangents if isinstance(tangents, tuple) else (tangents,)
   if len(p_tuple) != len(t_tuple):
@@ -2967,7 +2967,7 @@ def jvp_call(el, fn, primals, tangents, what: str = "jvp"):
 
 
 def hvp_call(el, fn, primals, tangents, argnum=None, what: str = "hvp"):
-  """SSA-AD driver for ``par.hvp`` (forward-over-reverse ``ssa_hvp``)."""
+  """SSA-AD driver for `par.hvp` (forward-over-reverse `ssa_hvp`)."""
   single_input = not isinstance(primals, tuple)
   p_tuple = (primals,) if single_input else primals
   t_tuple = (tangents,) if single_input else tangents
@@ -3083,7 +3083,7 @@ def hvp_call(el, fn, primals, tangents, argnum=None, what: str = "hvp"):
 
 
 def stop_gradient_val(el, v):
-  """Zero-copy gradient barrier: detach ``v`` from active SSA AD."""
+  """Zero-copy gradient barrier: detach `v` from active SSA AD."""
   if getattr(el, "_ssa_ad_ctx", None) is None:
     return v
   if isinstance(v, RaggedArray):
@@ -3109,7 +3109,7 @@ def stop_gradient_val(el, v):
 
 
 def custom_vjp_call(el, fn, fwd, bwd, args: list, kwargs: dict):
-  """Elaborate a custom VJP call (either ``(fwd, bwd)`` pair or closure-style pullback)."""
+  """Elaborate a custom VJP call (either `(fwd, bwd)` pair or closure-style pullback)."""
   ssa_ctx = getattr(el, "_ssa_ad_ctx", None)
   if ssa_ctx is not None and ssa_ctx.mode in ("vjp", "hvp"):
     return trace_custom_vjp_call(el, fn, fwd, bwd, args, kwargs)
@@ -3125,14 +3125,14 @@ def custom_jvp_call(el, fn, jvp_rule, args: list, kwargs: dict, *, flat_args: bo
 
 
 def checkpoint_call(el, fn, args: list, kwargs: dict):
-  """Rematerialize ``fn(*args, **kwargs)`` during reverse-mode AD."""
+  """Rematerialize `fn(*args, **kwargs)` during reverse-mode AD."""
   if getattr(el, "_ssa_ad_ctx", None) is not None:
     return trace_checkpoint_call(el, fn, args, kwargs)
   return el.call(fn, args, kwargs)
 
 
 def _basis_vector(el, shape: tuple[Expr, ...], elt: ScalarType, flat_idx: Expr) -> ArrayVal:
-  """Delayed 1-hot basis array of ``shape`` with ``1.0`` at flat index ``flat_idx``."""
+  """Delayed 1-hot basis array of `shape` with `1.0` at flat index `flat_idx`."""
   if not shape:
     return el.delayed(elt, (), lambda _: Const(1.0, elt), cost=1)
   strides: list[Expr] = [Const(1, I)] * len(shape)
@@ -3157,7 +3157,7 @@ def _jacobian_leaf_info(el, x, what: str):
 
 
 def jacfwd_call(el, fn, argnum, args: list, kwargs: dict, what: str = "jacfwd"):
-  """Forward-mode Jacobian of ``fn`` with respect to positional argument ``argnum``."""
+  """Forward-mode Jacobian of `fn` with respect to positional argument `argnum`."""
   if kwargs:
     raise el.error(UnsupportedError, f"{what}() does not currently support keyword arguments")
   k = el.static_int(argnum, f"argnum for {what}")
@@ -3204,7 +3204,7 @@ def jacfwd_call(el, fn, argnum, args: list, kwargs: dict, what: str = "jacfwd"):
 
 
 def jacrev_call(el, fn, argnum, args: list, kwargs: dict, what: str = "jacrev"):
-  """Reverse-mode Jacobian of ``fn`` with respect to positional argument ``argnum``."""
+  """Reverse-mode Jacobian of `fn` with respect to positional argument `argnum`."""
   if kwargs:
     raise el.error(UnsupportedError, f"{what}() does not currently support keyword arguments")
   k = el.static_int(argnum, f"argnum for {what}")
@@ -3245,7 +3245,7 @@ def jacrev_call(el, fn, argnum, args: list, kwargs: dict, what: str = "jacrev"):
 
 
 def hessian_call(el, fn, argnum, args: list, kwargs: dict, what: str = "hessian"):
-  """Exact Hessian matrix/tensor via forward-over-reverse ``jacfwd(grad(fn))``."""
+  """Exact Hessian matrix/tensor via forward-over-reverse `jacfwd(grad(fn))`."""
   if kwargs:
     raise el.error(UnsupportedError, f"{what}() does not currently support keyword arguments")
   k = el.static_int(argnum, f"argnum for {what}")

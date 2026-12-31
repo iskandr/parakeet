@@ -3,15 +3,15 @@
 Enforces:
 1. Strict single-assignment SSA discipline (no duplicate SSA value definitions
    anywhere in a function, no use-before-def across nested blocks/regions).
-2. ``TensorGet`` coordinate rank matches ``TensorType.ndim`` and every coordinate
+2. `TensorGet` coordinate rank matches `TensorType.ndim` and every coordinate
    is integer-typed.
-3. ``ssa.Recur`` causal offset cones (every offset tuple is strictly causal /
+3. `ssa.Recur` causal offset cones (every offset tuple is strictly causal /
    lexicographically negative, non-zero, and matches recurrence rank) and field
-   count parity across ``fields``, ``init_regions``, ``predecessors``,
-   ``next_vals``, ``initial``, and ``results``.
-4. ``ssa.Scatter`` enforces ``ordered=True`` whenever ``op == "assign"``, and a
-   valid ``Fold`` or scatter combiner op otherwise.
-5. ``SliceView`` / ``SetItem`` / ``SetSlice`` base & ``view_of`` lineage validity
+   count parity across `fields`, `init_regions`, `predecessors`,
+   `next_vals`, `initial`, and `results`.
+4. `ssa.Scatter` enforces `ordered=True` whenever `op == "assign"`, and a
+   valid `Fold` or scatter combiner op otherwise.
+5. `SliceView` / `SetItem` / `SetSlice` base & `view_of` lineage validity
    and coordinate/slice rank matching.
 """
 
@@ -95,13 +95,13 @@ class _ScopedSet:
 
 
 def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) -> ssa.Function:
-  """Verify all structural, SSA, typing, causality, and lineage invariants of ``fn``.
+  """Verify all structural, SSA, typing, causality, and lineage invariants of `fn`.
 
-  When ``allow_legacy=False``, any :class:`~parakeet.ssa.ir.LegacyStmt` anywhere
-  in ``fn`` fails verification so migrated operator families can assert zero
+  When `allow_legacy=False`, any `LegacyStmt` anywhere
+  in `fn` fails verification so migrated operator families can assert zero
   fallback statements.
 
-  Returns ``fn`` on success; raises :class:`~parakeet.errors.InternalError` on
+  Returns `fn` on success; raises `InternalError` on
   the first violation found.
   """
   all_defined_ssa: set[int] = set()
@@ -477,7 +477,7 @@ def verify_ssa(fn: ssa.Function, phase: str = "", *, allow_legacy: bool = True) 
     in_parallel: bool,
     forbid_parallel_reason: str | None = None,
   ) -> bool:
-    """Validate ``schedule_hint`` and ``op_schedule`` on any of the 5 core SSA ops.
+    """Validate `schedule_hint` and `op_schedule` on any of the 5 core SSA ops.
 
     Returns whether child blocks execute inside a parallel region.
     """

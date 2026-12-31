@@ -1,18 +1,18 @@
 """The frontend: turn a Python function plus argument types into typed loop IR.
 
-The :class:`Elaborator` is a *staged interpreter*.  It walks the Python AST of
+The `Elaborator` is a *staged interpreter*.  It walks the Python AST of
 the function with an environment of compile-time values (see
-:mod:`parakeet.syntax.values`) and emits IR for whatever can only be known at run
+`parakeet.syntax.values`) and emits IR for whatever can only be known at run
 time.  Calls are inlined, closures and tuples disappear, and array expressions
-are fused (see :mod:`parakeet.frontend.arrays`).
+are fused (see `parakeet.frontend.arrays`).
 
 Three things cannot be decided in a single forward pass, and are handled by
 *restarting* elaboration with better assumptions recorded in
-:class:`ElabState`:
+`ElabState`:
 
 * the type of a variable modified in a loop (widened until stable),
 * whether an array expression must be evaluated eagerly,
-* which scalar arguments must be compile-time constants (e.g. ``axis``).
+* which scalar arguments must be compile-time constants (e.g. `axis`).
 """
 
 from __future__ import annotations
@@ -245,7 +245,7 @@ _MISSING_FACT = object()
 
 
 class _TrackedDict(dict):
-  """dict subclass that appends undo/redo records to ``_log`` when checkpointing."""
+  """dict subclass that appends undo/redo records to `_log` when checkpointing."""
 
   __slots__ = ("_log",)
 
@@ -317,7 +317,7 @@ class _TrackedDict(dict):
 
 
 class _TrackedSet(set):
-  """set subclass that appends undo/redo records to ``_log`` when checkpointing."""
+  """set subclass that appends undo/redo records to `_log` when checkpointing."""
 
   __slots__ = ("_log",)
 
@@ -836,7 +836,7 @@ class Elaborator(ArrayMixin):
     init_block: list | None = None,
     unknown_roots: bool = False,
   ):
-    """A mutable twin of a value of type ``vt`` (for variables that merge)."""
+    """A mutable twin of a value of type `vt` (for variables that merge)."""
     tag = vt[0]
     name = _sanitize(name)
     if tag == "s":
@@ -1251,7 +1251,7 @@ class Elaborator(ArrayMixin):
     return obj
 
   def require_static(self, v, what: str):
-    """Return the Python value of ``v``, which must be known at compile time."""
+    """Return the Python value of `v`, which must be known at compile time."""
     if isinstance(v, Const):
       return v.value
     if isinstance(v, Expr):
@@ -1373,7 +1373,7 @@ class Elaborator(ArrayMixin):
 
   def _check_returned_delayed_views(self, v) -> None:
     """If multiple returned arrays share an unmaterialized delayed view root
-    (e.g. ``return base, base[1:]``), materialize the root so the returned
+    (e.g. `return base, base[1:]`), materialize the root so the returned
     NumPy arrays share memory as expected."""
     seen: dict[int, ArrayVal] = {}
 
@@ -2067,7 +2067,7 @@ class Elaborator(ArrayMixin):
     raise self.error(TypeInferenceError, "super() takes 0 or 2 arguments inside @jit", node)
 
   def _construct_record_class(self, cls: type, args: list, kwargs: dict, node):
-    """Construct a non-dataclass ``@par.record`` / ``par.nn.Module`` object via its ``__init__``."""
+    """Construct a non-dataclass `@par.record` / `par.nn.Module` object via its `__init__`."""
     init_fn = None
     for base in cls.__mro__:
       if base is object:
@@ -2279,7 +2279,7 @@ class Elaborator(ArrayMixin):
       raise self.error(UnsupportedError, "unsupported assignment target", target)
 
   def _mangle_private_attr(self, name: str) -> str:
-    """Apply CPython's syntactic private-attribute name mangling (``__x`` -> ``_Class__x``)."""
+    """Apply CPython's syntactic private-attribute name mangling (`__x` -> `_Class__x`)."""
     if not (name.startswith("__") and not name.endswith("__")):
       return name
     f: Frame | None = self.frame
@@ -2300,7 +2300,7 @@ class Elaborator(ArrayMixin):
 
   def _assign_attribute(self, target: ast.Attribute, v) -> None:
     """Functional local field rebinding on non-frozen dataclasses:
-    ``obj.x = v`` or ``obj.a.b = v`` rebuilds the compile-time Record chain
+    `obj.x = v` or `obj.a.b = v` rebuilds the compile-time Record chain
     and rebinds the local root variable (value semantics, zero heap mutation)."""
     attrs: list[str] = []
     cur: ast.expr = target
@@ -2390,7 +2390,7 @@ class Elaborator(ArrayMixin):
     raise self.error(TypeInferenceError, f"cannot unpack {describe(v)}", node)
 
   def unpack_starred(self, v, n_pre: int, n_post: int, node=None) -> tuple[list, Any, list]:
-    """Unpack ``a, *mid, b = v`` for tuples, static lists, ranges, vecs, and arrays."""
+    """Unpack `a, *mid, b = v` for tuples, static lists, ranges, vecs, and arrays."""
     min_len = n_pre + n_post
     if isinstance(v, ListVal):
       v = tuple(v.items)
@@ -2727,8 +2727,8 @@ class Elaborator(ArrayMixin):
     return False
 
   def _eval_bool_with_envs(self, node: ast.expr) -> tuple[Expr, dict, dict]:
-    """Evaluate a boolean test, returning ``(cond, true_env, false_env)`` while preserving
-    short-circuit ``:=`` bindings on the branch guaranteed to have executed them (#662)."""
+    """Evaluate a boolean test, returning `(cond, true_env, false_env)` while preserving
+    short-circuit `:=` bindings on the branch guaranteed to have executed them (#662)."""
     if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not) and self._has_short_circuit_walrus(node.operand):
       c, t_env, f_env = self._eval_bool_with_envs(node.operand)
       return ops.lnot(c), f_env, t_env
@@ -3665,7 +3665,7 @@ class Elaborator(ArrayMixin):
     return self._exec_for_iterable(node, it)
 
   def _exec_for_product(self, node: ast.For, prod: ProductVal) -> bool:
-    """Lower ``for a, b, ... in itertools.product(p0, p1, ...):`` directly to nested loops."""
+    """Lower `for a, b, ... in itertools.product(p0, p1, ...):` directly to nested loops."""
     pools = prod.items
     if not pools:
       return False
@@ -3710,7 +3710,7 @@ class Elaborator(ArrayMixin):
     return False
 
   def _exec_for_batched(self, node: ast.For, bval: BatchedVal) -> bool:
-    """Lower ``for batch in itertools.batched(arr, n):`` into a chunked slice loop."""
+    """Lower `for batch in itertools.batched(arr, n):` into a chunked slice loop."""
     arr = self.as_array(bval.item, "itertools.batched() argument")
     if arr.rank == 0:
       raise self.error(TypeInferenceError, "itertools.batched() requires a 1-d or higher array", node)
@@ -3847,7 +3847,7 @@ class Elaborator(ArrayMixin):
     return self.exec_block(node.orelse)
 
   def iter_source(self, v, node=None, end_checks=None):
-    """``(length, getter)`` for a value being iterated at run time."""
+    """`(length, getter)` for a value being iterated at run time."""
     if isinstance(v, (local_groups.GroupMap, local_groups.Items)):
       en = local_groups.freeze(self, v) if isinstance(v, local_groups.GroupMap) else v.entries
       perm = en.get_permutation(self)
@@ -4565,7 +4565,7 @@ class Elaborator(ArrayMixin):
     return VecVal(buf, length, cap, elt, slot, self.scope)
 
   def _alloc_vec_from_array(self, arr: ArrayVal, elt: ScalarType, hint_key=None) -> VecVal:
-    """Materialize a 1-d :class:`ArrayVal` into a growable :class:`VecVal`."""
+    """Materialize a 1-d `ArrayVal` into a growable `VecVal`."""
     elt = elt.strong
     if hint_key is not None and hint_key not in self.state.hints:
       self.state.hints[hint_key] = elt
@@ -5370,8 +5370,8 @@ class Elaborator(ArrayMixin):
   def _record_dunder(obj, dunder: str) -> pytypes.FunctionType | None:
     """Look up a user-defined Python dunder method on a compile-time record class.
 
-    Synthetic methods generated via ``exec`` (such as ``@dataclass`` ``__eq__`` /
-    ``__lt__`` with ``co_filename == '<string>'``) are skipped so they fall
+    Synthetic methods generated via `exec` (such as `@dataclass` `__eq__` /
+    `__lt__` with `co_filename == '<string>'`) are skipped so they fall
     through to structural record handling rather than failing AST inspection."""
     rec = record_type(obj)
     if rec is None or rec.cls is dict:
@@ -5740,12 +5740,12 @@ class Elaborator(ArrayMixin):
 
   @staticmethod
   def _is_byte_value(v) -> bool:
-    """True when ``v`` is a ``uint8`` scalar expression or ``uint8`` array."""
+    """True when `v` is a `uint8` scalar expression or `uint8` array."""
     return (isinstance(v, Expr) and v.type.name == "uint8") or (isinstance(v, ArrayVal) and v.elt.name == "uint8")
 
   def _char_dict_lut(self, mapping: dict, index, default=None, node=None):
-    """Lower a constant single-ASCII-char dict lookup ``d[ch]`` / ``d.get(ch, default)``
-    over a ``uint8`` scalar or array to a static 256-entry L1-resident lookup table."""
+    """Lower a constant single-ASCII-char dict lookup `d[ch]` / `d.get(ch, default)`
+    over a `uint8` scalar or array to a static 256-entry L1-resident lookup table."""
     if not mapping or not self._is_byte_value(index):
       return None
     if not all(isinstance(k, str) and len(k) == 1 and ord(k) < 128 for k in mapping):
@@ -5926,9 +5926,9 @@ class Elaborator(ArrayMixin):
     return self.call(fn, args, kwargs, node)
 
   def _direct_1d_range_slice(self, expr_n: ast.AST, target: ast.AST, source, n_len: Expr) -> ArrayVal | None:
-    """When iterating ``for i in range(n)`` (start=0, step=1), turn a direct
-    1-D subscript ``arr[i]`` into ``arr`` (or ``arr[:n]`` with one hoisted
-    bounds check) so the resulting ``IndexScatter`` has no per-element bounds
+    """When iterating `for i in range(n)` (start=0, step=1), turn a direct
+    1-D subscript `arr[i]` into `arr` (or `arr[:n]` with one hoisted
+    bounds check) so the resulting `IndexScatter` has no per-element bounds
     checks and fuses cleanly with sibling scatters."""
     if (
       not isinstance(target, ast.Name)
@@ -5966,8 +5966,8 @@ class Elaborator(ArrayMixin):
     return None
 
   def _scatter_from_genexp(self, n_node: ast.expr, gen_node: ast.GeneratorExp | ast.ListComp, call_node: ast.Call):
-    """Lower ``par.scatter_add(n, ((key, val) for target in iter [if ...]))``
-    directly to a single guarded :class:`IndexScatter` with zero intermediate arrays."""
+    """Lower `par.scatter_add(n, ((key, val) for target in iter [if ...]))`
+    directly to a single guarded `IndexScatter` with zero intermediate arrays."""
     from ..lib.adverbs import _scatter_add_impl
     from ..ndtypes import Bool
 
@@ -6079,9 +6079,9 @@ class Elaborator(ArrayMixin):
     return out
 
   def _try_invert_scatter_comp(self, node, elt: ast.expr, b_name: str, stop_expr: Expr):
-    """Invert pull-style histogram comprehensions into O(N) ``IndexScatter``:
-    - ``[np.sum(vals[idx == b]) for b in range(n)]`` (and ``.sum()``, ``& mask``, ``np.where(..., 0)``, counts)
-    - ``[sum(vals[i] for i in range(N) if idx[i] == b) for b in range(n)]`` (and ``zip``, extra ``if``s)."""
+    """Invert pull-style histogram comprehensions into O(N) `IndexScatter`:
+    - `[np.sum(vals[idx == b]) for b in range(n)]` (and `.sum()`, `& mask`, `np.where(..., 0)`, counts)
+    - `[sum(vals[i] for i in range(N) if idx[i] == b) for b in range(n)]` (and `zip`, extra `if`s)."""
     import numpy as _np
 
     from ..lib.adverbs import _scatter_add_impl
@@ -6362,7 +6362,7 @@ class Elaborator(ArrayMixin):
     return False
 
   def _ragged_comprehension(self, length: Expr, getter, body, node) -> RaggedArray:
-    """Lower a 1D variable-length comprehension over ragged inputs to two-pass ``IndexExpand``."""
+    """Lower a 1D variable-length comprehension over ragged inputs to two-pass `IndexExpand`."""
     from ..lib.expand_lib import _check_pure
     from ..syntax.ir import IndexExpand
 

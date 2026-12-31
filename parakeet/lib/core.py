@@ -1,9 +1,9 @@
 """Registry of library functions plus the core building blocks they share.
 
-A *staged implementation* is a Python function ``impl(el, *args, **kwargs)``
-that receives compile-time values and uses the elaborator ``el`` to build IR.
+A *staged implementation* is a Python function `impl(el, *args, **kwargs)`
+that receives compile-time values and uses the elaborator `el` to build IR.
 Implementations are registered against the Python objects they stand for
-(``np.zeros``, ``len``, ...) so user code keeps calling the ordinary names.
+(`np.zeros`, `len`, ...) so user code keeps calling the ordinary names.
 """
 
 from __future__ import annotations
@@ -61,13 +61,13 @@ def register(
 
   Optional lightweight cross-version compatibility helpers:
 
-  * ``aliases``: maps renamed upstream keyword arguments to the handler's
-    canonical parameter name (e.g. ``{"shape": "newshape"}`` or
-    ``{"correction": "ddof"}``). Passing both old and new names raises a
-    :class:`TypeInferenceError`.
-  * ``compat_defaults``: maps newly added optional upstream keyword arguments
-    to their accepted no-op default values (e.g. ``{"device": (None, "cpu")}``).
-    Passing a non-default unsupported value raises :class:`UnsupportedError`.
+  * `aliases`: maps renamed upstream keyword arguments to the handler's
+    canonical parameter name (e.g. `{"shape": "newshape"}` or
+    `{"correction": "ddof"}`). Passing both old and new names raises a
+    `TypeInferenceError`.
+  * `compat_defaults`: maps newly added optional upstream keyword arguments
+    to their accepted no-op default values (e.g. `{"device": (None, "cpu")}`).
+    Passing a non-default unsupported value raises `UnsupportedError`.
   """
 
   def deco(impl):
@@ -298,7 +298,7 @@ def suggest_attribute(name: str) -> str | None:
 
 
 def convert(el, type: ScalarType, x=None):
-  """``float(x)``, ``np.float32(x)``, ``int(x)``... for scalars and arrays."""
+  """`float(x)`, `np.float32(x)`, `int(x)`... for scalars and arrays."""
   if x is None:
     return Const(0, type)
   if type.weak and type.kind == "b":
@@ -339,7 +339,7 @@ def call_ufunc(el, uf: prims.UFunc, *args, dtype=None, out=None, where=None):
 
 
 def array_literal(el, items: list, dtype: ScalarType | None = None) -> ArrayVal:
-  """``[a, b, c]`` / ``np.array((a, b, c))``: stack scalars or arrays."""
+  """`[a, b, c]` / `np.array((a, b, c))`: stack scalars or arrays."""
   if not items:
     return el.alloc_array(dtype or Float64, (ZERO,))
   items = [el.as_array(x) if isinstance(x, (tuple, RangeVal)) else x for x in items]
@@ -389,7 +389,7 @@ def array_literal(el, items: list, dtype: ScalarType | None = None) -> ArrayVal:
 
 
 def stack_arrays(el, arrays: list[ArrayVal], axis: int = 0, dtype: ScalarType | None = None) -> ArrayVal:
-  """New array with ``arrays`` stacked along a new ``axis``."""
+  """New array with `arrays` stacked along a new `axis`."""
   elt = dtype
   if elt is None:
     elt = arrays[0].elt
@@ -448,13 +448,13 @@ def stack_arrays(el, arrays: list[ArrayVal], axis: int = 0, dtype: ScalarType | 
 
 @contextlib.contextmanager
 def packing(el, out: ArrayVal):
-  """Context helper for assembling ``out`` from parts."""
+  """Context helper for assembling `out` from parts."""
   parts: list = []
   yield parts
 
 
 def element_view(arr: ArrayVal, k: int) -> ArrayVal:
-  """Element ``k`` of a 1-d array as a 0-d view."""
+  """Element `k` of a 1-d array as a 0-d view."""
   return ArrayVal(arr.elt, (), buf=arr.buf, offset=ops.iadd(arr.offset, Const(k, I)), strides=(), roots=arr.roots)
 
 
@@ -490,7 +490,7 @@ def _defined_vars(block: list) -> set[int]:
 
 
 def outer_expr(el, e: Expr, inner: set[int]) -> Expr | None:
-  """Rewrite ``e`` so it no longer mentions variables defined in ``inner``."""
+  """Rewrite `e` so it no longer mentions variables defined in `inner`."""
   from ..transforms.lowering import outer_expr as _outer_expr
 
   return _outer_expr(el.pure_defs, e, inner)
@@ -504,16 +504,16 @@ def build_map(
   *,
   wrap_record_array: bool = False,
 ) -> ArrayVal:
-  """Array whose element (or sub-array) at ``idx`` is ``fn(idx)``.
+  """Array whose element (or sub-array) at `idx` is `fn(idx)`.
 
-  ``fn`` is elaborated once in a scratch block to learn the result type; if
+  `fn` is elaborated once in a scratch block to learn the result type; if
   it yields scalars the result stays delayed so it fuses with its consumer.
   """
   return plain_map(el, shape, fn, what, wrap_record_array=wrap_record_array)
 
 
 def _flatten_map_tree(el, node, inner_vars: set[int], what: str) -> tuple[tuple, list[tuple]]:
-  """Recursively flatten a nested tuple/record return value of ``map`` into ``(tree, leaf_specs)``."""
+  """Recursively flatten a nested tuple/record return value of `map` into `(tree, leaf_specs)`."""
   from ..syntax.records import record_type as _record_type
 
   rec = _record_type(node)
@@ -547,7 +547,7 @@ def _flatten_map_tree(el, node, inner_vars: set[int], what: str) -> tuple[tuple,
 
 
 def _extract_map_leaves(el, node, tree: tuple) -> tuple:
-  """Extract flat leaf values from a nested tuple/record matching ``tree``."""
+  """Extract flat leaf values from a nested tuple/record matching `tree`."""
   out: list = []
 
   def walk(val, spec: tuple) -> None:
@@ -602,12 +602,12 @@ def _rebuild_map_tree(tree: tuple, flat_outs: tuple, *, wrap_record_array_rank: 
 
 
 def _block_has_external_side_effects(blk: list) -> bool:
-  """True iff ``blk`` writes to a buffer not locally allocated inside ``blk`` or invokes
-  an impure ``RtCall`` / ``CallSub``.
+  """True iff `blk` writes to a buffer not locally allocated inside `blk` or invokes
+  an impure `RtCall` / `CallSub`.
 
-  A ``par.map`` / ``par.imap`` body with external side effects must materialize eagerly
-  rather than returning a lazy ``el.delayed`` view; otherwise discarding the return value
-  silently drops writes under ``fusion=True`` (#708), consuming it twice duplicates writes,
+  A `par.map` / `par.imap` body with external side effects must materialize eagerly
+  rather than returning a lazy `el.delayed` view; otherwise discarding the return value
+  silently drops writes under `fusion=True` (#708), consuming it twice duplicates writes,
   and reading the mutated buffer before consuming the result reorders memory effects.
   """
   local_allocs = {st.var.uid for st in walk_stmts(blk) if isinstance(st, Alloc)}
@@ -920,7 +920,7 @@ def _tuple_map(el, shape, fn, specs, what, *, use_for_nest: bool = False):
 
 
 def sub_view(el, arr: ArrayVal, idx) -> ArrayVal:
-  """``arr[idx]`` for a full leading index (a view of the trailing dims)."""
+  """`arr[idx]` for a full leading index (a view of the trailing dims)."""
   lead = len(idx)
   mapping = [(None, i, ZERO) for i in idx] + [(k, ZERO, ops.ONE) for k in range(arr.rank - lead)]
   return el.remap(arr, arr.shape[lead:], mapping, consumed=True)
@@ -932,8 +932,8 @@ def sub_view(el, arr: ArrayVal, idx) -> ArrayVal:
 
 
 def _is_lossless_widening(src, dst) -> bool:
-  """True when casting ``src -> dst`` preserves every value without narrowing or
-  truthiness collapse (e.g. ``int64 -> bool`` is NOT value-preserving)."""
+  """True when casting `src -> dst` preserves every value without narrowing or
+  truthiness collapse (e.g. `int64 -> bool` is NOT value-preserving)."""
   if src.strong is dst.strong:
     return True
   if dst.kind == "b":
@@ -979,7 +979,7 @@ def _fast_associative_combiner(
   python: bool = False,
 ) -> tuple[ScalarType, bool, str] | None:
   """Resolve accumulator type and canonical associative op for a known ufunc
-  without running speculative ``el.trial()`` probing."""
+  without running speculative `el.trial()` probing."""
   if uf.name not in _KNOWN_ASSOC_UFUNCS:
     return None
   for _ in range(6):
@@ -1048,11 +1048,11 @@ def _same_tree_shape(a: tuple, b: tuple) -> bool:
 def _try_flatten_scalar_tree(
   el, node, what: str, expected_tree: tuple | None = None
 ) -> tuple[tuple, list[Expr]] | None:
-  """Recursively flatten a nested tuple/record of scalar leaves into ``(tree, flat_exprs)``.
+  """Recursively flatten a nested tuple/record of scalar leaves into `(tree, flat_exprs)`.
 
-  When ``expected_tree`` is provided, ``dict`` records with matching key sets are
-  aligned by key name (regardless of insertion order) to match ``expected_tree``.
-  Returns ``None`` if any leaf is a non-0d array or non-scalar value.
+  When `expected_tree` is provided, `dict` records with matching key sets are
+  aligned by key name (regardless of insertion order) to match `expected_tree`.
+  Returns `None` if any leaf is a non-0d array or non-scalar value.
   """
   from ..syntax.records import record_type as _record_type
 
@@ -1192,7 +1192,7 @@ def _reduce_structured_values(
   what: str = "reduce",
   assume_associative: bool | None = None,
 ):
-  """Fold ``combine(state, scalar) -> state`` over scalars ``elem(idx)`` with a structured ``init``."""
+  """Fold `combine(state, scalar) -> state` over scalars `elem(idx)` with a structured `init`."""
   parsed = _try_flatten_scalar_tree(el, init, what)
   if parsed is None:
     # Structured init contains non-0d arrays: run a sequential fold over unraveled indices.
@@ -1273,10 +1273,10 @@ def reduce_values(
   known_python: bool = False,
   elem_type: ScalarType | None = None,
 ):
-  """Fold ``combine`` over the scalars ``elem(idx)`` for all ``idx`` in ``shape``.
+  """Fold `combine` over the scalars `elem(idx)` for all `idx` in `shape`.
 
-  Runs as a chunked parallel reduction when ``combine`` is a recognised
-  associative primitive (or ``assume_associative`` says so).
+  Runs as a chunked parallel reduction when `combine` is a recognised
+  associative primitive (or `assume_associative` says so).
   """
   shape = tuple(el.tmp(d, "n") for d in shape)
   probe: tuple[Var, ...] | None = None
@@ -1441,7 +1441,7 @@ def reduce_arrays(el, n: Expr, elem: Callable[[Expr], Any], combine, init=None, 
 
 
 def _scan_structured_values(el, n: Expr, elem, combine, init, x_type: ScalarType, what: str = "scan"):
-  """Running fold over a 1-d sequence of scalars with a structured tuple/record ``init``."""
+  """Running fold over a 1-d sequence of scalars with a structured tuple/record `init`."""
   parsed = _try_flatten_scalar_tree(el, init, what)
   if parsed is None:
     raise el.error(UnsupportedError, f"{what}() with an array-valued 'init' is not supported")
@@ -1565,7 +1565,7 @@ def scan_values(el, n: Expr, elem, combine, init=None, what: str = "scan"):
 
 
 def _associative_op(el, combine, acc_type, x_type) -> str | None:
-  """Return the associative primitive name (or ``"structured"``) if ``combine`` may be regrouped, else None."""
+  """Return the associative primitive name (or `"structured"`) if `combine` may be regrouped, else None."""
   a, x = Var("acc", acc_type), Var("x", x_type)
   el.loop_depth += 1
   try:
@@ -1598,7 +1598,7 @@ def _is_associative(el, combine, acc_type, x_type) -> bool:
 def along_axis(
   el, arr: ArrayVal, axis: int, fn: Callable[[ArrayVal], Any], what: str = "reduction", *, stream=False
 ) -> Any:
-  """Apply ``fn`` to every 1-d slice of ``arr`` along ``axis`` (delayed)."""
+  """Apply `fn` to every 1-d slice of `arr` along `axis` (delayed)."""
   if arr.rank == 1:
     return fn(arr)
   if not stream and arr.buf is None and arr.cost > CHEAP_COST:

@@ -1,4 +1,4 @@
-"""User-facing entry points: the ``@jit`` decorator and specialization cache."""
+"""User-facing entry points: the `@jit` decorator and specialization cache."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ _UNBOUND = object()
 
 
 def _run_with_fixups(spec, leaves, fixups):
-  """Run ``spec._run(leaves)`` and always flush writeback ``fixups`` even on exception (#886)."""
+  """Run `spec._run(leaves)` and always flush writeback `fixups` even on exception (#886)."""
   try:
     return spec._run(leaves)
   finally:
@@ -78,8 +78,8 @@ _IMMUTABLE_EXACT_TYPES = frozenset(
 
 
 def _is_immutable_implicit(obj, depth: int = 0) -> bool:
-  """True iff ``obj``'s ``sig.classify`` result and runtime leaves are
-  guaranteed invariant for as long as ``getter() is obj``."""
+  """True iff `obj`'s `sig.classify` result and runtime leaves are
+  guaranteed invariant for as long as `getter() is obj`."""
   t = type(obj)
   if t in _IMMUTABLE_EXACT_TYPES:
     return True
@@ -114,7 +114,7 @@ _rng_calls = 0
 
 
 def seed(value: int | None = None) -> None:
-  """Seed the random number generator used by ``np.random`` in compiled code.
+  """Seed the random number generator used by `np.random` in compiled code.
 
   Compiled code has its own counter-based generator (it must be usable from
   many threads and on GPUs), so streams differ from NumPy's, but are
@@ -171,7 +171,7 @@ _PY_EXC = {
 
 
 def _raw_bytes_view(arr: np.ndarray) -> np.ndarray:
-  """Return a ``uint8`` view of shape ``(*arr.shape, arr.itemsize)`` covering ``arr``'s exact bytes."""
+  """Return a `uint8` view of shape `(*arr.shape, arr.itemsize)` covering `arr`'s exact bytes."""
   iface = {
     "data": (arr.ctypes.data, not arr.flags.writeable),
     "shape": (*arr.shape, arr.itemsize),
@@ -204,7 +204,7 @@ def _deferred_copies_may_overlap(a: _DeferredCopy, b: _DeferredCopy) -> bool:
 
 
 def _deferred_copies_alias_1d_span(a: _DeferredCopy, b: _DeferredCopy) -> bool:
-  """True iff ``a`` and ``b`` are overlapping 1-D equal-positive-stride views of the same AoS field."""
+  """True iff `a` and `b` are overlapping 1-D equal-positive-stride views of the same AoS field."""
   oa, ob = a.original, b.original
   if oa.ndim != 1 or ob.ndim != 1 or oa.size == 0 or ob.size == 0:
     return False
@@ -226,8 +226,8 @@ def _materialize_shared_byte_span(origs: list[np.ndarray]) -> tuple[dict[tuple, 
   offset, alignment, rank, or signed strides) into ONE aligned backing byte span so
   every byte-level overlap is preserved identically across all typed views.
 
-  Returns ``(view_key_to_array, span_id)`` when representable in the compiled ABI,
-  or ``None`` when no aligned typed-pointer layout can preserve exact byte aliasing.
+  Returns `(view_key_to_array, span_id)` when representable in the compiled ABI,
+  or `None` when no aligned typed-pointer layout can preserve exact byte aliasing.
   """
   distinct_map: dict[tuple, np.ndarray] = {}
   for o in origs:
@@ -424,7 +424,7 @@ def _materialize_shared_byte_span(origs: list[np.ndarray]) -> tuple[dict[tuple, 
 
 
 def _rewrite_leaf_layouts(key, leaves: list, replaced: set[int], pos: list[int]):
-  """Update ``("a", elt, ndim, layout, ...)`` keys for leaves replaced by strided shared views."""
+  """Update `("a", elt, ndim, layout, ...)` keys for leaves replaced by strided shared views."""
   tag = key[0]
   if tag == "s" or tag == "c":
     pos[0] += 1
@@ -461,8 +461,8 @@ def _resolve_overlapping_leaves(
   aligned shared backing span BEFORE specialization lookup so layouts, strides, and live
   byte-level aliasing stay exact.
 
-  Returns ``(arg_keys2, cell_keys2, leaf_backing)`` where ``leaf_backing[id(view)]`` maps
-  each materialized shared view to ``(original_array, span_id)``.
+  Returns `(arg_keys2, cell_keys2, leaf_backing)` where `leaf_backing[id(view)]` maps
+  each materialized shared view to `(original_array, span_id)`.
   """
   leaf_backing: dict[int, tuple[np.ndarray, int]] = {}
   eager_fixups = [(orig, conv) for orig, conv in fixups if not isinstance(conv, _DeferredCopy)]
@@ -710,7 +710,7 @@ class Specialization:
     lazy_compile_ctx: tuple,
     algebra_source: tuple,
   ) -> Specialization:
-    """Construct a ready-to-execute ``Specialization`` from disk without running frontend IR passes."""
+    """Construct a ready-to-execute `Specialization` from disk without running frontend IR passes."""
     spec = object.__new__(cls)
     spec.name = name
     spec.keys = keys
@@ -833,7 +833,7 @@ class Specialization:
   @property
   def operators(self) -> str:
     """The function as the frontend produced it: array operators (map, reduce)
-    over index spaces, before the passes of :mod:`parakeet.transforms.pipeline`."""
+    over index spaces, before the passes of `parakeet.transforms.pipeline`."""
     ops_text = self.elaborated.operators
     if ops_text is None:
       thunk = self.elaborated._operators_thunk
@@ -844,11 +844,11 @@ class Specialization:
 
   @property
   def algebra(self):
-    """Inferred algebraic properties and ``AlgebraicGraph`` for this specialization.
+    """Inferred algebraic properties and `AlgebraicGraph` for this specialization.
 
     Inferred lazily for the specialized argument types, ranks, and layouts
-    (matching :func:`parakeet.inspect_algebraic_properties`) and cached on this
-    :class:`Specialization`.
+    (matching `parakeet.inspect_algebraic_properties`) and cached on this
+    `Specialization`.
     """
     if self._algebra_cache is None:
       from .transforms.algebraic_properties import _inspect_lock, summarize_function_ir
@@ -876,7 +876,7 @@ class Specialization:
 
   @property
   def algebraic_signature(self):
-    """Post-specialization algebraic type signature for this compiled :class:`Specialization`.
+    """Post-specialization algebraic type signature for this compiled `Specialization`.
 
     Lazily inferred on first access (zero compile-time overhead during compilation) and cached.
     Reports qualified exactness, caveats, monoid classification, identity/absorbing elements,
@@ -901,9 +901,9 @@ class Specialization:
   def footprint(self):
     """Estimated peak live memory footprint (inputs + intermediates) for this specialization.
 
-    Computed lazily via :func:`parakeet.transforms.memory_budget.estimate_peak_footprint`
+    Computed lazily via `parakeet.transforms.memory_budget.estimate_peak_footprint`
     using the specialization's sampled dimensions and cached on this
-    :class:`Specialization`.
+    `Specialization`.
     """
     if self._footprint_cache is None:
       from .transforms.memory_budget import estimate_peak_footprint
@@ -998,7 +998,7 @@ class Specialization:
     )
 
   def _compile_fast_arguments(self):
-    """Compile a flat straight-line ``_arguments(leaves)`` marshaler for ``self.plan``."""
+    """Compile a flat straight-line `_arguments(leaves)` marshaler for `self.plan`."""
     ia_off = len(self.backend.header())
     fa_off = 0
     ns: dict[str, Any] = {
@@ -1214,7 +1214,7 @@ class Specialization:
     return decode_runtime_error(self.name, self.module.errors, eo)
 
   def _compile_fast_decode(self):
-    """Compile a flat straight-line output decoder for ``self.result_spec``."""
+    """Compile a flat straight-line output decoder for `self.result_spec`."""
     import types as pytypes
 
     from .syntax.records import Record
@@ -1626,7 +1626,7 @@ class Backend:
     return f"{self.device_kind}_{tc_fp}"
 
   def device_binary_store(self):
-    """Return the :class:`~parakeet.backends.spec_cache.DeviceBinaryStore` for GPU backends."""
+    """Return the `DeviceBinaryStore` for GPU backends."""
     if self.device_kind is None:
       return None
     from .backends.spec_cache import DeviceBinaryStore
@@ -1747,8 +1747,8 @@ def available_backends() -> dict[str, str]:
 
 
 def target_profile(backend: str | None = None) -> TargetProfile:
-  """Return the queried :class:`~parakeet.target.TargetProfile` for ``backend``
-  (defaults to ``parakeet.config.backend``)."""
+  """Return the queried `TargetProfile` for `backend`
+  (defaults to `parakeet.config.backend`)."""
   bname = normalize_backend(backend or config.backend)
   if bname == "python":
     return TargetProfile.for_device(None, config.tile_bytes)
@@ -1763,9 +1763,9 @@ def target_profile(backend: str | None = None) -> TargetProfile:
 
 def to_device(value, backend: str | None = None):
   """Move a NumPy array (or nested tuple of arrays, such as model parameters and
-  optimizer state) onto a GPU backend as persistent :class:`DeviceArray`s.
+  optimizer state) onto a GPU backend as persistent `DeviceArray`s.
 
-  When ``backend`` is ``None``, uses ``parakeet.config.backend`` (or ``"gpu"``
+  When `backend` is `None`, uses `parakeet.config.backend` (or `"gpu"`
   if the current backend is a CPU backend).
   """
   bname = normalize_backend(backend or (config.backend if config.backend in ("metal", "mps", "cuda") else "gpu"))
@@ -1795,7 +1795,7 @@ def to_device(value, backend: str | None = None):
 
 
 def to_host(value):
-  """Bring a :class:`DeviceArray` (or nested tuple of them) back to host NumPy arrays."""
+  """Bring a `DeviceArray` (or nested tuple of them) back to host NumPy arrays."""
   if record := record_type(value):
     return record.build(map(to_host, record.values(value)))
   if isinstance(value, tuple):
@@ -1861,20 +1861,20 @@ def _passed_leaves(key, leaves: list, pos: list[int], out: list) -> None:
 class jit:  # noqa: N801 - decorator, lower-case by convention
   """Compile a numerical Python function to native code on first call.
 
-  Use it bare (``@jit``) or with options (``@jit(backend="metal")``).  The
+  Use it bare (`@jit`) or with options (`@jit(backend="metal")`).  The
   function is specialised for each distinct combination of argument types;
   every later call with the same types runs the cached native code.
 
-  Options (all default to the corresponding ``parakeet.config`` setting):
+  Options (all default to the corresponding `parakeet.config` setting):
 
-  ``backend``
-      ``"auto"``, ``"c"``, ``"multicore"``, ``"threads"``, ``"openmp"``,
-      ``"gcd"``, ``"metal"``/``"mps"``, ``"cuda"`` or ``"python"``.
-  ``bounds_check``
-      Raise ``IndexError`` for out-of-range indices instead of crashing.
-  ``fusion``
+  `backend`
+      `"auto"`, `"c"`, `"multicore"`, `"threads"`, `"openmp"`,
+      `"gcd"`, `"metal"`/`"mps"`, `"cuda"` or `"python"`.
+  `bounds_check`
+      Raise `IndexError` for out-of-range indices instead of crashing.
+  `fusion`
       Fuse array expressions into single loops.
-  ``tiling``
+  `tiling`
       Tile matmul-shaped loops for cache locality.
   """
 
@@ -2859,10 +2859,10 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     *,
     allow_fallback: bool = False,
   ) -> tuple[list, Any]:
-    """Selectively materialize only live ``_DeferredCopy`` AoS fields, verify byte-level
-    aliasing across every live written component (selecting ``_PYTHON_FALLBACK`` if an
+    """Selectively materialize only live `_DeferredCopy` AoS fields, verify byte-level
+    aliasing across every live written component (selecting `_PYTHON_FALLBACK` if an
     unrepresentable overlapping component has a writer), and emit deduplicated post-call
-    writeback ``fixups`` strictly for mutated fields."""
+    writeback `fixups` strictly for mutated fields."""
     if not fixups:
       return passed, []
     backing_map: dict[int, tuple[np.ndarray, int]] = dict(leaf_backing) if leaf_backing else {}
@@ -2989,7 +2989,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
 
   @staticmethod
   def _match(spec: Specialization, leaves: list, fixups: list) -> list | None:
-    """Runtime parameter list for ``spec``, or None if a shape guard or a guard
+    """Runtime parameter list for `spec`, or None if a shape guard or a guard
     on a global/closure variable no longer holds."""
     if spec.alias_sensitive and spec._has_disjoint_params != _disjoint_arrays(leaves):
       return None
@@ -3099,7 +3099,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     type_key_hash: str,
     t_start: float,
   ) -> Specialization | None:
-    """Attempt a two-phase frontend disk cache load for ``(type_key_hash, leaves)``."""
+    """Attempt a two-phase frontend disk cache load for `(type_key_hash, leaves)`."""
     from .backends import spec_cache, toolchain
 
     candidates = spec_cache.read_idx_candidates(type_key_hash)
@@ -3473,12 +3473,12 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
   # ---- introspection ---------------------------------------------------------------
 
   def trace_passes(self, *args, _backend: str | None = None, _trace=None, **kwargs):
-    """Elaborate and run the middle-end optimization passes for ``args`` without
+    """Elaborate and run the middle-end optimization passes for `args` without
     building or executing a kernel and without consulting or mutating the
     specialization cache.
 
-    ``_trace(stage_name, ir_fn)`` is invoked with ``"before passes"`` prior to
-    the pipeline and after every pass in :data:`parakeet.transforms.pipeline.PASSES`.
+    `_trace(stage_name, ir_fn)` is invoked with `"before passes"` prior to
+    the pipeline and after every pass in `parakeet.transforms.pipeline.PASSES`.
     """
     names, values = self._bind(args, kwargs)
     leaves: list = []
@@ -3512,7 +3512,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     """Bind one compiled call to its current array buffers and captures.
 
     The returned callable accepts positional replacements for the named runtime
-    scalars in ``varying``. Array contents stay live, including in-place writes.
+    scalars in `varying`. Array contents stay live, including in-place writes.
     The binding snapshots the container structure and backend options, and compiles
     using the fixed array dimensions and fixed integer arguments.
     """
@@ -3581,7 +3581,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
 
   @property
   def specializations(self) -> list[Specialization]:
-    """Return all cached :class:`Specialization` entries compiled for this function so far."""
+    """Return all cached `Specialization` entries compiled for this function so far."""
     table = _tables.get(self.fn.__code__)
     if table is None:
       return []
@@ -3593,8 +3593,8 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
 
 
 class StagedFunction:
-  """``jit`` applied to something that is not a Python function but that
-  Parakeet knows how to compile: ``jit(np.sum)``, ``jit(len)``, ``jit(np.float32)``."""
+  """`jit` applied to something that is not a Python function but that
+  Parakeet knows how to compile: `jit(np.sum)`, `jit(len)`, `jit(np.float32)`."""
 
   def __init__(self, target, **options):
     from . import lib
@@ -3624,7 +3624,7 @@ class StagedFunction:
 
 
 def run(fn, *args, **kwargs):
-  """Compile ``fn`` (if needed) and call it: ``parakeet.run(f, x, y)``."""
+  """Compile `fn` (if needed) and call it: `parakeet.run(f, x, y)`."""
   return jit(fn)(*args, **kwargs)
 
 
@@ -3638,21 +3638,21 @@ def run_python_fn(fn, args, kwargs=None, backend=None):
 
 
 def specialize(fn, args, kwargs=None, backend=None) -> Specialization:
-  """Compile ``fn`` for the types of the given arguments, without running it."""
+  """Compile `fn` for the types of the given arguments, without running it."""
   return _as_jit(fn).specialize(*args, _backend=backend, **(kwargs or {}))
 
 
 def typed_repr(fn, args, kwargs=None) -> str:
-  """The typed code Parakeet generates for ``fn`` applied to ``args``, as text."""
+  """The typed code Parakeet generates for `fn` applied to `args`, as text."""
   return specialize(fn, args, kwargs).ir
 
 
 def algebraic_signature(fn, *args, fast_math: bool | None = None, **kwargs):
-  """Infer the post-specialization :class:`~parakeet.AlgebraicSignature` for ``fn``.
+  """Infer the post-specialization `AlgebraicSignature` for `fn`.
 
-  Accepts either an already-compiled :class:`Specialization` (returning its cached
-  :attr:`Specialization.algebraic_signature`) or any Python callable, lambda,
-  ``@par.jit`` wrapper, or ufunc together with example arguments.
+  Accepts either an already-compiled `Specialization` (returning its cached
+  `Specialization.algebraic_signature`) or any Python callable, lambda,
+  `@par.jit` wrapper, or ufunc together with example arguments.
   """
   from .transforms.algebraic_properties import (
     _elaborate_no_jit,
@@ -3699,7 +3699,7 @@ _wrappers: dict[tuple, jit] = {}
 
 
 def staged_wrapper(libfn, args: tuple, kwargs: dict, options: dict | None = None) -> jit:
-  """Return the cached :class:`jit` wrapper used to stage ``libfn`` for this call shape."""
+  """Return the cached `jit` wrapper used to stage `libfn` for this call shape."""
   kwnames = tuple(sorted(kwargs))
   try:
     key = (libfn, len(args), kwnames, tuple(sorted((options or {}).items())))
@@ -3721,7 +3721,7 @@ def staged_wrapper(libfn, args: tuple, kwargs: dict, options: dict | None = None
 
 
 def call_staged(libfn, args: tuple, kwargs: dict, backend: str | None = None, options: dict | None = None):
-  """Run a Parakeet library function (``parakeet.map`` ...) from Python by
+  """Run a Parakeet library function (`parakeet.map` ...) from Python by
   compiling a small wrapper for this call shape."""
   wrapper = staged_wrapper(libfn, args, kwargs, options)
   if backend is not None:
@@ -3732,9 +3732,9 @@ def call_staged(libfn, args: tuple, kwargs: dict, backend: str | None = None, op
 def record(cls):
   """Optional class decorator marking a Python class as a compile-time Parakeet value record.
 
-  Ordinary user-defined Python classes already work automatically inside ``@par.jit``
-  without ``@par.record``, ``@dataclass``, ``__slots__``, or type annotations (even
-  fieldless classes with only methods or class attributes). ``@par.record`` remains
+  Ordinary user-defined Python classes already work automatically inside `@par.jit`
+  without `@par.record`, `@dataclass`, `__slots__`, or type annotations (even
+  fieldless classes with only methods or class attributes). `@par.record` remains
   available as an explicit opt-in marker for documentation or for classes inside
   framework namespaces.
   """

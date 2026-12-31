@@ -2,13 +2,13 @@
 
 While a function is elaborated every Python expression evaluates to one of:
 
-* an :class:`~parakeet.syntax.ir.Expr` - a runtime scalar,
-* an :class:`ArrayVal` - an array, either *concrete* (a strided view of a
+* an `Expr` - a runtime scalar,
+* an `ArrayVal` - an array, either *concrete* (a strided view of a
   buffer) or *delayed* (a function from index to element, fused into whatever
   consumes it),
-* a Python ``tuple`` / ``slice`` / ``None`` / ``str`` holding further values,
-* a function-like value (:class:`PyFunc`, :class:`Closure`, a library entry),
-* helper values such as :class:`RangeVal` or :class:`TypeVal`.
+* a Python `tuple` / `slice` / `None` / `str` holding further values,
+* a function-like value (`PyFunc`, `Closure`, a library entry),
+* helper values such as `RangeVal` or `TypeVal`.
 """
 
 from __future__ import annotations
@@ -37,8 +37,8 @@ class Root:
 class ArrayVal:
   """An n-dimensional array known to the compiler.
 
-  Concrete arrays have ``buf``/``offset``/``strides`` (strides in elements).
-  Delayed arrays have ``fn``: called with one index expression per dimension
+  Concrete arrays have `buf`/`offset`/`strides` (strides in elements).
+  Delayed arrays have `fn`: called with one index expression per dimension
   it returns the element (and may emit statements into the current block).
   """
 
@@ -106,7 +106,7 @@ class ArrayVal:
 
 @dataclass(eq=False, slots=True)
 class TypeVal:
-  """A dtype used as a value (``np.float32``, ``x.dtype``, ``float``...)."""
+  """A dtype used as a value (`np.float32`, `x.dtype`, `float`...)."""
 
   type: ScalarType  # weak for the Python builtins bool/int/float
 
@@ -123,7 +123,7 @@ class PyFunc:
 
 @dataclass(eq=False, slots=True)
 class Closure:
-  """A ``def`` or ``lambda`` appearing inside compiled code."""
+  """A `def` or `lambda` appearing inside compiled code."""
 
   node: ast.FunctionDef | ast.Lambda
   frame: Any
@@ -134,7 +134,7 @@ class Closure:
 
 @dataclass(eq=False, slots=True)
 class BoundMethod:
-  """``obj.name`` before it is called."""
+  """`obj.name` before it is called."""
 
   obj: Any
   name: str
@@ -181,7 +181,7 @@ class ListVal:
 
 @dataclass(eq=False, slots=True)
 class VecVal:
-  """CPU runtime growable homogeneous list backed by ``(buf, length, cap)``."""
+  """CPU runtime growable homogeneous list backed by `(buf, length, cap)`."""
 
   buf: Var
   length: Var
@@ -204,21 +204,21 @@ class FixedListVal:
 
 @dataclass(eq=False, slots=True)
 class ChainVal:
-  """Zero-allocation ``itertools.chain(*iterables)``."""
+  """Zero-allocation `itertools.chain(*iterables)`."""
 
   items: tuple
 
 
 @dataclass(eq=False, slots=True)
 class ProductVal:
-  """Zero-allocation ``itertools.product(*iterables)``."""
+  """Zero-allocation `itertools.product(*iterables)`."""
 
   items: tuple
 
 
 @dataclass(eq=False, slots=True)
 class BatchedVal:
-  """Zero-allocation ``itertools.batched(iterable, n)``."""
+  """Zero-allocation `itertools.batched(iterable, n)`."""
 
   item: Any
   n: Expr
@@ -226,7 +226,7 @@ class BatchedVal:
 
 @dataclass(eq=False, slots=True)
 class SuperProxy:
-  """Compile-time ``super(cls, obj)`` proxy for Python class inheritance."""
+  """Compile-time `super(cls, obj)` proxy for Python class inheritance."""
 
   cls: type
   obj: Any
@@ -235,7 +235,7 @@ class SuperProxy:
 
 @dataclass(eq=False, slots=True)
 class SuperInitCall:
-  """Callable ``super().__init__`` handle that rebinds ``self`` in the caller's frame."""
+  """Callable `super().__init__` handle that rebinds `self` in the caller's frame."""
 
   fn: Any
   obj: Any

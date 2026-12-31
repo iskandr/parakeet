@@ -4,25 +4,25 @@ Unifies multi-tensor contraction ordering across scalar semirings, structured
 multi-field semimodules, arbitrary nonlinear factor payloads, varying tensor
 ranks, and carried witness reductions (e.g. tropical argmin / Viterbi):
 
-* **Hypergraph representation:** Each pure factor sub-expression ``phi_e`` is an
-  opaque hyperedge over the subset of index axes ``S_e`` it depends on, carrying
+* **Hypergraph representation:** Each pure factor sub-expression `phi_e` is an
+  opaque hyperedge over the subset of index axes `S_e` it depends on, carrying
   a payload width (field count / byte weight). Factors may be arbitrary pure
   expressions (transcendentals, masks, higher-rank indexing) over any number of
   input tensors of varying ranks and shapes.
 * **Semirings & semimodules:** Supports commutative distributive pairs
-  ``(⊕, ⊗)`` — sum-product ``(+, *)``, float tropical ``(min, +)`` / ``(max, +)``,
-  bottleneck ``(min, max)`` / ``(max, min)``, boolean ``(or, and)`` / ``(and, or)``,
-  bitwise ``(|, &)`` / ``(&, |)`` / ``(^, &)`` — as well as **multi-field
-  semimodule actions** ``a_scalar ⊙ (p_0, ..., p_{k-1})`` where a structured
+  `(⊕, ⊗)` — sum-product `(+, *)`, float tropical `(min, +)` / `(max, +)`,
+  bottleneck `(min, max)` / `(max, min)`, boolean `(or, and)` / `(and, or)`,
+  bitwise `(|, &)` / `(&, |)` / `(^, &)` — as well as **multi-field
+  semimodule actions** `a_scalar ⊙ (p_0, ..., p_{k-1})` where a structured
   tuple/record payload shares one scalar factor network, and **carried witness
   folds** where non-witness axes can be eliminated before the carried reduction.
 * **Roofline & payload-width cost model:** Minimizes compute + bandwidth-weighted
   traffic and peak intermediate footprint, naturally contracting cheap scalar
   sub-networks before touching wide structured payloads.
-* **On-chip lazy fusion:** Tree steps that eliminate no axes (``contracted == ()``)
+* **On-chip lazy fusion:** Tree steps that eliminate no axes (`contracted == ()`)
   are inlined directly into their consumer instead of materializing an outer-
   product temporary.
-* **Dynamic shape guards:** Emits ``OrderGuard`` entries so specializations reuse
+* **Dynamic shape guards:** Emits `OrderGuard` entries so specializations reuse
   compiled plans whenever runtime shapes select the same optimal elimination tree.
 """
 
@@ -277,9 +277,9 @@ def _plan(fn, factors, dimensions, outputs, original, *, ordered=False, widths=(
 
 
 def _score_only_fold(fold: ir.Fold) -> ir.Fold | None:
-  """Extract the carry-free primary score fold by live-slicing ``fold.combine``.
+  """Extract the carry-free primary score fold by live-slicing `fold.combine`.
 
-  Returns ``None`` if the primary score update depends on any carried variable.
+  Returns `None` if the primary score update depends on any carried variable.
   """
   carry_uids = {v.uid for c in fold.carries for v in (c.a, c.b)}
   if not fold.combine:
@@ -417,7 +417,7 @@ def _extract_equation_combine(
   axes_by_var: dict[int, int],
   elt: ScalarType,
 ) -> tuple[SemiringLaw, BinaryOpSpec, list[ir.Expr]] | None:
-  """Extract proved distributive associative/commutative ``(semiring, mul_spec, terms)`` from ``value``."""
+  """Extract proved distributive associative/commutative `(semiring, mul_spec, terms)` from `value`."""
   if not is_pure_expr(value) or value.type is not elt:
     return None
   # Fast path for standard primitive associative combine root
@@ -458,7 +458,7 @@ def _collapse_invariant_factors(
   combine: CombineOp,
   elt: ScalarType,
 ) -> tuple[list[ir.Expr], list[Axes]]:
-  """Attach 0-axis constant/loop-invariant terms (e.g. ``+ 0.5`` or ``* c``) onto an existing
+  """Attach 0-axis constant/loop-invariant terms (e.g. `+ 0.5` or `* c`) onto an existing
   non-empty factor so GVE sees clean hyperedges over the active index axes."""
   inv_exprs: list[ir.Expr] = []
   active_f: list[ir.Expr] = []
@@ -489,7 +489,7 @@ def _group_same_scope_factors(
   """Merge scalar factors that share the exact same axis support into one hyperedge.
 
   Shrinks the hypergraph before DP and prevents redundant temporary buffers
-  when several terms live on identical coordinates (e.g. ``f(A[i,j]) * g(B[i,j])``).
+  when several terms live on identical coordinates (e.g. `f(A[i,j]) * g(B[i,j])`).
   """
   factors, axes = _collapse_invariant_factors(factors, axes, combine, elt)
   grouped: dict[Axes, list[ir.Expr]] = {}
@@ -515,7 +515,7 @@ def _group_same_scope_factors(
 
 
 def _collect_local_defs(m: ir.IndexMap, red: ir.IndexReduce, stores: list[ir.Store]) -> dict[int, ir.Expr] | None:
-  """Extract pure local SSA assignments inside ``m`` and ``red``."""
+  """Extract pure local SSA assignments inside `m` and `red`."""
   store_ids = {id(st) for st in stores}
   defs: dict[int, ir.Expr] = {}
   for s in [*m.body, *red.body]:
@@ -862,16 +862,16 @@ def plan_and_emit_unified(
   unary_buf_names: tuple[str, ...] | None = None,
 ) -> list[ir.Stmt] | None:
   """Plan and emit a general distributive contraction network (2+ factors, arbitrary rank,
-  0D scalar or N-D array output, primitive or custom ``fold.combine``).
+  0D scalar or N-D array output, primitive or custom `fold.combine`).
 
   Combines:
   1. **Unary private-axis pre-elimination** (eliminating reduction axes private to one factor,
-     handling 2-tensor marginals such as ``(A @ B).sum(0|1|None)``, ``min_plus.min(1)``,
-     ``bottleneck.min(1)``, ``or_and.any(1)``, etc. as well as multi-tensor networks).
+     handling 2-tensor marginals such as `(A @ B).sum(0|1|None)`, `min_plus.min(1)`,
+     `bottleneck.min(1)`, `or_and.any(1)`, etc. as well as multi-tensor networks).
   2. **Binary GVE DP tree planning** (for 3+ factors, choosing minimum roofline-weighted work +
      traffic + peak footprint tree).
-  3. **Exact empty-axis & empty-output guards** (preserving ``0 * inf`` / ``(-inf) + (+inf)``
-     and empty-reduction ``ValueError`` semantics).
+  3. **Exact empty-axis & empty-output guards** (preserving `0 * inf` / `(-inf) + (+inf)`
+     and empty-reduction `ValueError` semantics).
   """
   elt = fold.result.type
   indexes = list(out_index + red_index)
@@ -1224,8 +1224,8 @@ def _emit_semimodule_plan(fn, eq: _SemimoduleEq):
   """Plan and emit a structured multi-field semimodule contraction.
 
   Scalar factors contract in the scalar semiring; once the structured payload
-  hyperedge enters, all ``p`` fields are contracted and stored together in one
-  fused multi-field ``IndexMap`` / ``IndexReduce``.
+  hyperedge enters, all `p` fields are contracted and stored together in one
+  fused multi-field `IndexMap` / `IndexReduce`.
   """
   m, red, stores, folds, combine = eq.m, eq.red, eq.stores, eq.folds, eq.combine
   p = len(folds)
@@ -1682,9 +1682,9 @@ def _group_sibling_semimodules(
   """Group sibling single-fold equations over the same domain that share scalar factors.
 
   Handles tuple/record-returning reductions such as
-  ``(sum(w * px), sum(w * py), sum(w * pz))`` before ``sibling fusion`` runs,
+  `(sum(w * px), sum(w * py), sum(w * pz))` before `sibling fusion` runs,
   unifying them into one multi-field semimodule plan so the shared scalar
-  network is planned and contracted once rather than ``p`` times.
+  network is planned and contracted once rather than `p` times.
   """
   # Bucket by (combine_tag, elt_name, map_rank, red_rank); exact combiner & combine-op equivalence checked pairwise.
   buckets: dict[tuple, list[tuple[int, tuple]]] = {}

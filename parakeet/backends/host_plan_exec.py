@@ -1,30 +1,30 @@
-"""Precompiled C Host Plan Executor (``parakeet_host_plan_exec`` in ``PARAKEET_CACHE_DIR/core/``) (#763).
+"""Precompiled C Host Plan Executor (`parakeet_host_plan_exec` in `PARAKEET_CACHE_DIR/core/`) (#763).
 
 Hoists loop-free host orchestration (buffer allocation/release, bounds checks,
-scalar shape/stride arithmetic, nested ``CallSub`` subplans, and standalone
+scalar shape/stride arithmetic, nested `CallSub` subplans, and standalone
 CPU worker / CUDA kernel / dense BLAS callback dispatch) into a flat command
 buffer interpreted by one precompiled C shared library cached in
-``PARAKEET_CACHE_DIR/core/``.
+`PARAKEET_CACHE_DIR/core/`.
 
 Dispatch modes
 --------------
-* **Automatic loop-free CPU JIT dispatch** (:class:`HostPlanModule`):
-  :meth:`parakeet.api.Backend.build` compiles eligible loop-free, zero-``ParLoop``
-  CPU specializations directly to a :class:`HostPlanModule` implementing the
-  exact :class:`~parakeet.backends.c.CModule` ABI with 0 host ``gcc``/``ld``
-  invocations once the executor library is cached in ``core/``.
-* **Standalone ``HostPlan`` execution** (:func:`compile_host_plan`,
-  :meth:`HostPlan.run`): executes loop-free host plans directly, including
-  ``ParLoop`` worker/CUDA launch callbacks and per-chunk symbolic ``n_c``
-  dispatch from :meth:`~parakeet.runtime.engine.ExecutionEngine.run_host_plan_chunked`.
-* **Exact exception & memory-safety parity**: failed ``OP_CHECK_BOUNDS`` or
+* **Automatic loop-free CPU JIT dispatch** (`HostPlanModule`):
+  `parakeet.api.Backend.build` compiles eligible loop-free, zero-`ParLoop`
+  CPU specializations directly to a `HostPlanModule` implementing the
+  exact `CModule` ABI with 0 host `gcc`/`ld`
+  invocations once the executor library is cached in `core/`.
+* **Standalone `HostPlan` execution** (`compile_host_plan`,
+  `HostPlan.run`): executes loop-free host plans directly, including
+  `ParLoop` worker/CUDA launch callbacks and per-chunk symbolic `n_c`
+  dispatch from `run_host_plan_chunked`.
+* **Exact exception & memory-safety parity**: failed `OP_CHECK_BOUNDS` or
   allocation ops release every plan-owned buffer allocated prior to failure and
-  report exact ``(err_id, arg0..arg3)`` tuples decoded to identical Python
+  report exact `(err_id, arg0..arg3)` tuples decoded to identical Python
   exceptions.
-* **Clean dynamic fallback**: functions containing host-side ``ForRange`` /
-  ``While`` loops, GPU device kernels, or unsupported statements/types return
-  ``None`` from :func:`compile_host_plan` (or decline :class:`HostPlanModule`)
-  so :class:`~parakeet.backends.c.CModule` handles them seamlessly.
+* **Clean dynamic fallback**: functions containing host-side `ForRange` /
+  `While` loops, GPU device kernels, or unsupported statements/types return
+  `None` from `compile_host_plan` (or decline `HostPlanModule`)
+  so `CModule` handles them seamlessly.
 """
 
 from __future__ import annotations
@@ -1188,7 +1188,7 @@ _EXEC_LIBS: dict[tuple[str, str], tuple[ctypes.CDLL, Path]] = {}
 
 
 def _core_exec_dir() -> Path:
-  """Return ``PARAKEET_CACHE_DIR/core/`` (using ``toolchain.core_cache_dir`` when available)."""
+  """Return `PARAKEET_CACHE_DIR/core/` (using `toolchain.core_cache_dir` when available)."""
   fn = getattr(toolchain, "core_cache_dir", None)
   if callable(fn):
     d = Path(fn())
@@ -1205,7 +1205,7 @@ def _executor_cache_key(tc: toolchain.Toolchain) -> str:
 
 
 def load_host_plan_executor(*, force_rebuild: bool = False) -> tuple[ctypes.CDLL, Path]:
-  """Load (compiling once on first use) ``parakeet_host_plan_exec`` from ``PARAKEET_CACHE_DIR/core/``."""
+  """Load (compiling once on first use) `parakeet_host_plan_exec` from `PARAKEET_CACHE_DIR/core/`."""
   cdir = _core_exec_dir()
   tc = toolchain.get_toolchain()
   key = _executor_cache_key(tc)
@@ -1313,7 +1313,7 @@ def _reset_host_plan_executor_cache(*, unload: bool = False) -> None:
 
 @dataclass(frozen=True)
 class ArrayResultDesc:
-  """Runtime slot descriptor for one ``ir.ArrayResult`` returned by a :class:`HostPlan`."""
+  """Runtime slot descriptor for one `ir.ArrayResult` returned by a `HostPlan`."""
 
   buf_slot: int
   offset_slot: int
@@ -1364,7 +1364,7 @@ def _reconstruct_array_result(
 
 @dataclass
 class _CallbackBoundary:
-  """Per-invocation exception boundary shared by all native ctypes callbacks in ``HostPlan.run``."""
+  """Per-invocation exception boundary shared by all native ctypes callbacks in `HostPlan.run`."""
 
   plan_name: str
   first_exc: BaseException | None = None
@@ -1395,7 +1395,7 @@ def _decode_arg_ptrs(arg_ptrs: Any, n: int) -> list[int]:
 
 @dataclass
 class HostPlan:
-  """Compiled loop-free host command buffer executable via ``parakeet_host_plan_exec`` with 0 gcc calls."""
+  """Compiled loop-free host command buffer executable via `parakeet_host_plan_exec` with 0 gcc calls."""
 
   name: str
   ops: list[ParakeetExecOp]
@@ -1582,7 +1582,7 @@ class HostPlan:
     blas_cb: Callable[[int, list[int]], int] | None = None,
     chunk_len: int | None = None,
   ) -> tuple[Any, ...]:
-    """Execute this host plan inside ``parakeet_host_plan_exec`` (0 ms gcc, <2 us native dispatch)."""
+    """Execute this host plan inside `parakeet_host_plan_exec` (0 ms gcc, <2 us native dispatch)."""
     lib, _ = load_host_plan_executor()
     c_plan = self._materialize_c_plan(validate=True)
     i_slots = (ctypes.c_int64 * max(1, self.n_i_slots))()
@@ -1704,7 +1704,7 @@ class HostPlan:
 
 
 class _HostPlanBuilder:
-  """Lowers one loop-free ``ir.Function`` into a flat :class:`HostPlan`."""
+  """Lowers one loop-free `ir.Function` into a flat `HostPlan`."""
 
   def __init__(
     self,
@@ -2361,7 +2361,7 @@ class _HostPlanBuilder:
 
 
 def compile_host_plan(fn: ir.Function, *, kernel_dispatch: str = "cuda") -> HostPlan | None:
-  """Compile a loop-free ``ir.Function`` into a zero-gcc :class:`HostPlan`, or ``None`` for C-host fallback."""
+  """Compile a loop-free `ir.Function` into a zero-gcc `HostPlan`, or `None` for C-host fallback."""
   return _HostPlanBuilder(fn, kernel_dispatch=kernel_dispatch).build()
 
 
@@ -2371,10 +2371,10 @@ def compile_host_plan(fn: ir.Function, *, kernel_dispatch: str = "cuda") -> Host
 
 
 class HostPlanModule:
-  """Zero-gcc :class:`~parakeet.backends.c.CModule`-compatible module backed by :class:`HostPlan`.
+  """Zero-gcc `CModule`-compatible module backed by `HostPlan`.
 
-  Implements the exact calling ABI expected by :class:`~parakeet.api.Specialization`
-  for eligible loop-free, zero-``ParLoop`` CPU specializations.
+  Implements the exact calling ABI expected by `Specialization`
+  for eligible loop-free, zero-`ParLoop` CPU specializations.
   """
 
   def __init__(
@@ -2490,10 +2490,10 @@ class HostPlanModule:
 
 
 def build_host_plan_module(fn: ir.Function, plan: HostPlan) -> HostPlanModule | None:
-  """Wrap an eligible zero-``ParLoop`` :class:`HostPlan` in a :class:`HostPlanModule`.
+  """Wrap an eligible zero-`ParLoop` `HostPlan` in a `HostPlanModule`.
 
-  Returns ``None`` if the plan has any ``ParLoop`` kernels or if any formal
-  parameter/result does not match the top-level ``Specialization`` ABI.
+  Returns `None` if the plan has any `ParLoop` kernels or if any formal
+  parameter/result does not match the top-level `Specialization` ABI.
   """
   if plan.has_kernels:
     return None

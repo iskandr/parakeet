@@ -4,15 +4,15 @@ Provides three compact, composable abstractions shared across normalization,
 fusion, tiling, and lowering—replacing duplicated bounded tree-walkers with
 one canonical representation:
 
-* :class:`AffineExpr` & :class:`IndexFacts`: scoped union-find for proven
-  scalar equalities (from ``Assign`` and ``Check(a == b)``) plus canonical
+* `AffineExpr` & `IndexFacts`: scoped union-find for proven
+  scalar equalities (from `Assign` and `Check(a == b)`) plus canonical
   multivariate polynomial normal form for integer index expressions.
-  Handles ``i * n + j == j + n * i``, ``x + 0 == x``, stride queries,
+  Handles `i * n + j == j + n * i`, `x + 0 == x`, stride queries,
   loop-invariant lifting, and provably-in-bounds row-major coordinate
   decomposition.
-* :class:`BufferInfo`: single-pass buffer root-allocation, read-only param,
-  escape (``fn.results`` / ``Incref``), reader-count, and alias analysis.
-* :func:`op_cost`: lightweight middle-end cost model for deciding when
+* `BufferInfo`: single-pass buffer root-allocation, read-only param,
+  escape (`fn.results` / `Incref`), reader-count, and alias analysis.
+* `op_cost`: lightweight middle-end cost model for deciding when
   multi-consumer fusion of a cheap producer is profitable.
 """
 
@@ -32,7 +32,7 @@ from ..syntax.ir import Assign, Const, Expr, Load, Prim, Var
 
 
 def is_lossless_int_cast(src: ir.Type, dst: ir.Type) -> bool:
-  """Return True iff every value of integer type ``src`` is represented identically by integer type ``dst``."""
+  """Return True iff every value of integer type `src` is represented identically by integer type `dst`."""
   if isinstance(src, ir.BufType) or isinstance(dst, ir.BufType):
     return False
   s, d = src.strong, dst.strong
@@ -85,7 +85,7 @@ _EXPENSIVE_PRIMS = frozenset(
 
 @dataclass(frozen=True, slots=True)
 class AffineExpr:
-  """Canonical polynomial normal form ``sum(coeff * prod(factors))`` over integer
+  """Canonical polynomial normal form `sum(coeff * prod(factors))` over integer
   expressions (with nonlinear sub-expressions represented as opaque factors)."""
 
   terms: tuple[tuple[Monomial, int], ...]
@@ -168,7 +168,7 @@ def _collect_key_vars(k: object, out: set[int]) -> None:
 class IndexFacts:
   """Scoped symbolic facts over integer expressions and checked equalities.
 
-  Fork with :meth:`fork` when entering a nested block or branch so local
+  Fork with `fork` when entering a nested block or branch so local
   definitions and checked equalities never leak across sibling branches.
   Forks are O(1) copy-on-write and preserve the normalized polynomial cache.
   """
@@ -303,7 +303,7 @@ class IndexFacts:
   @classmethod
   def from_function(cls, fn: ir.Function) -> IndexFacts:
     """Seed facts from single-assignment integer definitions and array shape
-    buckets in ``fn``."""
+    buckets in `fn`."""
     counts: dict[int, int] = {}
     values: dict[int, Expr] = {}
     vmap: dict[int, Var] = {}
@@ -419,12 +419,12 @@ class IndexFacts:
     extra_defs: dict[int, Expr] | None = None,
     budget: int = 24,
   ) -> tuple[DimInfo, frozenset[tuple], bool]:
-    """Soundly evaluate ``e`` in the :class:`DimInfo` shape/divisibility domain,
-    returning ``(info, guard_deps, known_nonneg)`` without committing guards yet.
+    """Soundly evaluate `e` in the `DimInfo` shape/divisibility domain,
+    returning `(info, guard_deps, known_nonneg)` without committing guards yet.
 
-    ``known_nonneg`` is ``True`` only when ``e`` is provably ``>= 0`` (never for
-    unconstrained signed integers, preventing ``DIM_TOP.lo == 0`` from leaking into
-    lower-bound proofs on signed arithmetic such as ``x + 1`` or ``a - b``).
+    `known_nonneg` is `True` only when `e` is provably `>= 0` (never for
+    unconstrained signed integers, preventing `DIM_TOP.lo == 0` from leaking into
+    lower-bound proofs on signed arithmetic such as `x + 1` or `a - b`).
     """
     if budget <= 0:
       return DIM_TOP, frozenset(), False
@@ -504,8 +504,8 @@ class IndexFacts:
     extra_defs: dict[int, Expr] | None = None,
     budget: int = 24,
   ) -> tuple[DimInfo, frozenset[tuple]]:
-    """Soundly evaluate ``e`` in the :class:`DimInfo` shape/divisibility domain,
-    returning ``(info, guard_deps)`` without committing guards yet."""
+    """Soundly evaluate `e` in the `DimInfo` shape/divisibility domain,
+    returning `(info, guard_deps)` without committing guards yet."""
     info, deps, _ = self._dim_info_checked(e, extra, extra_defs, budget)
     return info, deps
 
@@ -516,7 +516,7 @@ class IndexFacts:
     extra_nonneg: set[int] | None = None,
     commit_guards: bool = True,
   ) -> bool:
-    """Return True iff ``e`` is soundly proven ``>= 0`` (never True for unknown signed ints)."""
+    """Return True iff `e` is soundly proven `>= 0` (never True for unknown signed ints)."""
     extra = {u: DIM_TOP for u in extra_nonneg} if extra_nonneg else None
     info, deps, nn = self._dim_info_checked(e, extra=extra)
     if nn and commit_guards and info.lo > 0:
@@ -530,7 +530,7 @@ class IndexFacts:
     extra_nonneg: set[int] | None = None,
     commit_guards: bool = True,
   ) -> bool:
-    """Return True iff ``e`` is soundly proven ``>= 1`` (committing any dim guards used)."""
+    """Return True iff `e` is soundly proven `>= 1` (committing any dim guards used)."""
     extra = {u: DIM_TOP for u in extra_nonneg} if extra_nonneg else None
     info, deps, nn = self._dim_info_checked(e, extra=extra)
     if nn and info.lo >= 1:
@@ -544,8 +544,8 @@ class IndexFacts:
       self.used_guards.update(deps)
 
   def require_dim_info(self, e: Expr) -> DimInfo:
-    """Evaluate ``dim_info(e)`` and commit its contributing input guards when
-    the result is strictly more informative than ``TOP``."""
+    """Evaluate `dim_info(e)` and commit its contributing input guards when
+    the result is strictly more informative than `TOP`."""
     info, deps = self.dim_info(e)
     if not info.is_top and deps:
       self.used_guards.update(deps)
@@ -558,8 +558,8 @@ class IndexFacts:
     fast_var: Var,
     slow_var: Var,
   ) -> bool:
-    """Return True if ``raw_idx`` is provably divisible by 4 whenever
-    ``fast_var`` is a multiple of 4 (committing contributing guards if True)."""
+    """Return True if `raw_idx` is provably divisible by 4 whenever
+    `fast_var` is a multiple of 4 (committing contributing guards if True)."""
     local_defs = {s.var.uid: s.value for s in stage_body if isinstance(s, Assign)}
     extra = {
       fast_var.uid: DimInfo(0, None, 4),
@@ -575,7 +575,7 @@ class IndexFacts:
     self.vars_by_uid[v.uid] = v
 
   def bind_index(self, v: Var, bound: Expr) -> None:
-    """Record that loop index ``v`` ranges over ``[0, bound)``."""
+    """Record that loop index `v` ranges over `[0, bound)`."""
     self.vars_by_uid[v.uid] = v
     self._mut_bounds()[v.uid] = bound
 
@@ -596,7 +596,7 @@ class IndexFacts:
     return cur
 
   def record_equality(self, a: Expr, b: Expr) -> None:
-    """Record a proven equality ``a == b`` (oriented acyclic: higher uid -> lower uid or Const)."""
+    """Record a proven equality `a == b` (oriented acyclic: higher uid -> lower uid or Const)."""
     ra = self.resolve(a)
     rb = self.resolve(b)
     if ra is rb:
@@ -673,7 +673,7 @@ class IndexFacts:
         _collect_key_vars(ka, self._eq_vars)
         _collect_key_vars(kb, self._eq_vars)
       # Cancel common multiplicative factors under non-empty positivity guards:
-      # ``(c_1 * ... * c_m) * A == (c_1 * ... * c_m) * B`` implies ``A == B`` whenever every c_i > 0.
+      # `(c_1 * ... * c_m) * A == (c_1 * ... * c_m) * B` implies `A == B` whenever every c_i > 0.
       fa = self._collect_mul_factors(ra)
       fb = self._collect_mul_factors(rb)
       if len(fa) >= 2 and len(fb) >= 2:
@@ -715,7 +715,7 @@ class IndexFacts:
     return out
 
   def _invalidate_var_refs(self, uid: int) -> None:
-    """Drop cached checked equalities and dependent local defs mentioning ``uid`` when a mutable scalar is reassigned."""
+    """Drop cached checked equalities and dependent local defs mentioning `uid` when a mutable scalar is reassigned."""
     if self.defs:
       dd = self._def_deps if self._def_deps is not None else self._build_def_deps()
       dep_uids = dd.get(uid)
@@ -749,7 +749,7 @@ class IndexFacts:
         self._eq_rep = None
 
   def record_stmt(self, s: ir.Stmt) -> None:
-    """Absorb integer definitions and checked equalities from ``s``."""
+    """Absorb integer definitions and checked equalities from `s`."""
     if isinstance(s, Assign) and not isinstance(s.var.type, ir.BufType) and s.var.type.kind in "iu":
       if isinstance(s.value, Var) and s.value.uid == s.var.uid:
         return
@@ -772,7 +772,7 @@ class IndexFacts:
     elif isinstance(s, ir.Check) and isinstance(s.cond, Prim) and s.cond.op == "eq" and len(s.cond.args) == 2:
       self.record_equality(s.cond.args[0], s.cond.args[1])
     elif isinstance(s, ir.Check) and isinstance(s.cond, Prim) and s.cond.op == "ne" and len(s.cond.args) == 2:
-      # For a provably non-negative integer variable (e.g. array shape dim), ``x != 0`` implies ``x >= 1``.
+      # For a provably non-negative integer variable (e.g. array shape dim), `x != 0` implies `x >= 1`.
       v_nz, z_c = s.cond.args
       if isinstance(z_c, Const) and z_c.value == 0 and isinstance(v_nz, Var):
         cur_info, cur_deps, cur_nn = self._dim_info_checked(v_nz)
@@ -783,7 +783,7 @@ class IndexFacts:
         if cur_nn and cur_info.lo == 0:
           self._mut_dims()[z_c.uid] = (cur_info.meet(DimInfo(1, None, 1)), cur_deps)
     elif isinstance(s, ir.If) and not s.orelse and s.then and all(isinstance(t, ir.Check) for t in s.then):
-      # Guarded hoisted check: ``if prod(dims) > 0: check (a == b)``
+      # Guarded hoisted check: `if prod(dims) > 0: check (a == b)`
       guard_dims = self._positive_product_dims(s.cond)
       if guard_dims is not None:
         geqs = self._mut_guarded()
@@ -792,8 +792,8 @@ class IndexFacts:
             geqs.append((guard_dims, t.cond.args[0], t.cond.args[1]))
 
   def activate_nonempty(self, shape: tuple[Expr, ...]) -> None:
-    """Activate any guarded ``if prod(dims) > 0: check (a == b)`` equalities
-    implied when entering an operator over non-empty ``shape``."""
+    """Activate any guarded `if prod(dims) > 0: check (a == b)` equalities
+    implied when entering an operator over non-empty `shape`."""
     if not self.guarded_eqs:
       return
     shape_keys = frozenset(self.expr_key(d) for d in shape)
@@ -802,7 +802,7 @@ class IndexFacts:
         self.record_equality(a, b)
 
   def _positive_product_dims(self, cond: Expr) -> frozenset[object] | None:
-    """If ``cond`` is ``prod(d_0, ..., d_k) > 0``, return the set of keys ``{key(d_i)}``."""
+    """If `cond` is `prod(d_0, ..., d_k) > 0`, return the set of keys `{key(d_i)}`."""
     if not (isinstance(cond, Prim) and cond.op == "gt" and len(cond.args) == 2):
       return None
     if not (isinstance(cond.args[1], Const) and cond.args[1].value == 0):
@@ -876,7 +876,7 @@ class IndexFacts:
     return e
 
   def affine(self, e: Expr, budget: int = 20) -> AffineExpr:
-    """Normalize integer expression ``e`` to canonical :class:`AffineExpr`."""
+    """Normalize integer expression `e` to canonical `AffineExpr`."""
     t = type(e)
     if t is Const:
       v = e.value  # type: ignore[union-attr]
@@ -949,7 +949,7 @@ class IndexFacts:
     return ("?", id(e))
 
   def expr_key(self, e: Expr) -> object:
-    """Canonical equality key for ``e`` (polynomial-normal for integers, structural otherwise)."""
+    """Canonical equality key for `e` (polynomial-normal for integers, structural otherwise)."""
     et = e.type
     if not isinstance(et, ir.BufType) and et.kind in "iu":
       te = type(e)
@@ -985,7 +985,7 @@ class IndexFacts:
     return rep
 
   def canon_key(self, e: Expr) -> object:
-    """Canonical equality key for ``e`` modulo recorded ``expr_eqs``."""
+    """Canonical equality key for `e` modulo recorded `expr_eqs`."""
     k = self.expr_key(e)
     if not self.expr_eqs:
       return k
@@ -1013,8 +1013,8 @@ class IndexFacts:
   def same_iteration_shape(self, a: tuple[Expr, ...], b: tuple[Expr, ...]) -> bool:
     """True if two loop shapes execute the exact same index space.
 
-    Extends :meth:`same_shape` with sound factor cancellation: if ``a`` and ``b``
-    have the same rank, match on every axis except one, and ``prod(a) == prod(b)``
+    Extends `same_shape` with sound factor cancellation: if `a` and `b`
+    have the same rank, match on every axis except one, and `prod(a) == prod(b)`
     is proven, then either a shared axis is 0 (both loops execute 0 times) or all
     shared axes are positive (proving the remaining axis equal)."""
     n = len(a)
@@ -1031,7 +1031,7 @@ class IndexFacts:
     return self.same_expr(ops.iprod(a), ops.iprod(b))
 
   def _rebuild_expr(self, poly: AffineExpr) -> Expr | None:
-    """Rebuild an :class:`Expr` from an :class:`AffineExpr` if every factor is a known Var."""
+    """Rebuild an `Expr` from an `AffineExpr` if every factor is a known Var."""
     if not poly.terms:
       return ops.ZERO
     acc: Expr | None = None
@@ -1054,7 +1054,7 @@ class IndexFacts:
     return ops.ZERO if acc is None else acc
 
   def stride_of(self, e: Expr, var: Var) -> Expr | None:
-    """Affine coefficient (stride) of ``var`` in integer expression ``e``, or ``None`` if nonlinear."""
+    """Affine coefficient (stride) of `var` in integer expression `e`, or `None` if nonlinear."""
     cv = self._canon_var(var)
     if not isinstance(cv, Var):
       return ops.ZERO
@@ -1070,15 +1070,15 @@ class IndexFacts:
         rem = mon[:idx] + mon[idx + 1 :]
         out[rem] = out.get(rem, 0) + coeff
       else:
-        # Check whether an opaque factor inside ``mon`` mentions ``var``
+        # Check whether an opaque factor inside `mon` mentions `var`
         for kind, payload in mon:
           if kind == "o" and _key_mentions_uid(payload, cv.uid):
             return None
     return self._rebuild_expr(AffineExpr.from_dict(out))
 
   def lift_outside(self, e: Expr, inner: set[int], budget: int = 40) -> Expr | None:
-    """Rewrite ``e`` without variables in ``inner`` by substituting pure definitions;
-    return ``None`` if ``e`` genuinely depends on ``inner``."""
+    """Rewrite `e` without variables in `inner` by substituting pure definitions;
+    return `None` if `e` genuinely depends on `inner`."""
     if isinstance(e, Const):
       return e
     if isinstance(e, Var):
@@ -1099,7 +1099,7 @@ class IndexFacts:
     return None
 
   def _is_in_bounds(self, coord: Expr, dim: Expr) -> bool:
-    """Conservatively prove ``0 <= coord < dim`` using recorded loop bounds and affine identities."""
+    """Conservatively prove `0 <= coord < dim` using recorded loop bounds and affine identities."""
     p_coord = self.affine(coord)
     p_dim = self.affine(dim)
     # 1. Constant coordinate: 0 <= c < dim (for Const dim, or c == 0 for symbolic dim inside non-empty consumer)
@@ -1141,11 +1141,11 @@ class IndexFacts:
   def decompose_row_major(
     self, idx: Expr, shape: tuple[Expr, ...], require_bounds: bool = True
   ) -> tuple[Expr, ...] | None:
-    """Decompose flat row-major index ``idx`` into coordinates ``(c_0, ..., c_{r-1})``
-    such that ``row_major(c, shape) == idx``.
+    """Decompose flat row-major index `idx` into coordinates `(c_0, ..., c_{r-1})`
+    such that `row_major(c, shape) == idx`.
 
-    When ``require_bounds`` is True (default for rank >= 2), every coordinate is
-    provably in ``[0, shape[k])`` so flat reshapes or out-of-range strides cannot
+    When `require_bounds` is True (default for rank >= 2), every coordinate is
+    provably in `[0, shape[k])` so flat reshapes or out-of-range strides cannot
     be mis-decomposed."""
     rank = len(shape)
     if rank == 0:
@@ -1169,7 +1169,7 @@ class IndexFacts:
       s_mon, s_coeff = sk.terms[0]
       if s_coeff == 0:
         return None
-      # Extract terms of ``rem`` divisible by s_mon (and s_coeff)
+      # Extract terms of `rem` divisible by s_mon (and s_coeff)
       q_terms: dict[Monomial, int] = {}
       left_terms: dict[Monomial, int] = {}
       for mon, coeff in rem.terms:
@@ -1208,7 +1208,7 @@ class IndexFacts:
 
 
 def _monomial_div(num: Monomial, den: Monomial) -> Monomial | None:
-  """Return ``num / den`` as a sorted Monomial if ``den`` divides ``num``, else ``None``."""
+  """Return `num / den` as a sorted Monomial if `den` divides `num`, else `None`."""
   if not den:
     return num
   rem = list(num)
@@ -1247,7 +1247,7 @@ def is_pure_expr(e: Expr) -> bool:
 
 
 def buffer_accesses(stmts: list) -> tuple[set[int], set[int]]:
-  """Return ``(reads, writes)`` buffer uids touched anywhere in ``stmts``."""
+  """Return `(reads, writes)` buffer uids touched anywhere in `stmts`."""
   reads: set[int] = set()
   writes: set[int] = set()
   load_t = Load
@@ -1387,7 +1387,7 @@ class BufferInfo:
       self._local_or_disjoint = self.local_allocs | self.disjoint_params
 
   def roots_of(self, uid: int) -> frozenset[int]:
-    """Return the set of all possible underlying root buffer UIDs for ``uid``."""
+    """Return the set of all possible underlying root buffer UIDs for `uid`."""
     return self._alias_roots.get(uid) or frozenset({uid})
 
   @classmethod
@@ -1460,7 +1460,7 @@ class BufferInfo:
             extend(ch)
 
     def _collect_buf_srcs(e: Expr, out_srcs: list[int]) -> bool:
-      """Extract all Var buffer sources flowing into ``e``; return False if opaque."""
+      """Extract all Var buffer sources flowing into `e`; return False if opaque."""
       if isinstance(e, Var):
         out_srcs.append(e.uid)
         return True
@@ -1592,13 +1592,13 @@ class BufferInfo:
 
   @staticmethod
   def _detect_ping_pong_disjoint_pairs(fn: ir.Function, info: BufferInfo) -> frozenset[tuple[int, int]]:
-    """Detect pairs of buffer variables ``(a, b)`` initialized to disjoint fresh local
+    """Detect pairs of buffer variables `(a, b)` initialized to disjoint fresh local
     allocations outside a loop and updated exclusively by a simultaneous swap at the
-    tail of the loop body (e.g. ``u, nxt = nxt, u`` in Jacobi/stencil loops).
+    tail of the loop body (e.g. `u, nxt = nxt, u` in Jacobi/stencil loops).
 
-    By induction on iteration count, ``a`` and ``b`` never refer to the same allocation
-    at any single program point inside the loop body (``same_point=True``), even though
-    they share possible roots across different iterations (``same_point=False``)."""
+    By induction on iteration count, `a` and `b` never refer to the same allocation
+    at any single program point inside the loop body (`same_point=True`), even though
+    they share possible roots across different iterations (`same_point=False`)."""
     pairs: set[tuple[int, int]] = set()
     # Map top-level (outside loops) single-assignment buffer roots: uid -> root_uid (must be local_alloc)
     outer_defs: dict[int, list[int]] = {}
@@ -1706,13 +1706,13 @@ class BufferInfo:
     return not (r1 <= local_or_disjoint and r2 <= local_or_disjoint)
 
   def may_alias(self, first: set[int], second: set[int], *, same_point: bool = True) -> bool:
-    """True if any buffer in ``first`` could alias a buffer in ``second``.
+    """True if any buffer in `first` could alias a buffer in `second`.
 
-    Distinct local ``Alloc`` roots never alias each other or any external
+    Distinct local `Alloc` roots never alias each other or any external
     parameter; branch/loop-merged aliases carry their full set of possible roots;
-    non-local parameters conservatively may alias each other. When ``same_point=True``
+    non-local parameters conservatively may alias each other. When `same_point=True`
     (default), ping-pong loop-swapped pairs initialized to disjoint local allocations
-    are proven disjoint at any single program point; set ``same_point=False`` for
+    are proven disjoint at any single program point; set `same_point=False` for
     cross-iteration queries (such as hoisting a load out of an enclosing loop)."""
     if not first or not second:
       return False
@@ -1750,7 +1750,7 @@ class BufferInfo:
 
 
 def expr_cost(e: Expr) -> int:
-  """Approximate scalar compute cost of ``e`` (used for multi-consumer fusion)."""
+  """Approximate scalar compute cost of `e` (used for multi-consumer fusion)."""
   cost = 0
   for x in ir.walk_expr(e):
     if isinstance(x, Load):
@@ -1763,7 +1763,7 @@ def expr_cost(e: Expr) -> int:
 
 
 def op_cost(stmts: list[ir.Stmt]) -> int:
-  """Approximate cost of a straight-line operator body; loops/operators return ``LOOP_COST``."""
+  """Approximate cost of a straight-line operator body; loops/operators return `LOOP_COST`."""
   total = 0
   for s in stmts:
     if isinstance(s, (ir.Comment, ir.ReleaseScope)):
@@ -1786,7 +1786,7 @@ def op_cost(stmts: list[ir.Stmt]) -> int:
 
 @dataclass(frozen=True, slots=True)
 class TileInterval:
-  """Closed integer interval ``[lo, hi]`` over symbolic IR expressions."""
+  """Closed integer interval `[lo, hi]` over symbolic IR expressions."""
 
   lo: Expr
   hi: Expr
@@ -1846,8 +1846,8 @@ def eval_interval(
   facts: IndexFacts,
   budget: int = 24,
 ) -> TileInterval | None:
-  """Compute a sound symbolic closed interval ``[lo, hi]`` for integer ``e``
-  given tile intervals for index variables (e.g. ``i in [i0, i0 + BM - 1]``)."""
+  """Compute a sound symbolic closed interval `[lo, hi]` for integer `e`
+  given tile intervals for index variables (e.g. `i in [i0, i0 + BM - 1]`)."""
   if budget <= 0:
     return None
   if isinstance(e, Const) and not isinstance(e.value, bool) and isinstance(e.value, int):
@@ -1917,13 +1917,13 @@ def tile_predicate_guards(
   facts: IndexFacts,
   budget: int = 24,
 ) -> tuple[Expr, Expr]:
-  """Derive symbolic tile-level guards ``(always_false, always_true)`` for
-  boolean predicate ``cond`` over tile intervals ``var_intervals`` (Law 5).
+  """Derive symbolic tile-level guards `(always_false, always_true)` for
+  boolean predicate `cond` over tile intervals `var_intervals` (Law 5).
 
-  * If ``always_false`` evaluates to True for a tile ``(i0, j0)``, every point
-    in the tile fails ``cond`` -> skip the entire tile.
-  * If ``always_true`` evaluates to True for a tile ``(i0, j0)``, every point
-    in the tile satisfies ``cond`` -> elide per-element masking inside the tile.
+  * If `always_false` evaluates to True for a tile `(i0, j0)`, every point
+    in the tile fails `cond` -> skip the entire tile.
+  * If `always_true` evaluates to True for a tile `(i0, j0)`, every point
+    in the tile satisfies `cond` -> elide per-element masking inside the tile.
   """
   from ..ndtypes import Bool
 

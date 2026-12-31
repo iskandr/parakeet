@@ -27,12 +27,12 @@ class FunctionSource:
   _eager_hints: tuple[frozenset[tuple[int, int]], frozenset[tuple[int, int]], frozenset[str]] | None = None
 
   def eager_hints(self) -> tuple[frozenset[tuple[int, int]], frozenset[tuple[int, int]], frozenset[str]]:
-    """Return ``(multi2_assigns, loop_assigns, multi2_params)``.
+    """Return `(multi2_assigns, loop_assigns, multi2_params)`.
 
-    Each assign entry is ``(id(stmt), slot)`` where ``slot == -1`` for a simple ``x = rhs``
-    target and ``slot >= 0`` for a tuple-unpack target ``x0, x1 = rhs``. Uses a conservative
-    backward dataflow pass over ``self.node`` so delayed arrays guaranteed to be read
-    ``>= 2`` times (when expensive) or local arrays read inside an unconditional runtime loop
+    Each assign entry is `(id(stmt), slot)` where `slot == -1` for a simple `x = rhs`
+    target and `slot >= 0` for a tuple-unpack target `x0, x1 = rhs`. Uses a conservative
+    backward dataflow pass over `self.node` so delayed arrays guaranteed to be read
+    `>= 2` times (when expensive) or local arrays read inside an unconditional runtime loop
     materialize on Pass 1 without a restart. Parameters mutated in-place are excluded.
     """
     if self._eager_hints is None:
@@ -64,7 +64,7 @@ class FunctionSource:
     return SourceLocation(self.filename, lineno, col, end_col, self.name)
 
   def loads_outside(self, loop: ast.AST) -> frozenset[str]:
-    """Names read anywhere in this function *outside* ``loop``."""
+    """Names read anywhere in this function *outside* `loop`."""
     if self._outside_loads is None:
       self._outside_loads = {}
     cached = self._outside_loads.get(loop)
@@ -111,12 +111,12 @@ def _collect_store_names(node: ast.AST, out: set[str]) -> None:
 
 
 def _collect_expr_loads(node: ast.AST, loads: dict[str, int], *, union_branches: bool = False) -> None:
-  """Count element-evaluating loads of local names in ``node`` (capped at 3).
+  """Count element-evaluating loads of local names in `node` (capped at 3).
 
-  When ``union_branches=False`` (default), only loads guaranteed along every branch are
-  counted (for multi-use detection). When ``union_branches=True`` (for loop-body reads),
-  both sides of ``IfExp`` and all operands of ``BoolOp`` are included because the
-  elaborator evaluates both branches at ``loop_depth > arr.depth``.
+  When `union_branches=False` (default), only loads guaranteed along every branch are
+  counted (for multi-use detection). When `union_branches=True` (for loop-body reads),
+  both sides of `IfExp` and all operands of `BoolOp` are included because the
+  elaborator evaluates both branches at `loop_depth > arr.depth`.
   """
   t = type(node)
   if t is ast.Name:
@@ -179,7 +179,7 @@ def _collect_expr_loads(node: ast.AST, loads: dict[str, int], *, union_branches:
 
 
 def _collect_loop_body_reads_and_writes(stmts: list[ast.stmt], excluded: set[str]) -> tuple[set[str], set[str]]:
-  """Collect names element-read before being written in ``stmts``, plus all names written in ``stmts``."""
+  """Collect names element-read before being written in `stmts`, plus all names written in `stmts`."""
   reads: set[str] = set()
   writes: set[str] = set()
   killed = set(excluded)
@@ -533,7 +533,7 @@ def _find_node(index: _FunctionIndex, code: pytypes.CodeType) -> FuncNode | None
 
 
 def get_source(fn: pytypes.FunctionType) -> FunctionSource:
-  """Return the parsed definition of ``fn`` (cached per code object)."""
+  """Return the parsed definition of `fn` (cached per code object)."""
   code = fn.__code__
   hit = _source_cache.get(code)
   if hit is not None:
@@ -652,7 +652,7 @@ def _subscript_assigned_one(node: ast.AST) -> frozenset[str]:
 
 
 def subscript_assigned_names(nodes: list[ast.stmt] | ast.AST) -> frozenset[str]:
-  """Root variable names targeted by ``name[...] = ...``, excluding nested function bodies."""
+  """Root variable names targeted by `name[...] = ...`, excluding nested function bodies."""
   if not isinstance(nodes, list):
     return _subscript_assigned_one(nodes)
   if not nodes:

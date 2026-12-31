@@ -1,15 +1,15 @@
 """Precompute pure indexed-bucket computations when query count exceeds unique domain size.
 
-Given a 1-D :class:`IndexMap` over ``Q`` queries whose body computes a scalar integer
-index ``key_var`` and then executes a pure, total, loop-bearing suffix (such as a CSR /
-ragged bucket reduction or 2-D table row reduction) that depends solely on ``key_var``
+Given a 1-D `IndexMap` over `Q` queries whose body computes a scalar integer
+index `key_var` and then executes a pure, total, loop-bearing suffix (such as a CSR /
+ragged bucket reduction or 2-D table row reduction) that depends solely on `key_var`
 and loop-invariant state, this pass hoists the suffix into a parallel precomputation
-``IndexMap`` over the proven safe domain ``[0, U)`` (plus optional sentinel ``-1`` at
-slot ``U`` so GPU kernels need zero host reads) whenever ``Q > 2 * U`` and
-``0 < U <= 1_048_576``.
+`IndexMap` over the proven safe domain `[0, U)` (plus optional sentinel `-1` at
+slot `U` so GPU kernels need zero host reads) whenever `Q > 2 * U` and
+`0 < U <= 1_048_576`.
 
-The pass is completely operator-agnostic: any user-defined combiner, ``IndexReduce``,
-or counted ``ForRange`` loop inside the suffix is precomputed unchanged on both CPU and GPU.
+The pass is completely operator-agnostic: any user-defined combiner, `IndexReduce`,
+or counted `ForRange` loop inside the suffix is precomputed unchanged on both CPU and GPU.
 """
 
 from __future__ import annotations
@@ -95,7 +95,7 @@ def _expr_vars(e: Expr) -> set[int]:
 
 
 def _iter_stmt_all_exprs(s: Stmt):
-  """Yield every expression attached to ``s`` (including Fold/Carry sub-expressions)."""
+  """Yield every expression attached to `s` (including Fold/Carry sub-expressions)."""
   yield from ir.stmt_exprs(s)
   if isinstance(s, IndexReduce):
     for f in s.folds:
@@ -155,7 +155,7 @@ def _used_vars_full(stmts: list[Stmt]) -> set[int]:
 
 
 def _free_vars_slice(stmts: list[Stmt]) -> set[int]:
-  """Return UIDs read in ``stmts`` that are not locally defined inside ``stmts``."""
+  """Return UIDs read in `stmts` that are not locally defined inside `stmts`."""
   local_defs = set(_stmt_defs_full(stmts))
   return _used_vars_full(stmts) - local_defs
 
@@ -173,7 +173,7 @@ class _PhiDefSite:
 
 
 class _BufSizeInfo:
-  """Tracks exact element counts for buffers across ``fn`` (with lazy phi-length synthesis)."""
+  """Tracks exact element counts for buffers across `fn` (with lazy phi-length synthesis)."""
 
   def __init__(self, fn: ir.Function) -> None:
     self.fn = fn
@@ -279,7 +279,7 @@ class _BufSizeInfo:
     return False
 
   def get_1d_len_and_offset(self, buf_uid: int) -> tuple[Expr, Expr] | None:
-    """Return ``(len_expr, offset_expr)`` (materializing a phi length variable if needed)."""
+    """Return `(len_expr, offset_expr)` (materializing a phi length variable if needed)."""
     if buf_uid in self.param_1d:
       return self.param_1d[buf_uid]
     if buf_uid in self.alloc_count and self.def_counts.get(buf_uid, 0) == 1:
@@ -328,8 +328,8 @@ def _is_pure_total_expr(e: Expr) -> bool:
 
 
 def _is_pure_total_suffix(stmts: list[Stmt]) -> bool:
-  """Return True iff ``stmts`` is side-effect-free, exception-free, alloc-free,
-  terminating, and contains at least one ``IndexReduce`` or counted ``ForRange``."""
+  """Return True iff `stmts` is side-effect-free, exception-free, alloc-free,
+  terminating, and contains at least one `IndexReduce` or counted `ForRange`."""
   has_loop = False
   allowed = (Assign, IndexReduce, ForRange, If, Comment, ReleaseScope)
   for s in _walk_stmts_full(stmts):
@@ -351,7 +351,7 @@ def _is_pure_total_suffix(stmts: list[Stmt]) -> bool:
 
 
 def _expand_expr(e: Expr, env: dict[int, Expr], depth: int = 0) -> Expr:
-  """Expand local single-def scalar variables in ``e`` (stopping at ``Load``s)."""
+  """Expand local single-def scalar variables in `e` (stopping at `Load`s)."""
   if depth > 12:
     return e
   if isinstance(e, Var):
@@ -371,7 +371,7 @@ def _expand_expr(e: Expr, env: dict[int, Expr], depth: int = 0) -> Expr:
 
 
 def _match_key_plus_const(e: Expr, key_uid: int) -> int | None:
-  """Match ``key`` (returns 0) or ``key + c`` / ``c + key`` for integer const ``c >= 0``."""
+  """Match `key` (returns 0) or `key + c` / `c + key` for integer const `c >= 0`."""
   e = _strip_int_cast(e)
   if isinstance(e, Var) and e.uid == key_uid:
     return 0
@@ -389,7 +389,7 @@ def _match_key_plus_const(e: Expr, key_uid: int) -> int | None:
 
 
 def _match_clamped_zero_hi(e: Expr) -> Expr | None:
-  """Match ``min(max(_, 0), hi)`` or ``max(min(_, hi), 0)`` and return ``hi``."""
+  """Match `min(max(_, 0), hi)` or `max(min(_, hi), 0)` and return `hi`."""
   e = _strip_int_cast(e)
   if isinstance(e, Prim) and e.op == "min":
     a, b = _strip_int_cast(e.args[0]), _strip_int_cast(e.args[1])
@@ -408,8 +408,8 @@ def _match_clamped_zero_hi(e: Expr) -> Expr | None:
 
 
 def _match_slice_length(len_e: Expr, start_e: Expr) -> Expr | None:
-  """Match ``max(end - start, 0)`` where ``end = min(max(_, 0), hi)`` and ``start = min(max(_, 0), hi)``;
-  return ``hi``."""
+  """Match `max(end - start, 0)` where `end = min(max(_, 0), hi)` and `start = min(max(_, 0), hi)`;
+  return `hi`."""
   hi_start = _match_clamped_zero_hi(start_e)
   if hi_start is None:
     return None
@@ -437,7 +437,7 @@ def _flatten_adds(e: Expr) -> list[Expr]:
 
 
 def _strip_offset(e: Expr, off: Expr) -> Expr | None:
-  """If ``off`` is 0 return ``e``; otherwise remove one matching ``off`` addend from an associative add tree."""
+  """If `off` is 0 return `e`; otherwise remove one matching `off` addend from an associative add tree."""
   if _is_const_int(off, 0) is not None:
     return e
   terms = _flatten_adds(e)
@@ -471,10 +471,10 @@ def _analyze_suffix_loads(
   key_uid: int,
   buf_info: _BufSizeInfo,
 ) -> list[_LoadBoundSpec] | None:
-  """Verify every ``Load`` in ``suffix`` is provably bounds-safe for all ``key in [0, U)``.
+  """Verify every `Load` in `suffix` is provably bounds-safe for all `key in [0, U)`.
 
-  Returns a non-empty list of :class:`_LoadBoundSpec` (containing at least one domain
-  bound on ``key``) or ``None`` if any load cannot be proven safe.
+  Returns a non-empty list of `_LoadBoundSpec` (containing at least one domain
+  bound on `key`) or `None` if any load cannot be proven safe.
   """
   # Count definitions inside suffix so we only substitute single-def local aliases.
   local_def_counts: dict[int, int] = {}
@@ -592,7 +592,7 @@ def _analyze_suffix_loads(
   def _walk_check(blk: list[Stmt], env: dict[int, Expr], iv_bounds: dict[int, Expr], in_if: bool) -> bool:
     cur_env = dict(env)
     for s in blk:
-      # Check every expression directly on ``s``.
+      # Check every expression directly on `s`.
       for e in _iter_stmt_all_exprs(s):
         for sub in ir.walk_expr(e):
           if isinstance(sub, Load):
@@ -909,7 +909,7 @@ def _rewrite_block(stmts: list[Stmt], owner: Scope, buf_info: _BufSizeInfo, chan
 
 
 def memoize_gather(fn: ir.Function, options=None, ctx=None) -> None:
-  """Precompute pure indexed-bucket loop suffixes in 1-D ``IndexMap``s when ``Q > 2 * U``."""
+  """Precompute pure indexed-bucket loop suffixes in 1-D `IndexMap`s when `Q > 2 * U`."""
   if options is not None and not getattr(options, "fusion", True):
     return
   buf_info = _BufSizeInfo(fn)

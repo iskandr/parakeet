@@ -6,15 +6,15 @@ is a call through a function pointer.  So dead operators are removed here,
 where they are still statements with visible results:
 
 *dead folds*
-    a fold of an ``IndexReduce`` whose result is never read is dropped; a
+    a fold of an `IndexReduce` whose result is never read is dropped; a
     reduction left without folds is dropped whole.
 *dead maps, scans, filters and allocations*
-    a pure ``IndexMap`` or ``IndexScan`` that only writes to freshly allocated
-    buffers nobody reads (or returns), an ``IndexFilter`` whose output and
+    a pure `IndexMap` or `IndexScan` that only writes to freshly allocated
+    buffers nobody reads (or returns), an `IndexFilter` whose output and
     count are never read, and allocations left with neither readers nor
     writers are all removed.
 
-Anything that could raise (a fold without an ``init``, a ``Check``, a write
+Anything that could raise (a fold without an `init`, a `Check`, a write
 to an input array, an impure runtime call) is kept.
 """
 
@@ -66,7 +66,7 @@ def live_vars(fn: ir.Function, *, keep_folds: bool = False) -> set[int]:
   Unlike a one-pass syntactic read scan, backward propagation from observable roots
   (results, stores, checks, control conditions, loop bounds, impure calls, and
   unseeded/effectful folds) eliminates dead loop-carried copy cycles such as
-  unused Python ``for`` loop variables threaded through enclosing loops."""
+  unused Python `for` loop variables threaded through enclosing loops."""
   roots: set[int] = set()
   for r in fn.results:
     if isinstance(r, Expr):
@@ -133,14 +133,14 @@ def live_vars(fn: ir.Function, *, keep_folds: bool = False) -> set[int]:
 
 
 def read_vars(fn: ir.Function) -> set[int]:
-  """Every variable live from observable roots of ``fn``."""
+  """Every variable live from observable roots of `fn`."""
   return live_vars(fn)
 
 
 def buffer_liveness(fn: ir.Function) -> tuple[set[int], set[int], set[int]]:
-  """Return ``(local_allocs, read_bufs, stored_bufs)`` across ``fn``.
+  """Return `(local_allocs, read_bufs, stored_bufs)` across `fn`.
 
-  ``read_bufs`` collects every buffer variable that is loaded, returned,
+  `read_bufs` collects every buffer variable that is loaded, returned,
   reference-counted, assigned to or from another variable, or passed to a runtime call
   — i.e. anything other than being allocated, stored into, or released."""
   allocs: set[int] = set()
@@ -221,7 +221,7 @@ def buffer_liveness(fn: ir.Function) -> tuple[set[int], set[int], set[int]]:
 
 
 def has_effects(block: list) -> bool:
-  """True if ``block`` performs any observable effect (stores, checks,
+  """True if `block` performs any observable effect (stores, checks,
   allocations, nested operators/loops, or impure runtime calls)."""
   return any(
     isinstance(s, EFFECTS)
@@ -231,7 +231,7 @@ def has_effects(block: list) -> bool:
 
 
 def pure_writes_only(block: list, dead_bufs: set[int]) -> bool:
-  """True if ``block`` has no observable effects other than stores into ``dead_bufs``."""
+  """True if `block` has no observable effects other than stores into `dead_bufs`."""
   for s in ir.walk_stmts(block):
     if isinstance(s, ir.Store):
       if s.buf.uid not in dead_bufs:
@@ -290,7 +290,7 @@ def sweep(
   added: list[ir.Stmt] | None = None,
   modified: list[ir.Stmt] | None = None,
 ) -> tuple[list, bool]:
-  """Remove dead operators and unused allocations from ``block`` in one pass."""
+  """Remove dead operators and unused allocations from `block` in one pass."""
   out: list = []
   changed = False
   for s in block:
@@ -336,7 +336,7 @@ def sweep(
         continue
       if s.out.uid not in live and s.count.uid in live and not s.scope.owned and not has_effects(s.body):
         # The filtered index buffer is never read; only the match count is live
-        # (e.g. ``len(np.unique(x))`` or ``len(np.flatnonzero(cond))``). Replace the
+        # (e.g. `len(np.unique(x))` or `len(np.flatnonzero(cond))`). Replace the
         # two-pass IndexFilter (host sync + output allocation) with a single-pass count reduction.
         gone.add(s.out.uid)
         a_v = Var("acc", s.count.type)
@@ -459,7 +459,7 @@ def _expr_has_impure_rtcall(e: Expr) -> bool:
 
 
 def _scan_expr_for_non_load_bufs(e: Expr, disqualified: set[int]) -> None:
-  """Mark any buffer ``Var`` used outside ``Load.buf`` (or loaded with an impure index) as disqualified."""
+  """Mark any buffer `Var` used outside `Load.buf` (or loaded with an impure index) as disqualified."""
   if isinstance(e, ir.Load):
     if _expr_has_impure_rtcall(e.index):
       disqualified.add(e.buf.uid)
@@ -538,11 +538,11 @@ def _rewrite_fold_zero_loads(f: ir.Fold, repl: dict[int, ir.Const]) -> bool:
 
 
 def fold_readonly_zero_allocs(fn: ir.Function, ctx=None) -> bool:
-  """Fold loads from non-escaping zero-initialized local ``Alloc`` buffers that have zero stores.
+  """Fold loads from non-escaping zero-initialized local `Alloc` buffers that have zero stores.
 
-  Replaces ``Load(buf, _)`` with the typed zero ``Const`` and simplifies enclosing
-  ``Prim`` / ``Cast`` expressions (e.g. ``False or x -> x``, ``0 + x -> x``) so the
-  subsequent dead-code sweep eliminates the allocation and ``memset`` completely.
+  Replaces `Load(buf, _)` with the typed zero `Const` and simplifies enclosing
+  `Prim` / `Cast` expressions (e.g. `False or x -> x`, `0 + x -> x`) so the
+  subsequent dead-code sweep eliminates the allocation and `memset` completely.
   """
   zero_allocs: dict[int, ir.Alloc] = {}
   alloc_counts: dict[int, int] = {}
@@ -878,7 +878,7 @@ def _row_major_expr(indices: tuple[Expr, ...], shape: tuple[Expr, ...]) -> Expr:
 
 
 def _buf_read_in_stmt(st: ir.Stmt, buf_uid: int) -> bool:
-  """True iff ``buf_uid`` is read, aliased, refcounted, passed to a call, or atomically updated in ``st``."""
+  """True iff `buf_uid` is read, aliased, refcounted, passed to a call, or atomically updated in `st`."""
   for sub in ir.walk_stmts([st]):
     if isinstance(sub, ir.Store):
       if sub.buf.uid == buf_uid and (sub.atomic is not None or sub.atomic_fold is not None):
@@ -970,7 +970,7 @@ def _is_total_overwrite_map(
   outer_idx: tuple[Var, ...] = (),
   depth: int = 0,
 ) -> bool:
-  """True iff ``m`` unconditionally writes every element ``0..count-1`` of ``buf_uids`` without reading them."""
+  """True iff `m` unconditionally writes every element `0..count-1` of `buf_uids` without reading them."""
   from ..syntax.ops import iprod
 
   if (
@@ -1030,7 +1030,7 @@ def _is_total_overwrite_map(
 
 
 def _is_total_overwrite_tile(t: ir.IndexTile, buf_uids: set[int], count: Expr, facts) -> bool:
-  """True iff ``IndexTile`` ``t`` unconditionally overwrites ``0..count-1`` of ``buf_uids`` without reading them."""
+  """True iff `IndexTile` `t` unconditionally overwrites `0..count-1` of `buf_uids` without reading them."""
   from ..syntax.ops import iadd, iprod
 
   if t.level != "cache" or not t.shape or any(_buf_read_in_stmt(t, u) for u in buf_uids):
@@ -1050,8 +1050,8 @@ def _is_total_overwrite_tile(t: ir.IndexTile, buf_uids: set[int], count: Expr, f
     elif k in ("out", "lse", "m", "l", "argmax", "argmin"):
       exp_cnt = iprod((*mp.batch_shape, mp.m_dim))
     elif k in ("dk", "dv") and mp.d_dim is not None:
-      # Note: ``dq`` in flash_monoid_bwd accumulates across KV tiles via atomicAdd
-      # even when ``dq_out_accum == 0``, so its zero-initialization must be preserved.
+      # Note: `dq` in flash_monoid_bwd accumulates across KV tiles via atomicAdd
+      # even when `dq_out_accum == 0`, so its zero-initialization must be preserved.
       exp_cnt = iprod((*mp.batch_shape, mp.n_dim, mp.d_dim))
     else:
       return False
@@ -1172,10 +1172,10 @@ def _has_zero_alloc(block: list[ir.Stmt]) -> bool:
 
 
 def elide_dead_zero_allocs(fn: ir.Function, ctx=None) -> int:
-  """Set ``Alloc.zero = False`` whenever a freshly zero-allocated buffer is guaranteed to be
-  totally overwritten on every element ``[0, count)`` before any read, alias, or atomic update.
+  """Set `Alloc.zero = False` whenever a freshly zero-allocated buffer is guaranteed to be
+  totally overwritten on every element `[0, count)` before any read, alias, or atomic update.
 
-  Eliminates redundant ``calloc`` / ``cudaMemsetAsync`` traffic across ``fn`` and all outlined
+  Eliminates redundant `calloc` / `cudaMemsetAsync` traffic across `fn` and all outlined
   subfunctions (e.g. AD gradient outputs overwritten by promoted bijective maps, GEMMs, or
   non-accumulating FlashAttention backward tiles)."""
   from .analysis import IndexFacts

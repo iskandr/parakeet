@@ -1,24 +1,24 @@
-"""Unified loop-dependence classification and lifting pass (``ForRange`` -> structured operators).
+"""Unified loop-dependence classification and lifting pass (`ForRange` -> structured operators).
 
 Replaces ad-hoc sequential loop special cases with one fast, bottom-up, linear-time
-(``O(|body|)`` per loop) IR pass running before fusion, monoidal tiling, and pairwise
+(`O(|body|)` per loop) IR pass running before fusion, monoidal tiling, and pairwise
 fold tiling:
 
-1. **Indexed associative updates (``SCATTER`` -> :class:`IndexScatter`):**
-   Lifts ``for i in range(0, n): [if cond:] h[idx] op= val`` (including multi-target
-   sibling histograms) into :class:`IndexScatter` for ``op in {"add", "mul", "min", "max"}``.
-2. **Associative scalar / tuple reductions (``REDUCE`` -> :class:`IndexReduce`):**
-   Lifts ``for j in range(start, stop): acc = op(acc, rhs)``, multi-accumulator sums,
-   and ``argmin`` / ``argmax`` winner-tuple updates (including seeded ``range(1, m)``
-   loops like ``nearest_loop``) into :class:`IndexReduce`.
-3. **Independent iteration spaces (``DOALL`` -> :class:`IndexMap(parallel=True)`):**
-   Lifts ``for i in range(start, stop): ...`` with zero live loop-carried scalar state
-   and provably disjoint per-iteration stores (``base + i * stride + inner_off`` with
-   ``0 <= inner_off < stride``) into parallel :class:`IndexMap`.
+1. **Indexed associative updates (`SCATTER` -> `IndexScatter`):**
+   Lifts `for i in range(0, n): [if cond:] h[idx] op= val` (including multi-target
+   sibling histograms) into `IndexScatter` for `op in {"add", "mul", "min", "max"}`.
+2. **Associative scalar / tuple reductions (`REDUCE` -> `IndexReduce`):**
+   Lifts `for j in range(start, stop): acc = op(acc, rhs)`, multi-accumulator sums,
+   and `argmin` / `argmax` winner-tuple updates (including seeded `range(1, m)`
+   loops like `nearest_loop`) into `IndexReduce`.
+3. **Independent iteration spaces (`DOALL` -> `IndexMap(parallel=True)`):**
+   Lifts `for i in range(start, stop): ...` with zero live loop-carried scalar state
+   and provably disjoint per-iteration stores (`base + i * stride + inner_off` with
+   `0 <= inner_off < stride`) into parallel `IndexMap`.
 
 Running bottom-up (inner loops first, then outer loops) automatically unlocks
 multi-core CPU parallelism, GPU execution, cache/SMEM tiling, and pairwise fold
-rewrites for plain Python ``for`` loops without special cases.
+rewrites for plain Python `for` loops without special cases.
 """
 
 from __future__ import annotations
@@ -133,7 +133,7 @@ def _is_const_int(expr: Expr, val: int) -> bool:
 
 
 def _allocated_buf_uids(stmts: list[Stmt]) -> set[int]:
-  """Return UIDs of all buffers allocated inside ``stmts`` (Alloc, IndexFilter, IndexExpand)."""
+  """Return UIDs of all buffers allocated inside `stmts` (Alloc, IndexFilter, IndexExpand)."""
   uids: set[int] = set()
   for s in ir.walk_stmts(stmts):
     if isinstance(s, Alloc):
@@ -150,7 +150,7 @@ def _allocated_buf_uids(stmts: list[Stmt]) -> set[int]:
 def _clone_loop_body(
   body: list[Stmt], old_scope: Scope, new_scope: Scope, cl: Cloner, *, always_release: bool = False
 ) -> list[Stmt]:
-  """Clone ``body`` from ``old_scope`` into ``new_scope``, remapping owned buffers and parent scopes."""
+  """Clone `body` from `old_scope` into `new_scope`, remapping owned buffers and parent scopes."""
   cl.scopes[id(old_scope)] = new_scope
   new_body = cl.block(body)
   alloc_uids = _allocated_buf_uids(new_body)
@@ -186,7 +186,7 @@ def _strip_dead_outer_assigns(stmts: list[Stmt], dead_uids: set[int]) -> list[St
 
 
 def _const_for_identity(val: object, elt: ScalarType) -> Const | None:
-  """Convert a scalar algebraic identity value into a typed ``ir.Const``."""
+  """Convert a scalar algebraic identity value into a typed `ir.Const`."""
   if val is None:
     return None
   st = elt.strong
@@ -246,7 +246,7 @@ def _combine_expr(op: str, a: Var, b: Var, elt: ScalarType) -> Expr:
 
 
 def _inner_var_bounds(stmts: list[Stmt]) -> dict[int, Expr]:
-  """Collect upper bounds ``0 <= v < hi`` for loop/operator index vars defined inside ``stmts``."""
+  """Collect upper bounds `0 <= v < hi` for loop/operator index vars defined inside `stmts`."""
   bounds: dict[int, Expr] = {}
   for s in ir.walk_stmts(stmts):
     if isinstance(s, ForRange) and _is_const_int(s.start, 0) and _is_const_int(s.step, 1):
@@ -258,7 +258,7 @@ def _inner_var_bounds(stmts: list[Stmt]) -> dict[int, Expr]:
 
 
 def _local_def_map(stmts: list[Stmt]) -> dict[int, Expr]:
-  """Single-assignment scalar definitions within ``stmts`` for index resolution."""
+  """Single-assignment scalar definitions within `stmts` for index resolution."""
   counts: dict[int, int] = {}
   vals: dict[int, Expr] = {}
   for s in ir.walk_stmts(stmts):
@@ -304,14 +304,14 @@ def _split_affine_in_var(
   facts: IndexFacts,
   inner_bounds: dict[int, Expr],
 ) -> tuple[AffineExpr, tuple] | None:
-  """Decompose ``expr`` as ``base + loop_var * stride + inner_off`` where:
+  """Decompose `expr` as `base + loop_var * stride + inner_off` where:
 
-  * ``stride`` is a positive loop-invariant expression (``1`` or an upper bound ``D``),
-  * ``0 <= inner_off < stride``, and
-  * ``base`` is loop-invariant (contains neither ``loop_var`` nor any inner index var).
+  * `stride` is a positive loop-invariant expression (`1` or an upper bound `D`),
+  * `0 <= inner_off < stride`, and
+  * `base` is loop-invariant (contains neither `loop_var` nor any inner index var).
 
-  Returns ``(base_poly, stride_key)`` when proven disjoint across iterations of ``loop_var``,
-  or ``None`` otherwise.
+  Returns `(base_poly, stride_key)` when proven disjoint across iterations of `loop_var`,
+  or `None` otherwise.
   """
   if any(isinstance(sub, (Load, RtCall)) for sub in ir.walk_expr(expr)):
     return None
@@ -411,14 +411,14 @@ def _dest_size_for_buf(buf: Var, fn: ir.Function, alloc_map: dict[int, Alloc]) -
 def _match_rmw_expr(
   val: Expr, buf: Var, idx: Expr, defs: dict[int, Expr], facts: IndexFacts
 ) -> tuple[str, Expr, set[int], Fold | None, bool, bool] | None:
-  """Match associative read-modify-write updates on ``Load(buf, idx)``.
+  """Match associative read-modify-write updates on `Load(buf, idx)`.
 
-  Queries :func:`lookup_primitive_axiom` for binary primitive RMW updates and falls back to
-  general :func:`analyze_combiner_ir` verification for arbitrary pure custom scalar RMW
-  expressions (returning ``op="fold"`` with the proven :class:`Fold` combiner).
+  Queries `lookup_primitive_axiom` for binary primitive RMW updates and falls back to
+  general `analyze_combiner_ir` verification for arbitrary pure custom scalar RMW
+  expressions (returning `op="fold"` with the proven `Fold` combiner).
 
-  Returns ``(op, rhs, rmw_var_uids, fold, associative, commutative)`` where ``rmw_var_uids``
-  are local temp Vars holding the matched ``Load(buf, idx)`` that should be removed from the
+  Returns `(op, rhs, rmw_var_uids, fold, associative, commutative)` where `rmw_var_uids`
+  are local temp Vars holding the matched `Load(buf, idx)` that should be removed from the
   scatter body.
   """
   resolved = _resolve_expr(val, defs, set(), depth=4)
@@ -588,7 +588,7 @@ def _try_lift_scatter(
   facts: IndexFacts,
   in_parallel: bool = False,
 ) -> list[Stmt] | None:
-  """Lift ``for i in range(0, n): [if cond:] h[idx] op= val`` into :class:`IndexScatter`."""
+  """Lift `for i in range(0, n): [if cond:] h[idx] op= val` into `IndexScatter`."""
   if not (_is_const_int(loop.start, 0) and _is_const_int(loop.step, 1)):
     return None
   raw_body = [s for s in loop.body if not isinstance(s, (Comment, ReleaseScope))]
@@ -815,7 +815,7 @@ def _combiner_cache_key(
   right_vars: list[Var],
   out_exprs: list[Expr],
 ) -> object:
-  """Alpha-canonical structural key for memoizing ``analyze_combiner_ir`` calls."""
+  """Alpha-canonical structural key for memoizing `analyze_combiner_ir` calls."""
   vmap: dict[int, object] = {}
   for i, v in enumerate(left_vars):
     vmap[v.uid] = ("L", i, v.type.strong.name)
@@ -888,7 +888,7 @@ def _match_if_argminmax(
   idx_var: Var,
   defs: dict[int, Expr],
 ) -> tuple[str, Expr, Expr, bool] | None:
-  """Match argmin/argmax winner-tuple update inside ``If`` (used for seeded ``range(1, M)`` collapse)."""
+  """Match argmin/argmax winner-tuple update inside `If` (used for seeded `range(1, M)` collapse)."""
   if len(if_stmt.then) != 2 or len(if_stmt.orelse) != 2:
     return None
   then_map = {s.var.uid: s.value for s in if_stmt.then if isinstance(s, Assign)}
@@ -955,7 +955,7 @@ def _expr_equiv_at_zero(
   facts: IndexFacts,
   depth: int = 16,
 ) -> bool:
-  """Check whether ``a`` (from seed) equals ``b`` with ``zero_uid`` substituted by ``0``."""
+  """Check whether `a` (from seed) equals `b` with `zero_uid` substituted by `0`."""
   if depth <= 0:
     return False
   # Unwrap single-assignment local defs in a and b
@@ -1007,9 +1007,9 @@ def _try_collapse_seeded_argreduce(
   owner: Scope,
   facts: IndexFacts,
 ) -> tuple[int, list[Stmt]] | None:
-  """Collapse ``[seed at j=0, for j in range(1, M): argmin/argmax]`` into one ``0..M`` ``IndexReduce``.
+  """Collapse `[seed at j=0, for j in range(1, M): argmin/argmax]` into one `0..M` `IndexReduce`.
 
-  Matches the exact pattern of ``nearest_loop`` so downstream ``pairwise_fold`` tiles it on CPU & GPU!
+  Matches the exact pattern of `nearest_loop` so downstream `pairwise_fold` tiles it on CPU & GPU!
   """
   if not _is_const_int(loop.start, 1):
     return None
@@ -1220,7 +1220,7 @@ def _partition_carried_components(
   update_stmts: list[Stmt],
   live_carried: list[Var],
 ) -> list[list[int]]:
-  """Partition ``live_carried`` indices into coupled connected components."""
+  """Partition `live_carried` indices into coupled connected components."""
   k = len(live_carried)
   init_env: dict[int, set[int]] = {v.uid: {i} for i, v in enumerate(live_carried)}
 
@@ -1274,7 +1274,7 @@ def _partition_carried_components(
 
 
 def _slice_component_updates(update_stmts: list[Stmt], comp_uids: set[int]) -> list[Stmt]:
-  """Backward live-slice ``update_stmts`` to statements contributing to ``comp_uids``."""
+  """Backward live-slice `update_stmts` to statements contributing to `comp_uids`."""
   live: set[int] = set(comp_uids)
   kept: list[Stmt] = []
   for s in reversed(update_stmts):
@@ -1308,11 +1308,11 @@ def _extract_component_combiner_ir(
   comp_vars: list[Var],
   core_hoisted: list[Stmt],
 ) -> tuple[list[Var], list[Expr], list[Var], list[Stmt], list[Expr]] | None:
-  """Separate ``comp_stmts`` into pure scalar combiner IR and external per-iteration inputs.
+  """Separate `comp_stmts` into pure scalar combiner IR and external per-iteration inputs.
 
-  Returns ``(a_vars, ext_exprs, ext_vars, step_stmts, step_outs)`` where ``step_stmts``
-  references only ``a_vars`` (previous carried state), ``ext_vars`` (per-iteration inputs),
-  and local temporaries, and produces ``step_outs`` matching ``comp_vars``.
+  Returns `(a_vars, ext_exprs, ext_vars, step_stmts, step_outs)` where `step_stmts`
+  references only `a_vars` (previous carried state), `ext_vars` (per-iteration inputs),
+  and local temporaries, and produces `step_outs` matching `comp_vars`.
   """
   comp_uids = {v.uid for v in comp_vars}
   # Track which variables defined inside comp_stmts depend on comp_uids
@@ -1465,10 +1465,10 @@ def _extract_component_combiner_ir(
 
 
 def _infer_witness_op_name(comb_stmts: list[Stmt], a_vars: list[Var], b_vars: list[Var]) -> str:
-  """Recognize canonical leftmost-wins ``argmin`` / ``argmax`` op names for 2-var witnessed monoids.
+  """Recognize canonical leftmost-wins `argmin` / `argmax` op names for 2-var witnessed monoids.
 
-  Non-strict ``le``/``ge`` (rightmost-wins) and NaN-ignoring float comparators remain
-  ``"structured"`` so backends never substitute hardcoded leftmost-wins or first-NaN-wins rules.
+  Non-strict `le`/`ge` (rightmost-wins) and NaN-ignoring float comparators remain
+  `"structured"` so backends never substitute hardcoded leftmost-wins or first-NaN-wins rules.
   """
   if len(a_vars) != 2 or a_vars[1].type.kind not in "iu":
     return "structured"
@@ -1506,7 +1506,7 @@ def _try_lift_incremental_monoid(
 ) -> _GeneralReduceSpec | None:
   """Lift a 2- or 3-var incremental single-element update loop into its proven associative
   binary monoid (online LSE, softmin LSE, Chan's parallel Welford, or top-2 / bottom-2)
-  by verifying symbolic equivalence against the loop body via ``algebraic_properties``."""
+  by verifying symbolic equivalence against the loop body via `algebraic_properties`."""
   k = len(comp_vars)
   if k not in (2, 3):
     return None
@@ -1719,7 +1719,7 @@ def _analyze_component_reduce(
   core_hoisted: list[Stmt],
   prev_init: dict[int, Expr],
 ) -> _GeneralReduceSpec | None:
-  """Prove associativity of one coupled component via ``analyze_combiner_ir`` (or incremental lift)."""
+  """Prove associativity of one coupled component via `analyze_combiner_ir` (or incremental lift)."""
   extracted = _extract_component_combiner_ir(comp_stmts, comp_vars, core_hoisted)
   if extracted is None:
     return None
@@ -1811,7 +1811,7 @@ def _analyze_component_reduce(
 
 
 def _emit_post_merge(spec: _GeneralReduceSpec, res_vars: list[Var], prev_init: dict[int, Expr]) -> list[Stmt]:
-  """Merge pre-loop carried state ``spec.acc_vars`` with ``res_vars`` using ``spec``'s combiner."""
+  """Merge pre-loop carried state `spec.acc_vars` with `res_vars` using `spec`'s combiner."""
   # Skip combine when every pre-loop seed matches the proven algebraic identity!
   if spec.identity is not None and len(spec.identity) == len(spec.acc_vars):
     if all(
@@ -1847,14 +1847,14 @@ def _try_lift_reduce(
   live_after: set[int],
   facts: IndexFacts,
 ) -> tuple[int, list[Stmt]] | None:
-  """Lift any associative scalar or coupled ``ForRange`` reduction to :class:`IndexReduce`.
+  """Lift any associative scalar or coupled `ForRange` reduction to `IndexReduce`.
 
-  Uses ``analyze_combiner_ir`` from :mod:`parakeet.transforms.algebraic_properties` to
+  Uses `analyze_combiner_ir` from `parakeet.transforms.algebraic_properties` to
   certify arbitrary associative scalar and coupled combiners (including bitwise ops,
-  ``logaddexp``, argmin/argmax, online LSE, Welford, top-2, and custom associative monoids).
+  `logaddexp`, argmin/argmax, online LSE, Welford, top-2, and custom associative monoids).
 
-  Returns ``(keep_prev_count, replacement_stmts)`` where ``prev_stmts[:keep_prev_count]`` is kept
-  and ``prev_stmts[keep_prev_count:] + [loop]`` is replaced by ``replacement_stmts``.
+  Returns `(keep_prev_count, replacement_stmts)` where `prev_stmts[:keep_prev_count]` is kept
+  and `prev_stmts[keep_prev_count:] + [loop]` is replaced by `replacement_stmts`.
   """
   if not _is_const_int(loop.step, 1):
     return None
@@ -2062,7 +2062,7 @@ def _try_lift_doall(
   facts: IndexFacts,
   in_parallel: bool,
 ) -> list[Stmt] | None:
-  """Lift a loop-independent ``ForRange`` into ``IndexMap(parallel=True)``."""
+  """Lift a loop-independent `ForRange` into `IndexMap(parallel=True)`."""
   if not _is_const_int(loop.step, 1):
     return None
   raw_body = [s for s in loop.body if not isinstance(s, (Comment, ReleaseScope))]
@@ -2210,10 +2210,10 @@ def _is_pure_scalar_expr(e: Expr, *, allow_trapping: bool) -> bool:
 
 
 def _try_collapse_nested_map(outer: IndexMap, owner: Scope) -> list[Stmt] | None:
-  """Collapse rectangular ``IndexMap(outer) -> IndexMap(inner)`` into one multi-D ``IndexMap``.
+  """Collapse rectangular `IndexMap(outer) -> IndexMap(inner)` into one multi-D `IndexMap`.
 
-  When a row-parallel ``par.parfor`` (or lifted DOALL loop) wraps an independent inner loop
-  whose trip count does not depend on the outer index (e.g., ``jacobi_par``), collapsing the
+  When a row-parallel `par.parfor` (or lifted DOALL loop) wraps an independent inner loop
+  whose trip count does not depend on the outer index (e.g., `jacobi_par`), collapsing the
   nest exposes the full 2D/ND iteration space to GPU coalesced thread grids and CPU SIMD.
   """
   if outer.ordered or outer.scope.owned:
@@ -2285,8 +2285,8 @@ def _unwrap_neg_guard(
   allow_dim_minus_one: tuple[Expr, ...] = (),
   depth: int = 12,
 ) -> Expr:
-  """Resolve ``expr`` through ``defs``, stripping Python negative-index ``select(x < 0, x + D, x)``
-  guards whenever ``x >= 0`` is guaranteed by loop lower bounds or a guarded ``D - 1`` check."""
+  """Resolve `expr` through `defs`, stripping Python negative-index `select(x < 0, x + D, x)`
+  guards whenever `x >= 0` is guaranteed by loop lower bounds or a guarded `D - 1` check."""
   if depth <= 0:
     return expr
   if isinstance(expr, Var):
@@ -2364,7 +2364,7 @@ def _replace_buf_loads_map_expr(expr: Expr, repl_by_buf: dict[int, Expr]) -> Exp
 
 
 class _WavefrontBodyCloner(Cloner):
-  """Clone an N-D multi-buffer DP body replacing DP ``Load``s with predecessor / intra-cell vars."""
+  """Clone an N-D multi-buffer DP body replacing DP `Load`s with predecessor / intra-cell vars."""
 
   def __init__(self, subst: dict[int, Expr], dp_uids: set[int], load_map: dict[int, Var]):
     super().__init__(subst)
@@ -2392,7 +2392,7 @@ def _match_const_fill_map(
   facts: IndexFacts,
   allowed_buf_uids: set[int] | None = None,
 ) -> tuple[int, Expr] | None:
-  """Match a single pure constant-fill ``IndexMap`` initializing ``dp_buf`` (e.g. ``np.full``)."""
+  """Match a single pure constant-fill `IndexMap` initializing `dp_buf` (e.g. `np.full`)."""
   found: tuple[int, Expr] | None = None
   for idx in range(alloc_idx + 1, len(prev_out)):
     s = prev_out[idx]
@@ -2434,7 +2434,7 @@ def _decompose_nd_offset(
   k_bounds: list[int],
   cand_cache: dict[AffineExpr, tuple[int, ...]] | None,
 ) -> tuple[int, ...] | None:
-  """Recover causal offset ``(d_0, ..., d_{rank-1})`` with ``0 <= d_r <= k_bounds[r]`` from ``diff``."""
+  """Recover causal offset `(d_0, ..., d_{rank-1})` with `0 <= d_r <= k_bounds[r]` from `diff`."""
   if diff.is_const() == 0:
     return (0,) * len(k_bounds)
   if cand_cache is not None:
@@ -2489,8 +2489,8 @@ def _try_lift_wavefront(
   facts: IndexFacts,
   in_parallel: bool,
 ) -> tuple[list[int], list[Stmt]] | None:
-  """Lift a canonical N-D (rank ``d >= 2``), single- or multi-buffer causal DP loop
-  (e.g. 2D/3D DP or affine-gap Gotoh ``(H, E, F)``) into :class:`IndexWavefront`.
+  """Lift a canonical N-D (rank `d >= 2`), single- or multi-buffer causal DP loop
+  (e.g. 2D/3D DP or affine-gap Gotoh `(H, E, F)`) into `IndexWavefront`.
 
   Matches::
 
@@ -2802,7 +2802,7 @@ def _try_lift_wavefront(
 
 
 # ---------------------------------------------------------------------------
-# Pre-sizing & lifting unconditional counted ``Vec.append`` loops
+# Pre-sizing & lifting unconditional counted `Vec.append` loops
 # ---------------------------------------------------------------------------
 
 
@@ -2811,7 +2811,7 @@ def _match_vec_append_triple(
   s1: Stmt,
   s2: Stmt,
 ) -> tuple[Var, Var, Var, Var, Expr] | None:
-  """Match the exact 3-statement ``vec_append`` sequence emitted by ``elab.vec_append``:
+  """Match the exact 3-statement `vec_append` sequence emitted by `elab.vec_append`:
 
       if vec_len >= vec_cap:
           ncap = vec_cap * 2
@@ -2825,7 +2825,7 @@ def _match_vec_append_triple(
       vec_buf[vec_len] = val
       vec_len = vec_len + 1
 
-  Returns ``(vec_buf, vec_keep, vec_len, vec_cap, val)`` or ``None``.
+  Returns `(vec_buf, vec_keep, vec_len, vec_cap, val)` or `None`.
   """
   if not (isinstance(s0, If) and not s0.orelse and isinstance(s1, Store) and isinstance(s2, Assign)):
     return None
@@ -2918,9 +2918,9 @@ def _find_fresh_vec_init(
   vec_len: Var,
   vec_cap: Var,
 ) -> tuple[int, int, int, int] | None:
-  """If ``(vec_buf, vec_keep, vec_len, vec_cap)`` were freshly allocated in ``out``
-  with ``len == 0`` and never referenced since, return their statement indices in ``out``."""
-  # Track single-def constant aliases (e.g. SSA bufferization's ``vec_cap_13_387 = 8; vec_cap_13 = vec_cap_13_387``).
+  """If `(vec_buf, vec_keep, vec_len, vec_cap)` were freshly allocated in `out`
+  with `len == 0` and never referenced since, return their statement indices in `out`."""
+  # Track single-def constant aliases (e.g. SSA bufferization's `vec_cap_13_387 = 8; vec_cap_13 = vec_cap_13_387`).
   const_defs: dict[int, int | None] = {}
   for st in out:
     if isinstance(st, Assign) and not isinstance(st.var.type, BufType):
@@ -2985,13 +2985,13 @@ def _try_presize_vec_appends(
   cur_vars: dict[int, Var],
   alloc_map: dict[int, Alloc],
 ) -> tuple[list[Stmt], list[Stmt]] | None:
-  """Hoist capacity reservation out of a counted ``ForRange`` whose body performs
-  unconditional ``vec_append``s, eliminating per-iteration doubling reallocations
-  and turning the loop into a pure DOALL ``IndexMap`` candidate.
+  """Hoist capacity reservation out of a counted `ForRange` whose body performs
+  unconditional `vec_append`s, eliminating per-iteration doubling reallocations
+  and turning the loop into a pure DOALL `IndexMap` candidate.
 
-  Mutates ``out`` (only when removing fresh 8-element inits that are moved to
-  ``pre_stmts``) and ``loop.body`` in place; returns ``(pre_stmts, post_stmts)``
-  or ``None`` if no eligible ``vec_append`` triples were found.
+  Mutates `out` (only when removing fresh 8-element inits that are moved to
+  `pre_stmts`) and `loop.body` in place; returns `(pre_stmts, post_stmts)`
+  or `None` if no eligible `vec_append` triples were found.
   """
   if not _is_const_int(loop.step, 1):
     return None
@@ -3125,7 +3125,7 @@ def _lift_block(
   in_parallel: bool,
   changed_flag: list[bool] | None = None,
 ) -> list[Stmt]:
-  """Walk ``stmts`` bottom-up, lifting eligible ``ForRange`` loops into structured operators."""
+  """Walk `stmts` bottom-up, lifting eligible `ForRange` loops into structured operators."""
   # Precompute suffix live-variable sets in O(n) backward pass
   n = len(stmts)
   suffix_live: list[set[int]] = [set() for _ in range(n + 1)]
@@ -3260,9 +3260,9 @@ def _lift_block(
 def _prune_dead_scalar_assigns(fn: ir.Function) -> bool:
   """Drop pure scalar assignments unreachable from observable roots before lifting loops.
 
-  Eliminates dead Python loop-variable phi cycles (e.g. reused ``for c`` / ``for j``
+  Eliminates dead Python loop-variable phi cycles (e.g. reused `for c` / `for j`
   loop variables threaded through an enclosing loop) that would otherwise look live
-  and block DOALL ``IndexMap`` / ``IndexReduce`` lifting."""
+  and block DOALL `IndexMap` / `IndexReduce` lifting."""
   from .simplify import live_vars
 
   live = live_vars(fn, keep_folds=True)
@@ -3289,7 +3289,7 @@ def _prune_dead_scalar_assigns(fn: ir.Function) -> bool:
 
 
 def lift_loops(fn: ir.Function, options=None, ctx=None) -> None:
-  """Lift eligible sequential ``ForRange`` loops in ``fn`` into ``IndexScatter``, ``IndexReduce``, and ``IndexMap``."""
+  """Lift eligible sequential `ForRange` loops in `fn` into `IndexScatter`, `IndexReduce`, and `IndexMap`."""
   if _prune_dead_scalar_assigns(fn) and ctx is not None:
     ctx.notify_block_changed()
   buffers = ctx.buffer_info if ctx is not None else BufferInfo.analyze(fn)

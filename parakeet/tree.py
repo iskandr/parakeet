@@ -1,7 +1,7 @@
-"""Tree utilities over nested tuples, dicts, dataclasses, and ``par.nn.Module`` objects.
+"""Tree utilities over nested tuples, dicts, dataclasses, and `par.nn.Module` objects.
 
-Works identically in plain Python and inside ``@par.jit`` compiled functions so
-parameter transforms and optimizers (``par.optim.adam_step``, ``par.optim.sgd_step``)
+Works identically in plain Python and inside `@par.jit` compiled functions so
+parameter transforms and optimizers (`par.optim.adam_step`, `par.optim.sgd_step`)
 compile with zero boilerplate.
 """
 
@@ -28,7 +28,7 @@ def _check_matching_records(rec, trees):
 
 
 def tree_map(fn, *trees):
-  """Apply ``fn`` to matching leaves across one or more identically structured trees."""
+  """Apply `fn` to matching leaves across one or more identically structured trees."""
   if not trees:
     raise TypeError("tree_map() expects at least one tree argument")
   first = trees[0]
@@ -43,7 +43,7 @@ def tree_map(fn, *trees):
 
 
 def tree_map_arrays(fn, *trees):
-  """Like :func:`tree_map`, but only transforms array leaves and preserves static metadata."""
+  """Like `tree_map`, but only transforms array leaves and preserves static metadata."""
   if not trees:
     raise TypeError("tree_map_arrays() expects at least one tree argument")
   first = trees[0]
@@ -60,7 +60,7 @@ def tree_map_arrays(fn, *trees):
 
 
 def tree_map_floating(fn, *trees):
-  """Like :func:`tree_map_arrays`, but only transforms floating/complex array leaves."""
+  """Like `tree_map_arrays`, but only transforms floating/complex array leaves."""
   if not trees:
     raise TypeError("tree_map_floating() expects at least one tree argument")
   first = trees[0]
@@ -77,7 +77,7 @@ def tree_map_floating(fn, *trees):
 
 
 def tree_leaves(tree) -> list:
-  """Return all leaves of ``tree`` in deterministic depth-first order."""
+  """Return all leaves of `tree` in deterministic depth-first order."""
   out: list = []
 
   def _walk(node):
@@ -95,12 +95,12 @@ def tree_leaves(tree) -> list:
 
 
 def tree_array_leaves(tree) -> list:
-  """Return only the array leaves of ``tree`` (skipping ints, floats, strings, etc.)."""
+  """Return only the array leaves of `tree` (skipping ints, floats, strings, etc.)."""
   return [x for x in tree_leaves(tree) if _is_array_leaf(x)]
 
 
 def tree_floating_leaves(tree) -> list:
-  """Return only the floating/complex array leaves of ``tree`` (skipping bool/int buffers)."""
+  """Return only the floating/complex array leaves of `tree` (skipping bool/int buffers)."""
   return [x for x in tree_leaves(tree) if _is_floating_leaf(x)]
 
 

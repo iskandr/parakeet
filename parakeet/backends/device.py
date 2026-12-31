@@ -31,7 +31,7 @@ class DeviceHook(IntEnum):
   """Canonical negative callback IDs for the C runtime <-> device dispatcher protocol.
 
   Centralizing all hook numbers here prevents silent ID collisions between
-  ``device.py``, ``cuda.py``, ``cuda_rt.py``, and ``runtime_c.py``.
+  `device.py`, `cuda.py`, `cuda_rt.py`, and `runtime_c.py`.
   """
 
   FLUSH = -1
@@ -89,15 +89,15 @@ def untouched_regions(pks: list, where: list[tuple[int, int]], n_regions: int) -
 
 
 def merge_regions(spans: list[tuple[int, int]]) -> tuple[list[tuple[int, int]], list[tuple[int, int]]]:
-  """Group host byte ranges ``(address, nbytes)`` that overlap.
+  """Group host byte ranges `(address, nbytes)` that overlap.
 
-  Arguments of one kernel may alias (``a`` and ``a[0]``, two views of one
+  Arguments of one kernel may alias (`a` and `a[0]`, two views of one
   array, ...).  Each connected group of overlapping ranges must live in a
   single device buffer, otherwise a store through one name is invisible
   through the other and copies back to the host would clobber each other.
 
-  Returns ``(regions, where)``: the merged ``(address, nbytes)`` regions and,
-  for every input span, ``(region index, byte offset inside the region)``.
+  Returns `(regions, where)`: the merged `(address, nbytes)` regions and,
+  for every input span, `(region index, byte offset inside the region)`.
   Empty spans each get a region of their own.
   """
   regions: list[tuple[int, int]] = []
@@ -156,7 +156,7 @@ def make_runtime_error(info: ir.ErrorInfo, args: list[int]) -> BaseException:
 
 
 def decode_runtime_error(name: str, errors: Sequence[ir.ErrorInfo], eo) -> BaseException:
-  """Decode an ``eo[5]`` runtime failure payload into a Python exception."""
+  """Decode an `eo[5]` runtime failure payload into a Python exception."""
   eid = int(eo[0])
   if eid < 0:
     count, itemsize = int(eo[1]), int(eo[2])
@@ -167,7 +167,7 @@ def decode_runtime_error(name: str, errors: Sequence[ir.ErrorInfo], eo) -> BaseE
 
 
 class _LazySource:
-  """Descriptor backing ``KernelPlan.source`` so kernel C++ strings can be emitted lazily."""
+  """Descriptor backing `KernelPlan.source` so kernel C++ strings can be emitted lazily."""
 
   def __get__(self, obj, objtype=None):
     if obj is None:
@@ -507,17 +507,17 @@ class NativeDeviceBuffer:
 
 
 class DeviceArray:
-  """An array resident on a GPU device (Metal or CUDA) across ``@jit`` calls.
+  """An array resident on a GPU device (Metal or CUDA) across `@jit` calls.
 
-  Created with :func:`parakeet.to_device` or returned automatically by a
-  ``@jit`` function called with ``DeviceArray`` inputs.  Passing a
-  ``DeviceArray`` into subsequent ``@jit`` calls on the same device avoids
+  Created with `parakeet.to_device` or returned automatically by a
+  `@jit` function called with `DeviceArray` inputs.  Passing a
+  `DeviceArray` into subsequent `@jit` calls on the same device avoids
   redundant host-to-device uploads, and GPU-computed outputs are promoted
-  directly to ``DeviceArray`` without device-to-host downloads — keeping
+  directly to `DeviceArray` without device-to-host downloads — keeping
   weights, gradients, and optimizer state resident on the GPU throughout a
   training loop.
 
-  Call :meth:`numpy` or :func:`parakeet.to_host` (or ``np.asarray(da)``) to
+  Call `numpy` or `parakeet.to_host` (or `np.asarray(da)`) to
   bring the contents back to host memory.
   """
 
@@ -689,7 +689,7 @@ class DeviceArray:
     return self._dev_buf
 
   def numpy(self) -> np.ndarray:
-    """Synchronize to host and return a NumPy ``ndarray`` copy."""
+    """Synchronize to host and return a NumPy `ndarray` copy."""
     return self.sync_host().copy()
 
   def copy(self) -> DeviceArray:
@@ -777,7 +777,7 @@ _SPEC_UID_COUNTER = itertools.count(1)
 
 
 def spec_uid(spec) -> int:
-  """Return a process-unique monotonic ID for ``spec`` that never collides after GC address reuse."""
+  """Return a process-unique monotonic ID for `spec` that never collides after GC address reuse."""
   uid = getattr(spec, "_call_uid", None)
   if uid is None:
     uid = next(_SPEC_UID_COUNTER)
@@ -832,7 +832,7 @@ class _Token:
 
 
 class DeviceBase:
-  """Receives ``run this loop`` callbacks from compiled host code."""
+  """Receives `run this loop` callbacks from compiled host code."""
 
   name = "device"
 
@@ -893,7 +893,7 @@ class DeviceBase:
   # copy of anything a kernel wrote is the only current one.
 
   def upload(self, addr: int, nbytes: int, external: bool, untouched: int = 0):  # pragma: no cover
-    """A device buffer for host memory.  ``untouched`` says the host never
+    """A device buffer for host memory.  `untouched` says the host never
     wrote there (2) or only zeroed it (4): nothing has to be copied."""
     raise NotImplementedError
 
@@ -901,7 +901,7 @@ class DeviceBase:
     raise NotImplementedError
 
   def acquire(self, regions, written: set[int], external: list[bool], untouched: list[int] | None = None) -> list:
-    """Device buffers for host memory ``regions``, uploaded only if they are not there already."""
+    """Device buffers for host memory `regions`, uploaded only if they are not there already."""
     cache = self._state.cache
     pinned = self._state.pinned
     out = []
@@ -947,7 +947,7 @@ class DeviceBase:
     return out
 
   def promote(self, arr: np.ndarray) -> DeviceArray:
-    """Promote a freshly computed output ``arr`` into a persistent :class:`DeviceArray`
+    """Promote a freshly computed output `arr` into a persistent `DeviceArray`
     without downloading it if its buffer is already resident in the call cache."""
     return self._promote_fast(arr, arr.ctypes.data)
 
@@ -965,7 +965,7 @@ class DeviceBase:
   def _promote_dev_only(
     self, synth_addr: int, shape: tuple[int, ...], strides: tuple[int, ...], dtype: np.dtype, nbytes: int
   ) -> DeviceArray:
-    """Promote a zero-host-alloc ``PARAKEET_DEV_ONLY`` output to a lazy ``DeviceArray``."""
+    """Promote a zero-host-alloc `PARAKEET_DEV_ONLY` output to a lazy `DeviceArray`."""
     entry = self._state.cache.pop(synth_addr, None)
     if entry is not None and entry.nbytes >= nbytes:
       dev_buf = entry.dev
@@ -996,11 +996,11 @@ class DeviceBase:
           da._dev_buf = None
 
   def sync_buf(self, addr: int, nbytes: int, write: bool = False) -> None:
-    """Bring only device buffers overlapping ``[addr, addr + nbytes)`` into host sync.
+    """Bring only device buffers overlapping `[addr, addr + nbytes)` into host sync.
 
-    When ``write`` is False (host read), dirty overlapping buffers are downloaded
+    When `write` is False (host read), dirty overlapping buffers are downloaded
     and kept clean on the device so later GPU reads need no re-upload.  When
-    ``write`` is True (host write), overlapping device entries are also evicted
+    `write` is True (host write), overlapping device entries are also evicted
     so subsequent GPU kernels upload the host-modified data.  All non-overlapping
     live tensors remain resident on the GPU untouched.
     """
@@ -1026,13 +1026,13 @@ class DeviceBase:
           da._dev_buf = None
 
   def forget(self, addr: int) -> None:
-    """The host is about to free the memory at ``addr``."""
+    """The host is about to free the memory at `addr`."""
     entry = self._state.cache.get(addr)
     if entry is not None:
       self._retire(entry, False)
 
   def rekey_host(self, old_synth: int, new_host: int, nbytes: int) -> None:
-    """Materialize a ``PARAKEET_DEV_ONLY`` synthetic cache entry under real host memory ``new_host``."""
+    """Materialize a `PARAKEET_DEV_ONLY` synthetic cache entry under real host memory `new_host`."""
     cache = self._state.cache
     entry = cache.pop(old_synth, None)
     if entry is not None:
@@ -1046,15 +1046,15 @@ class DeviceBase:
       cache[new_host] = entry
 
   def download_slice(self, dev, dev_off: int, dst_addr: int, nbytes: int) -> bool:
-    """Copy ``[dev_off, dev_off + nbytes)`` bytes from ``dev`` into host address ``dst_addr``.
+    """Copy `[dev_off, dev_off + nbytes)` bytes from `dev` into host address `dst_addr`.
 
     Backends override this to support O(1) scalar element reads without downloading an entire
-    resident tensor.  Returning ``False`` triggers the standard ``PARAKEET_DEV_SYNC_READ`` fallback.
+    resident tensor.  Returning `False` triggers the standard `PARAKEET_DEV_SYNC_READ` fallback.
     """
     return False
 
   def read_elem(self, ctx_addr: int) -> bool:
-    """Handle kernel -11: read a single scalar element without full-buffer D2H or clearing ``dirty``."""
+    """Handle kernel -11: read a single scalar element without full-buffer D2H or clearing `dirty`."""
     if not ctx_addr:
       return False
     buf_data, byte_off, dst_addr, nbytes = struct.unpack_from("<QqQq", (ctypes.c_char * 32).from_address(ctx_addr))
@@ -1092,9 +1092,9 @@ class DeviceBase:
 
   def _launch(self, kernel: int, ctx_addr: int, total: int, nchunks: int) -> int:
     """Returns 0 if the loop ran (or failed for good); 1 to run it on the CPU.
-    Kernel -1 flushes all buffers, -2 forgets ``ctx_addr``, -3 syncs a single
+    Kernel -1 flushes all buffers, -2 forgets `ctx_addr`, -3 syncs a single
     buffer for host read, -4 syncs+invalidates a single buffer for host write,
-    -5 rekeys a ``PARAKEET_DEV_ONLY`` synthetic address to real host memory,
+    -5 rekeys a `PARAKEET_DEV_ONLY` synthetic address to real host memory,
     and -11 reads a single scalar element without full-buffer D2H."""
     stack = self._state.stack
     if kernel < 0:

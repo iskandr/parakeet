@@ -1,14 +1,14 @@
 """Two-stream CUDA H2D / Compute / D2H overlap runtime and double-buffered chunk pipeline.
 
 Provides:
-- :class:`PinnedHostPool`: bounded pool of page-locked host staging buffers
-  allocated via ``cuMemHostAlloc(..., CU_MEMHOSTALLOC_PORTABLE)`` and exposed
-  as writable NumPy ``ndarray`` views through ``ctypes``.
-- :class:`OverlapStats`: lightweight counters for overlapped chunks, serial
+- `PinnedHostPool`: bounded pool of page-locked host staging buffers
+  allocated via `cuMemHostAlloc(..., CU_MEMHOSTALLOC_PORTABLE)` and exposed
+  as writable NumPy `ndarray` views through `ctypes`.
+- `OverlapStats`: lightweight counters for overlapped chunks, serial
   fallbacks, async H2D/D2H transfers, event waits, and peak staging bytes.
-- :class:`StagingDeviceBuffer`: borrowed :class:`NativeDeviceBuffer` view over
-  a pipeline-owned CUDA staging pointer for zero-copy ``DeviceArray`` binding.
-- :class:`TwoStreamChunkPipeline`: reusable 2-stream, double-buffered chunk
+- `StagingDeviceBuffer`: borrowed `NativeDeviceBuffer` view over
+  a pipeline-owned CUDA staging pointer for zero-copy `DeviceArray` binding.
+- `TwoStreamChunkPipeline`: reusable 2-stream, double-buffered chunk
   execution engine with explicit CUDA event dependencies, exact chunk-ordered
   output delivery, live-VRAM pressure fallback to 1-stream sequential execution,
   and leak-free cleanup on exceptions.
@@ -45,11 +45,11 @@ class _PinnedBlock:
 
 
 class PinnedHostPool:
-  """Bounded pool of page-locked host staging buffers backed by ``cuMemHostAlloc``.
+  """Bounded pool of page-locked host staging buffers backed by `cuMemHostAlloc`.
 
-  Buffers are allocated with ``CU_MEMHOSTALLOC_PORTABLE`` and returned as
-  writable 1-D ``uint8`` NumPy views via ``ctypes``.  Total live pinned memory
-  (in-use plus cached) is capped at ``max_bytes``.
+  Buffers are allocated with `CU_MEMHOSTALLOC_PORTABLE` and returned as
+  writable 1-D `uint8` NumPy views via `ctypes`.  Total live pinned memory
+  (in-use plus cached) is capped at `max_bytes`.
   """
 
   def __init__(self, rt: NativeCudaRuntime, *, max_bytes: int = DEFAULT_PINNED_POOL_BYTES) -> None:
@@ -88,7 +88,7 @@ class PinnedHostPool:
     return len(self._in_use) + len(self._free)
 
   def _evict_for(self, needed: int) -> None:
-    """Evict cached idle blocks until ``live_bytes + needed <= max_bytes``."""
+    """Evict cached idle blocks until `live_bytes + needed <= max_bytes`."""
     while self._free and self._in_use_bytes + self._cached_bytes + needed > self._max_bytes:
       blk = self._free.pop()
       self._cached_bytes -= blk.capacity
@@ -106,7 +106,7 @@ class PinnedHostPool:
     return freed
 
   def acquire(self, nbytes: int) -> np.ndarray:
-    """Acquire a writable ``uint8`` NumPy view of at least ``nbytes`` pinned bytes."""
+    """Acquire a writable `uint8` NumPy view of at least `nbytes` pinned bytes."""
     n = int(nbytes)
     if n < 0:
       raise ValueError(f"nbytes must be non-negative, got {nbytes}")
@@ -181,7 +181,7 @@ class PinnedHostPool:
       self._rt.host_free(blk.ptr)
 
   def clear(self, *, force: bool = False) -> int:
-    """Free cached pinned buffers (and checked-out buffers if ``force=True``)."""
+    """Free cached pinned buffers (and checked-out buffers if `force=True`)."""
     freed = self._evict_all_free()
     if force and self._in_use:
       for blk in list(self._in_use.values()):
@@ -204,7 +204,7 @@ class PinnedHostPool:
 
 @dataclass
 class OverlapStats:
-  """Execution counters collected by :class:`TwoStreamChunkPipeline`."""
+  """Execution counters collected by `TwoStreamChunkPipeline`."""
 
   chunks_overlapped: int = 0
   chunks_serial_fallback: int = 0
@@ -216,10 +216,10 @@ class OverlapStats:
 
 
 class StagingDeviceBuffer(NativeDeviceBuffer):
-  """Borrowed :class:`NativeDeviceBuffer` over a pipeline-owned CUDA allocation.
+  """Borrowed `NativeDeviceBuffer` over a pipeline-owned CUDA allocation.
 
-  Passing ``DeviceArray(host_view, cuda_dev, StagingDeviceBuffer(dptr, cap))``
-  into Parakeet's native CUDA dispatcher binds ``dptr`` directly without
+  Passing `DeviceArray(host_view, cuda_dev, StagingDeviceBuffer(dptr, cap))`
+  into Parakeet's native CUDA dispatcher binds `dptr` directly without
   re-uploading and without freeing the pipeline's reusable staging buffer on GC.
   """
 
@@ -241,7 +241,7 @@ class StagingDeviceBuffer(NativeDeviceBuffer):
 
 @dataclass
 class ChunkSlot:
-  """Active slot staging handles passed to ``compute_fn(chunk_idx, slot)``."""
+  """Active slot staging handles passed to `compute_fn(chunk_idx, slot)`."""
 
   slot_idx: int
   chunk_idx: int
@@ -390,12 +390,12 @@ def _typed_view(raw_u8: np.ndarray, shape: tuple[int, ...], dtype: np.dtype, nby
 class TwoStreamChunkPipeline:
   """Double-buffered 2-stream CUDA pipeline overlapping H2D / Compute / D2H.
 
-  Manages two non-blocking CUDA streams (``copy_stream`` and ``compute_stream``)
-  and a 2-slot ring (``slot = chunk_idx & 1``) with per-slot ``h2d_done``,
-  ``compute_done``, and ``d2h_done`` events plus reusable pinned host and device
+  Manages two non-blocking CUDA streams (`copy_stream` and `compute_stream`)
+  and a 2-slot ring (`slot = chunk_idx & 1`) with per-slot `h2d_done`,
+  `compute_done`, and `d2h_done` events plus reusable pinned host and device
   staging buffers.
 
-  Always use as a context manager or call :meth:`close` when finished so all
+  Always use as a context manager or call `close` when finished so all
   CUDA streams, events, and pinned buffers are deterministically destroyed.
   """
 
@@ -464,17 +464,17 @@ class TwoStreamChunkPipeline:
 
   @property
   def slot_events(self) -> tuple[tuple[int, int, int], ...]:
-    """Return ``((h2d_done, compute_done, d2h_done), ...)`` for each ring slot."""
+    """Return `((h2d_done, compute_done, d2h_done), ...)` for each ring slot."""
     return tuple((s.h2d_done, s.compute_done, s.d2h_done) for s in self._slots)
 
   def make_device_array(self, host_view: np.ndarray, dptr: int, capacity: int, *, dirty: bool = False) -> DeviceArray:
-    """Wrap a pipeline-owned staging buffer as a zero-copy ``DeviceArray``."""
+    """Wrap a pipeline-owned staging buffer as a zero-copy `DeviceArray`."""
     if self._device is None:
       raise RuntimeError("TwoStreamChunkPipeline has no CudaDevice attached for DeviceArray wrapping")
     return DeviceArray(host_view, self._device, StagingDeviceBuffer(dptr, capacity), dirty=dirty)
 
   def _wait_d2h_event(self, event: int) -> None:
-    """Block host until ``event`` (at the tail of ``copy_stream``) completes."""
+    """Block host until `event` (at the tail of `copy_stream`) completes."""
     if not self._rt.event_sync(event):
       self._rt.stream_sync(self._copy_stream)
 
@@ -674,11 +674,11 @@ class TwoStreamChunkPipeline:
     extra_working_bytes: int = 0,
     force_serial: bool = False,
   ) -> OverlapStats:
-    """Execute ``n_chunks`` chunks with 2-stream H2D / Compute / D2H overlap.
+    """Execute `n_chunks` chunks with 2-stream H2D / Compute / D2H overlap.
 
-    Automatically falls back to 1-stream sequential execution if ``n_chunks <= 1``,
-    ``force_serial=True``, ``live_budget_fn()`` reports insufficient VRAM for
-    two concurrent staging slots (``2 * slot_bytes + extra_working_bytes > budget``),
+    Automatically falls back to 1-stream sequential execution if `n_chunks <= 1`,
+    `force_serial=True`, `live_budget_fn()` reports insufficient VRAM for
+    two concurrent staging slots (`2 * slot_bytes + extra_working_bytes > budget`),
     or pinned/device staging allocation for the second slot runs out of memory.
     """
     if self._closed:

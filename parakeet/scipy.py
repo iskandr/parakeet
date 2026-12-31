@@ -4,19 +4,19 @@ Provides compiled SciPy-compatible routines organized into SciPy's standard
 submodule hierarchy, lowering directly onto Parakeet's core primitives and
 algebraic optimizations:
 
-* :data:`special`: ``digamma``, ``erf``, ``erfc``, ``gamma``, ``gammaln``,
-  ``expit``, ``logit``, ``logsumexp``, ``softmax``, ``ndtr``, ``xlogy``
-* :data:`linalg`: ``cholesky``, ``det``, ``eigh``, ``eigvalsh``, ``inv``,
-  ``lstsq``, ``norm``, ``pinv``, ``qr``, ``solve``, ``svd``
-* :data:`spatial` (``spatial.distance``): ``cdist``, ``pdist`` (compile via
+* `special`: `digamma`, `erf`, `erfc`, `gamma`, `gammaln`,
+  `expit`, `logit`, `logsumexp`, `softmax`, `ndtr`, `xlogy`
+* `linalg`: `cholesky`, `det`, `eigh`, `eigvalsh`, `inv`,
+  `lstsq`, `norm`, `pinv`, `qr`, `solve`, `svd`
+* `spatial` (`spatial.distance`): `cdist`, `pdist` (compile via
   indexified pairwise reductions instead of allocating Python loops)
-* :data:`signal`: ``lfilter`` (1st-order IIR triggers Parakeet's chunkwise
+* `signal`: `lfilter` (1st-order IIR triggers Parakeet's chunkwise
   parallel affine scan)
 
-Every function works both inside ``@par.jit`` (inlined and fused with
-surrounding array math) and directly from ordinary Python. If ``scipy`` is
-installed in the user's environment, matching ``scipy.*`` callables are also
-registered automatically for compilation inside ``@par.jit``.
+Every function works both inside `@par.jit` (inlined and fused with
+surrounding array math) and directly from ordinary Python. If `scipy` is
+installed in the user's environment, matching `scipy.*` callables are also
+registered automatically for compilation inside `@par.jit`.
 """
 
 from __future__ import annotations
@@ -48,12 +48,12 @@ def _unary_special(math_fn, ufunc_name: str, x):
 
 
 def erf(x):
-  """Error function (preserves ``float32``; compiled via ``prims.UFUNCS['erf']``)."""
+  """Error function (preserves `float32`; compiled via `prims.UFUNCS['erf']`)."""
   return _unary_special(_math.erf, "erf", x)
 
 
 def erfc(x):
-  """Complementary error function ``1 - erf(x)`` (preserves ``float32``)."""
+  """Complementary error function `1 - erf(x)` (preserves `float32`)."""
   return _unary_special(_math.erfc, "erfc", x)
 
 
@@ -88,12 +88,12 @@ def _safe_lgamma_scalar(v: float) -> float:
 
 
 def gamma(x):
-  """Gamma function (preserves ``float32``)."""
+  """Gamma function (preserves `float32`)."""
   return _unary_special(_safe_gamma_scalar, "tgamma", x)
 
 
 def gammaln(x):
-  """Logarithm of the absolute value of the gamma function (``lgamma``, preserves ``float32``)."""
+  """Logarithm of the absolute value of the gamma function (`lgamma`, preserves `float32`)."""
   return _unary_special(_safe_lgamma_scalar, "lgamma", x)
 
 
@@ -116,23 +116,23 @@ for _fn_obj, _uf_name, _pub_name in (
 
 
 def expit(x):
-  """Logistic sigmoid ``1 / (1 + exp(-x))``."""
+  """Logistic sigmoid `1 / (1 + exp(-x))`."""
   return 1.0 / (1.0 + _np.exp(-x))
 
 
 def logit(p):
-  """Log-odds ``log(p / (1 - p))``."""
+  """Log-odds `log(p / (1 - p))`."""
   pf = _np.float64(p) if _np.ndim(p) == 0 else p
   return _np.log(pf / (1.0 - pf))
 
 
 def ndtr(x):
-  """Standard normal cumulative distribution function ``0.5 * erfc(-x / sqrt(2))``."""
+  """Standard normal cumulative distribution function `0.5 * erfc(-x / sqrt(2))`."""
   return 0.5 * erfc(-x * 0.7071067811865475)
 
 
 def digamma(x):
-  """Digamma (psi) function ``d/dx lgamma(x)`` (preserves ``float32``; differentiable to all orders)."""
+  """Digamma (psi) function `d/dx lgamma(x)` (preserves `float32`; differentiable to all orders)."""
   x_arr = _np.float64(x) if _np.ndim(x) == 0 else x
   reflect = x_arr < 0.5
   z0 = _np.where(reflect, 1.0 - x_arr, x_arr)
@@ -170,14 +170,14 @@ def digamma(x):
 
 
 def xlogy(x, y):
-  """Compute ``x * log(y)`` returning ``0`` where ``x == 0`` (and ``nan`` when ``y`` is ``nan``)."""
+  """Compute `x * log(y)` returning `0` where `x == 0` (and `nan` when `y` is `nan`)."""
   zero_x = (x == 0) & _np.logical_not(_np.isnan(y))
   safe_y = _np.where(zero_x, 1.0, y)
   return _np.where(zero_x, 0.0, x * _np.log(safe_y))
 
 
 def logsumexp(a, axis=None, keepdims=False):
-  """Numerically stable ``log(sum(exp(a)))`` (handles empty and all-``-inf`` slices without NaN)."""
+  """Numerically stable `log(sum(exp(a)))` (handles empty and all-`-inf` slices without NaN)."""
   if a.size == 0:
     out_dt = _np.float32 if a.dtype == _np.float32 else _np.float64
     if axis is None:
@@ -204,7 +204,7 @@ def logsumexp(a, axis=None, keepdims=False):
 
 
 def softmax(x, axis=None):
-  """Numerically stable ``exp(x) / sum(exp(x))`` along ``axis``."""
+  """Numerically stable `exp(x) / sum(exp(x))` along `axis`."""
   m = _np.max(x, axis=axis, keepdims=True)
   e = _np.exp(x - m)
   return e / _np.sum(e, axis=axis, keepdims=True)
@@ -216,7 +216,7 @@ def softmax(x, axis=None):
 
 
 def cholesky(a, lower=False):
-  """Cholesky decomposition matching ``scipy.linalg.cholesky`` (default: upper triangular ``U``)."""
+  """Cholesky decomposition matching `scipy.linalg.cholesky` (default: upper triangular `U`)."""
   if lower:
     return _np.linalg.cholesky(a)
   # SciPy reads the upper triangle when lower=False (U^H @ U = A); transposing puts the
@@ -225,7 +225,7 @@ def cholesky(a, lower=False):
 
 
 def qr(a, mode="full"):
-  """QR factorization matching ``scipy.linalg.qr`` (default: ``mode='full'``)."""
+  """QR factorization matching `scipy.linalg.qr` (default: `mode='full'`)."""
   if mode == "full":
     return _np.linalg.qr(a, mode="complete")
   if mode == "economic":
@@ -237,7 +237,7 @@ def qr(a, mode="full"):
 
 
 def lstsq(a, b, cond=None):
-  """Linear least-squares matching ``scipy.linalg.lstsq`` residual shape conventions."""
+  """Linear least-squares matching `scipy.linalg.lstsq` residual shape conventions."""
   x, residuals, rank, s = _np.linalg.lstsq(a, b, rcond=-1.0 if cond is None else cond)
   if b.ndim == 1:
     return x, residuals[0] if len(residuals) == 1 else _np.sum(residuals), rank, s
@@ -250,11 +250,11 @@ def lstsq(a, b, cond=None):
 
 
 def cdist(XA, XB, metric="euclidean"):
-  """Pairwise distance matrix between rows of ``XA`` and ``XB``.
+  """Pairwise distance matrix between rows of `XA` and `XB`.
 
-  Supported metrics: ``"euclidean"``, ``"sqeuclidean"``, ``"cityblock"``,
-  ``"cosine"``. Inside ``@par.jit``, indexification fuses downstream reductions
-  (such as ``np.argmin`` or kernel sums) without allocating the full ``M × N``
+  Supported metrics: `"euclidean"`, `"sqeuclidean"`, `"cityblock"`,
+  `"cosine"`. Inside `@par.jit`, indexification fuses downstream reductions
+  (such as `np.argmin` or kernel sums) without allocating the full `M × N`
   distance matrix.
   """
   if XA.dtype.kind != "f":
@@ -278,7 +278,7 @@ def cdist(XA, XB, metric="euclidean"):
 
 
 def pdist(X, metric="euclidean"):
-  """Condensed pairwise distances between rows of ``X`` (length ``N*(N-1)//2``)."""
+  """Condensed pairwise distances between rows of `X` (length `N*(N-1)//2`)."""
   full = cdist(X, X, metric=metric)
   n = X.shape[0]
   total = n * (n - 1) // 2
@@ -297,10 +297,10 @@ def pdist(X, metric="euclidean"):
 
 
 def lfilter(b, a, x):
-  """1D digital IIR/FIR linear filter ``a[0]*y[n] = sum(b[k]*x[n-k]) - sum(a[k]*y[n-k])``.
+  """1D digital IIR/FIR linear filter `a[0]*y[n] = sum(b[k]*x[n-k]) - sum(a[k]*y[n-k])`.
 
-  For 1st-order IIR filters (``len(a) == 2, len(b) == 1``), emits a canonical
-  affine recurrence ``s = decay * s + gain * x[t]`` that automatically triggers
+  For 1st-order IIR filters (`len(a) == 2, len(b) == 1`), emits a canonical
+  affine recurrence `s = decay * s + gain * x[t]` that automatically triggers
   Parakeet's chunkwise parallel affine prefix scan across all CPU cores and GPUs.
   """
   n = x.shape[0]
@@ -398,7 +398,7 @@ _SCIPY_REGISTERED = False
 
 
 def _register_optional_scipy() -> None:
-  """Lazily register matching ``scipy.*`` callables once the user imports SciPy."""
+  """Lazily register matching `scipy.*` callables once the user imports SciPy."""
   global _SCIPY_REGISTERED
   if _SCIPY_REGISTERED:
     return

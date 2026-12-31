@@ -1,8 +1,8 @@
-"""``np.random`` inside compiled code.
+"""`np.random` inside compiled code.
 
 Compiled code uses a counter-based generator: every draw is a pure function
 of a per-call key and the element's position, so random arrays can be filled
-in parallel (and on GPUs) and still be reproducible after ``parakeet.seed``.
+in parallel (and on GPUs) and still be reproducible after `parakeet.seed`.
 The streams are *not* the same as NumPy's.
 """
 
@@ -35,7 +35,7 @@ def _flat(el, idx, strides) -> Expr:
 
 
 def _size(el, size, dims=()) -> tuple | None:
-  """Shape requested through ``size=`` or positional dims; None for a scalar."""
+  """Shape requested through `size=` or positional dims; None for a scalar."""
   if dims:
     return el.check_dims(tuple(el.as_index(d, "dimension") for d in dims))
   if size is None:
@@ -44,7 +44,7 @@ def _size(el, size, dims=()) -> tuple | None:
 
 
 def _draw(el, shape, sample, elt, weak):
-  """Scalar draw or delayed array of draws; ``sample(key, i)`` builds one."""
+  """Scalar draw or delayed array of draws; `sample(key, i)` builds one."""
   key = _key(el)
   if shape is None:
     return cast(sample(key, ops.ZERO), weak)
@@ -166,7 +166,7 @@ def _seed(el, *args):
 
 @source(np.random.permutation)
 def permutation(n):
-  """Random permutation of ``range(n)`` (Fisher-Yates)."""
+  """Random permutation of `range(n)` (Fisher-Yates)."""
   x = np.arange(n)
   for i in range(n - 1, 0, -1):
     j = np.random.randint(0, i + 1)

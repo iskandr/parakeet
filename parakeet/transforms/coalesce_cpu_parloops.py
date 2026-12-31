@@ -1,35 +1,35 @@
-"""Horizontal chunk-range-clipped coalescing of independent CPU ``ParLoop``s.
+"""Horizontal chunk-range-clipped coalescing of independent CPU `ParLoop`s.
 
-When a CPU function executes a sequence of independent pure map ``ParLoop``s
+When a CPU function executes a sequence of independent pure map `ParLoop`s
 (for example, per-parameter Adam / SGD optimizer updates across dozens of model
-leaves, or multi-output independent projections), each ``ParLoop`` normally pays
+leaves, or multi-output independent projections), each `ParLoop` normally pays
 a full thread-pool wakeup and barrier synchronization across all CPU cores.
 
 This pass merges contiguous runs of mutually independent, pure, non-aliasing
-CPU ``ParLoop(kind="map")`` statements into a single coalesced ``ParLoop`` over
-the sum of their element counts ``T = sum(total_k)``. Inside the merged worker,
-each sub-loop clips the worker's chunk ``[start, stop)`` against its disjoint
-offset interval ``[off_k, off_{k+1})`` **outside** its inner loop:
+CPU `ParLoop(kind="map")` statements into a single coalesced `ParLoop` over
+the sum of their element counts `T = sum(total_k)`. Inside the merged worker,
+each sub-loop clips the worker's chunk `[start, stop)` against its disjoint
+offset interval `[off_k, off_{k+1})` **outside** its inner loop:
 
-.. code-block:: c
-
-    if (start < off_k1 && stop > off_k) {
-      start_k = max(start, off_k) - off_k;
-      stop_k  = min(stop, off_k1) - off_k;
-      /* untouched original inner loop body (full SIMD vectorization) */
-    }
+```c
+if (start < off_k1 && stop > off_k) {
+  start_k = max(start, off_k) - off_k;
+  stop_k  = min(stop, off_k1) - off_k;
+  /* untouched original inner loop body (full SIMD vectorization) */
+}
+```
 
 Soundness invariants:
-1. CPU-only (skipped when ``target.is_gpu``; GPU uses ``_batch_maps_block``).
-2. Only pure ``kind == "map"`` ``ParLoop``s with no tiled/reduction plans, no
-   ``chunk`` index dependency, no ``Check`` / ``Alloc`` / ``RtCall`` / nested
-   ``ParLoop`` in their body, and empty ``scope.owned``.
+1. CPU-only (skipped when `target.is_gpu`; GPU uses `_batch_maps_block`).
+2. Only pure `kind == "map"` `ParLoop`s with no tiled/reduction plans, no
+   `chunk` index dependency, no `Check` / `Alloc` / `RtCall` / nested
+   `ParLoop` in their body, and empty `scope.owned`.
 3. Strict non-aliasing & data-dependence check: every buffer written by a
-   batched ``ParLoop`` must be a fresh local ``Alloc`` or ``ArrayParam(disjoint=True)``,
+   batched `ParLoop` must be a fresh local `Alloc` or `ArrayParam(disjoint=True)`,
    with zero read-after-write, write-after-read, or write-after-write overlaps
    between any two loops in the batch.
-4. Intervening pure scalar ``Assign``s and ``Alloc``s hoist before the batch
-   only when their inputs are available; intervening ``Release``s sink after
+4. Intervening pure scalar `Assign`s and `Alloc`s hoist before the batch
+   only when their inputs are available; intervening `Release`s sink after
    the batch only when no later hoisted statement uses the released buffer.
 """
 
@@ -70,7 +70,7 @@ def _expr_vars(e: Expr) -> set[int]:
 
 
 def _is_pure_hoistable_assign(s: Assign) -> bool:
-  """True when ``s.value`` has no memory loads and no side effects."""
+  """True when `s.value` has no memory loads and no side effects."""
   for x in ir.walk_expr(s.value):
     if isinstance(x, Load):
       return False
@@ -83,8 +83,8 @@ def _analyze_map_parloop(
   pl: ParLoop,
   binfo: BufferInfo,
 ) -> tuple[set[int], set[int], set[int], set[int]] | None:
-  """Return ``(read_bufs, write_bufs, defined_var_uids, used_var_uids)`` if ``pl``
-  is eligible for CPU horizontal coalescing, else ``None``."""
+  """Return `(read_bufs, write_bufs, defined_var_uids, used_var_uids)` if `pl`
+  is eligible for CPU horizontal coalescing, else `None`."""
   if pl.kind != "map":
     return None
   if (
@@ -148,7 +148,7 @@ def _flat_weight(pl: ParLoop) -> int:
 
 
 def _build_coalesced_parloop(batch: list[ParLoop]) -> list:
-  """Build prefix offset assignments + one coalesced ``ParLoop`` for ``batch``."""
+  """Build prefix offset assignments + one coalesced `ParLoop` for `batch`."""
   out: list = []
   offs: list[Expr] = [ZERO]
   cur_off: Expr = ZERO
@@ -356,7 +356,7 @@ def _coalesce_block(
 
 
 def coalesce_cpu_parloops(fn: ir.Function, target=None) -> None:
-  """Coalesce adjacent independent CPU map ``ParLoop``s into shared thread-pool launches."""
+  """Coalesce adjacent independent CPU map `ParLoop`s into shared thread-pool launches."""
   if target is not None and getattr(target, "is_gpu", False):
     return
   binfo = BufferInfo.analyze(fn)
