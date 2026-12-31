@@ -59,8 +59,17 @@ def contains(el, container, item):
   if cfn is not None:
     return el.call_user(el.lift(cfn), [container, item], {}, None)
   if isinstance(container, dict):
+    tracker = getattr(el, "_input_tracker", None)
     if isinstance(item, str):
-      return ir.Const(item in container, WeakBool)
+      present = item in container
+      if tracker is not None:
+        if present:
+          tracker.note_key_present(container, item)
+        else:
+          tracker.note_key_absent(container, item)
+      return ir.Const(present, WeakBool)
+    if tracker is not None:
+      tracker.mark_opaque(container)
     if not container and id(container) in el._dict_origins:
       return ir.Const(False, WeakBool)
     if el._is_byte_value(item) and all(isinstance(k, str) and len(k) == 1 and ord(k) < 128 for k in container):

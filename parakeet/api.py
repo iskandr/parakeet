@@ -28,6 +28,15 @@ from .errors import BackendUnavailable, CompileError, FallbackWarning, InternalE
 from .frontend import signature as sig
 from .frontend.arrays import Restart
 from .frontend.elab import Elaborated, Elaborator, ElabState, Options
+from .frontend.input_mask import (
+  KEEP_MASK,
+  DictMask,
+  InputMask,
+  RecordMask,
+  TupleMask,
+  deserialize_input_mask,
+  serialize_input_mask,
+)
 from .frontend.signature import _DeferredCopy
 from .ndtypes import ScalarType, StaticInt
 from .shape_lattice import coalesce_dim_guards
@@ -658,6 +667,7 @@ class Specialization:
     self.backend = backend
     self.result_spec = elaborated.result_spec
     self.implicits = elaborated.implicits
+    self.input_mask: InputMask | None = elaborated.input_mask
     self._function = elaborated.function
     self._lazy_compile_ctx: tuple | None = None
     self._writes_unknown: bool = bool(elaborated.writes_unknown)
@@ -710,6 +720,7 @@ class Specialization:
     fast_math: bool,
     lazy_compile_ctx: tuple,
     algebra_source: tuple,
+    input_mask: InputMask | None = None,
   ) -> Specialization:
     """Construct a ready-to-execute `Specialization` from disk without running frontend IR passes."""
     spec = object.__new__(cls)
@@ -723,6 +734,7 @@ class Specialization:
     spec.backend = backend
     spec.result_spec = result_spec
     spec.implicits = implicits
+    spec.input_mask = input_mask
     spec.dim_guards = dim_guards
     spec._order_guards = order_guards
     spec._has_disjoint_params = has_disjoint_params
@@ -756,7 +768,8 @@ class Specialization:
       ctx = self._lazy_compile_ctx
       if ctx is None:
         raise InternalError(f"specialization {self.name!r} has no IR or lazy compilation context")
-      fn, names, options, leaf_shapes, static = ctx
+      fn, names, options, leaf_shapes, static = ctx[:5]
+      elab_keys = ctx[5] if len(ctx) > 5 else self.keys
       from dataclasses import replace as _dc_replace
 
       from .transforms import pipeline
@@ -765,7 +778,7 @@ class Specialization:
       state = ElabState(static_leaves=set(static))
       while True:
         try:
-          elab = Elaborator(fn, (names, *self.keys), state, opts, leaf_shapes=leaf_shapes).run()
+          elab = Elaborator(fn, (names, *elab_keys), state, opts, leaf_shapes=leaf_shapes).run()
           break
         except Restart:
           state.restarts += 1
@@ -774,7 +787,7 @@ class Specialization:
               f"type inference for {fn.__name__} did not converge after {MAX_RESTARTS} attempts"
             ) from None
 
-      def _fmt_operators(f=fn, arg_k=(names, *self.keys), st=state, op=opts, ls=leaf_shapes):
+      def _fmt_operators(f=fn, arg_k=(names, *elab_keys), st=state, op=opts, ls=leaf_shapes):
         st_copy = ElabState(
           eager=set(st.eager),
           strict=set(st.strict),
@@ -1812,12 +1825,58 @@ def to_host(value):
 
 
 class _Table:
-  __slots__ = ("specs", "static", "lock")
+  __slots__ = ("specs", "static", "masks", "lock")
 
   def __init__(self) -> None:
     self.specs: dict[tuple, list[Specialization]] = {}
     self.static: dict[tuple, frozenset[int]] = {}
+    self.masks: dict[tuple, list[InputMask]] = {}
     self.lock = threading.RLock()
+
+
+def _collect_value_classes(values, out: dict[tuple[str, str], type], depth: int = 4) -> None:
+  """Collect `(module, qualname) -> cls` for record classes present in runtime `values`."""
+  if depth <= 0:
+    return
+  for v in values:
+    rec = record_type(v)
+    if rec is not None:
+      cls = rec.cls
+      if cls is not dict:
+        mod = getattr(cls, "__module__", "") or ""
+        qn = getattr(cls, "__qualname__", cls.__name__)
+        out[(mod, qn)] = cls
+      if depth > 1:
+        _collect_value_classes(rec.values(v), out, depth - 1)
+    elif isinstance(v, tuple) and depth > 1:
+      _collect_value_classes(v, out, depth - 1)
+
+
+def _mask_class_keys(mask: InputMask) -> tuple:
+  """Return synthetic record keys for every `RecordMask` class in `mask` so
+  disk-cache fingerprinting invalidates when a masked record class changes."""
+  from .syntax.records import Record
+
+  seen: set[type] = set()
+  out: list[tuple] = []
+
+  def _walk(node):
+    if isinstance(node, RecordMask):
+      if node.cls not in seen:
+        seen.add(node.cls)
+        out.append(("rec", Record(node.cls, ()), ("t",)))
+      for _, sub in node.fields:
+        _walk(sub)
+    elif isinstance(node, DictMask):
+      for _, sub in node.fields:
+        _walk(sub)
+    elif isinstance(node, TupleMask):
+      for sub in node.items:
+        _walk(sub)
+
+  for a in mask.args:
+    _walk(a)
+  return tuple(out)
 
 
 _tables: dict[pytypes.CodeType, _Table] = {}
@@ -2094,6 +2153,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       "_list": list,
       "_tuple": tuple,
       "_int": int,
+      "_getattr": getattr,
       "_UNBOUND": _UNBOUND,
       "_INT64_MIN": _INT64_MIN,
       "_INT64_MAX": _INT64_MAX,
@@ -2129,7 +2189,63 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       counter[0] += 1
       return f"{prefix}{counter[0]}"
 
-    def emit_node(expr: str, val, _leaves) -> bool:
+    def emit_node(expr: str, val, _leaves, mask_node=None) -> bool:
+      if mask_node is not None and mask_node is not KEEP_MASK:
+        if isinstance(mask_node, TupleMask):
+          k = len(mask_node.items)
+          if type(val) is not tuple or len(val) != k:
+            return False
+          body.append(f"  if _type({expr}) is not tuple or _len({expr}) != {k}: return None")
+          if k > 0:
+            subs = [fresh("v") for _ in range(k)]
+            if k == 1:
+              body.append(f"  ({subs[0]},) = {expr}")
+            else:
+              body.append(f"  ({', '.join(subs)},) = {expr}")
+            for sv, item, sub_m in zip(subs, val, mask_node.items, strict=True):
+              if not emit_node(sv, item, _leaves, sub_m):
+                return False
+          return True
+        if isinstance(mask_node, DictMask):
+          if type(val) is not dict:
+            return False
+          body.append(f"  if _type({expr}) is not dict: return None")
+          for pk in mask_node.present_keys:
+            body.append(f"  if {pk!r} not in {expr}: return None")
+          for ak in mask_node.absent_keys:
+            body.append(f"  if {ak!r} in {expr}: return None")
+          for fk, sub_m in mask_node.fields:
+            if fk not in val:
+              return False
+            body.append(f"  if {fk!r} not in {expr}: return None")
+            sv = fresh("v")
+            body.append(f"  {sv} = {expr}[{fk!r}]")
+            if not emit_node(sv, val[fk], _leaves, sub_m):
+              return False
+          return True
+        if isinstance(mask_node, RecordMask):
+          if type(val) is not mask_node.cls:
+            return False
+          cn = fresh("_cls")
+          ns[cn] = mask_node.cls
+          body.append(f"  if _type({expr}) is not {cn}: return None")
+          if not mask_node.is_static_schema:
+            for pa in mask_node.present_attrs:
+              body.append(f"  if _getattr({expr}, {pa!r}, _UNBOUND) is _UNBOUND: return None")
+            for aa in mask_node.absent_attrs:
+              body.append(f"  if _getattr({expr}, {aa!r}, _UNBOUND) is not _UNBOUND: return None")
+          for fname, sub_m in mask_node.fields:
+            sv = fresh("v")
+            if mask_node.is_static_schema:
+              body.append(f"  {sv} = {expr}.{fname}")
+            else:
+              body.append(f"  {sv} = _getattr({expr}, {fname!r}, _UNBOUND)")
+              body.append(f"  if {sv} is _UNBOUND: return None")
+            if not emit_node(sv, getattr(val, fname), _leaves, sub_m):
+              return False
+          return True
+        return False
+
       t = type(val)
       if (t.__name__ == "Tensor" and t.__module__ == "torch") or (
         t.__name__ == "Parameter" and t.__module__ == "torch.nn.parameter"
@@ -2486,8 +2602,10 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
 
       return False
 
+    input_mask = spec.input_mask
     for i, arg in enumerate(args):
-      if not emit_node(f"a{i}", arg, leaves):
+      m_i = input_mask.args[i] if (input_mask is not None and i < len(input_mask.args)) else None
+      if not emit_node(f"a{i}", arg, leaves, m_i):
         return
 
     n_arg_leaves = leaf_idx[0]
@@ -2696,6 +2814,112 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       return self.fn(*args, **kwargs)
     return _run_with_fixups(spec, leaves, fixups)
 
+  def _classify_closure_cells(self, leaves: list, fixups: list) -> tuple:
+    cells = self._closure_cells
+    if cells is None:
+      return ()
+    cc = self._closure_cache
+    if cc is not None:
+      c_objs, c_keys, c_leaves = cc
+      ok = True
+      for cell, expected in zip(cells, c_objs):
+        try:
+          val = cell.cell_contents
+        except ValueError:
+          val = _UNBOUND
+        if val is not expected:
+          ok = False
+          break
+      if ok:
+        if c_leaves:
+          leaves.extend(c_leaves)
+        return c_keys
+    fn_leaf_start = len(leaves)
+    fn_fixup_start = len(fixups)
+    fn_key = sig.classify(self.fn, leaves, fixups)
+    cell_keys = fn_key[3] if isinstance(fn_key[3], tuple) else ()
+    if len(fixups) == fn_fixup_start and isinstance(fn_key[3], tuple):
+      cur_objs = []
+      all_imm = True
+      for cell in cells:
+        try:
+          val = cell.cell_contents
+        except ValueError:
+          val = _UNBOUND
+        else:
+          if not _is_immutable_implicit(val):
+            all_imm = False
+            break
+        cur_objs.append(val)
+      if all_imm:
+        self._closure_cache = (tuple(cur_objs), cell_keys, tuple(leaves[fn_leaf_start:]))
+    return cell_keys
+
+  def _variant_for(self, cfg_gen: int, backend: Backend, names: tuple, torch_cuda: bool):
+    vkey = (cfg_gen, backend, names, torch_cuda)
+    vcached = self._variant_cache
+    if vcached is not None and vcached[0] == vkey:
+      return vcached[1], vcached[2], None
+    options = self._build_options(backend)
+    toolchain_key = (config.cc, config.opt_level, config.fast_math, tuple(config.cflags), bool(config.portable))
+    fallback_key = config.device_fallback if backend.device_kind is not None else None
+    variant_base = (backend.cache_key(), options.key(), names, toolchain_key, fallback_key)
+    variant_full = (*variant_base, torch_cuda)
+    self._variant_cache = (vkey, variant_base, variant_full)
+    return variant_base, variant_full, options
+
+  def _lookup_masked(
+    self,
+    table: _Table,
+    values: list,
+    names: tuple,
+    cell_keys: tuple,
+    cell_leaves: list,
+    cell_fixups: list,
+    eff_backend_name: str,
+    cfg_gen: int,
+  ):
+    """Fast masked specialization lookup projecting only accessed record/dict fields."""
+    mask_bucket = (cfg_gen, eff_backend_name, names, cell_keys)
+    masks = table.masks.get(mask_bucket)
+    if not masks:
+      return None
+    for mask in masks:
+      proj_vals = mask.extract_values(values)
+      if proj_vals is None:
+        continue
+      proj_leaves: list = []
+      proj_fixups: list = []
+      try:
+        with sig.adapt_scope(), sig.defer_copy_scope():
+          proj_arg_keys = tuple([sig.classify(pv, proj_leaves, proj_fixups) for pv in proj_vals])
+      except sig.Unsupported:
+        continue
+      if cell_leaves:
+        proj_leaves.extend(cell_leaves)
+      if cell_fixups:
+        proj_fixups.extend(cell_fixups)
+      leaf_backing: dict[int, tuple[np.ndarray, int]] = {}
+      proj_cell_keys = cell_keys
+      if proj_fixups:
+        proj_arg_keys, proj_cell_keys, leaf_backing = _resolve_overlapping_leaves(
+          proj_arg_keys, cell_keys, proj_leaves, proj_fixups
+        )
+      backend = _backend_for_leaves(eff_backend_name, proj_leaves)
+      torch_cuda = any(getattr(v, "__parakeet_torch_cuda__", False) for v in proj_leaves if isinstance(v, DeviceArray))
+      _, variant_full, _ = self._variant_for(cfg_gen, backend, names, torch_cuda)
+      proj_type_key = (mask, variant_full, proj_arg_keys, proj_cell_keys)
+      proj_static = table.static.get(proj_type_key, frozenset())
+      proj_full_key = (mask, variant_full, *_rewrite_keys(proj_arg_keys, proj_cell_keys, proj_leaves, proj_static))
+      candidates = table.specs.get(proj_full_key)
+      if not candidates:
+        continue
+      for spec in candidates:
+        passed = self._match(spec, proj_leaves, proj_fixups)
+        if passed is not None:
+          return spec, proj_leaves, passed, proj_fixups, leaf_backing, proj_static
+    return None
+
   def _prepare(
     self,
     args: tuple,
@@ -2721,78 +2945,59 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
               self._mru = entry
               return hit[0], hit[1], ()
     names, values = self._bind(args, kwargs)
+    code = self._code
+    table = _tables.get(code)
+    eff_backend_name = backend_name or self.backend or config.backend
+    cfg_gen = config.__dict__.get("_gen", 0)
+
+    # Fast masked path: when a dead-field / unordered-dict InputMask is already known,
+    # project and classify ONLY live fields (skipping unused metadata/tags entirely!).
+    cell_leaves_cached: list = []
+    cell_fixups_cached: list = []
+    cell_keys_cached: tuple | None = None
+    if bound_varying is None and table is not None and table.masks:
+      try:
+        with sig.adapt_scope(), sig.defer_copy_scope():
+          cell_keys_cached = self._classify_closure_cells(cell_leaves_cached, cell_fixups_cached)
+      except sig.Unsupported:
+        cell_keys_cached = None
+      if cell_keys_cached is not None:
+        mhit = self._lookup_masked(
+          table, values, names, cell_keys_cached, cell_leaves_cached, cell_fixups_cached, eff_backend_name, cfg_gen
+        )
+        if mhit is not None:
+          spec, proj_leaves, passed, proj_fixups, proj_backing, proj_static = mhit
+          had_fixups = bool(proj_fixups)
+          passed, writeback = self._finalize_fixups(
+            spec, passed, proj_fixups, proj_backing, allow_fallback=allow_fallback
+          )
+          if not kwargs and not had_fixups and writeback is not _PYTHON_FALLBACK:
+            self._install_mru(cfg_gen, eff_backend_name, table, spec, args, proj_leaves, passed, proj_static)
+          return spec, passed, writeback
+
     leaves: list = []
     fixups: list = []
     try:
       with sig.adapt_scope(), sig.defer_copy_scope():
         arg_keys = tuple([sig.classify(v, leaves, fixups) for v in values])
-        cells = self._closure_cells
-        if cells is None:
-          cell_keys = ()
+        if cell_keys_cached is not None:
+          cell_keys = cell_keys_cached
+          if cell_leaves_cached:
+            leaves.extend(cell_leaves_cached)
+          if cell_fixups_cached:
+            fixups.extend(cell_fixups_cached)
         else:
-          cc = self._closure_cache
-          if cc is not None:
-            c_objs, c_keys, c_leaves = cc
-            ok = True
-            for cell, expected in zip(cells, c_objs):
-              try:
-                val = cell.cell_contents
-              except ValueError:
-                val = _UNBOUND
-              if val is not expected:
-                ok = False
-                break
-            if ok:
-              cell_keys = c_keys
-              if c_leaves:
-                leaves.extend(c_leaves)
-            else:
-              cc = None
-          if cc is None:
-            fn_leaf_start = len(leaves)
-            fn_fixup_start = len(fixups)
-            fn_key = sig.classify(self.fn, leaves, fixups)
-            cell_keys = fn_key[3] if isinstance(fn_key[3], tuple) else ()
-            if len(fixups) == fn_fixup_start and isinstance(fn_key[3], tuple):
-              cur_objs = []
-              all_imm = True
-              for cell in cells:
-                try:
-                  val = cell.cell_contents
-                except ValueError:
-                  val = _UNBOUND
-                else:
-                  if not _is_immutable_implicit(val):
-                    all_imm = False
-                    break
-                cur_objs.append(val)
-              if all_imm:
-                self._closure_cache = (tuple(cur_objs), cell_keys, tuple(leaves[fn_leaf_start:]))
+          cell_keys = self._classify_closure_cells(leaves, fixups)
     except sig.Unsupported as e:
       raise TypeError(f"{self.fn.__name__}(): {e}") from None
     leaf_backing: dict[int, tuple[np.ndarray, int]] = {}
     if fixups:
       arg_keys, cell_keys, leaf_backing = _resolve_overlapping_leaves(arg_keys, cell_keys, leaves, fixups)
-    code = self._code
-    table = _tables.get(code)
     if table is None:
       table = _tables.setdefault(code, _Table())
-    eff_backend_name = backend_name or self.backend or config.backend
     backend = _backend_for_leaves(eff_backend_name, leaves)
     torch_cuda = any(getattr(v, "__parakeet_torch_cuda__", False) for v in leaves if isinstance(v, DeviceArray))
-    cfg_gen = config.__dict__.get("_gen", 0)
-    vkey = (cfg_gen, backend, names, torch_cuda)
-    vcached = self._variant_cache
-    if vcached is not None and vcached[0] == vkey:
-      variant_base, variant_full = vcached[1], vcached[2]
-      options = None
-    else:
-      options = self._build_options(backend)
-      toolchain_key = (config.cc, config.opt_level, config.fast_math, tuple(config.cflags), bool(config.portable))
-      fallback_key = config.device_fallback if backend.device_kind is not None else None
-      variant_base = (backend.cache_key(), options.key(), names, toolchain_key, fallback_key)
-      variant_full = (*variant_base, torch_cuda)
-      self._variant_cache = (vkey, variant_base, variant_full)
+    variant_base, variant_full, options = self._variant_for(cfg_gen, backend, names, torch_cuda)
     initial_static = frozenset()
     if bound_varying is not None:
       # The bound ABI owns its layouts for its entire lifetime. Reuse the
@@ -2832,6 +3037,20 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           return spec, passed, writeback
     with _compile_lock:
       # another thread may have compiled this specialization while we waited
+      if bound_varying is None and table.masks:
+        c_lv: list = []
+        c_fx: list = []
+        c_k = self._classify_closure_cells(c_lv, c_fx)
+        mhit = self._lookup_masked(table, values, names, c_k, c_lv, c_fx, eff_backend_name, cfg_gen)
+        if mhit is not None:
+          spec, proj_leaves, passed, proj_fixups, proj_backing, proj_static = mhit
+          had_fixups = bool(proj_fixups)
+          passed, writeback = self._finalize_fixups(
+            spec, passed, proj_fixups, proj_backing, allow_fallback=allow_fallback
+          )
+          if not kwargs and not had_fixups and writeback is not _PYTHON_FALLBACK:
+            self._install_mru(cfg_gen, eff_backend_name, table, spec, args, proj_leaves, passed, proj_static)
+          return spec, passed, writeback
       static = table.static.get(type_key, initial_static)
       full_key = (variant, *_rewrite_keys(arg_keys, cell_keys, leaves, static))
       for spec in table.specs.get(full_key, ()):
@@ -2846,8 +3065,24 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           return spec, passed, writeback
       if options is None:
         options = self._build_options(backend)
-      spec = self._compile(table, type_key, names, arg_keys, cell_keys, leaves, backend, options, static)
-      static = table.static.get(type_key, static)
+      spec, leaves, fixups, leaf_backing, static = self._compile(
+        table,
+        type_key,
+        names,
+        arg_keys,
+        cell_keys,
+        leaves,
+        backend,
+        options,
+        static,
+        values=values,
+        variant_base=variant_base,
+        eff_backend_name=eff_backend_name,
+        cfg_gen=cfg_gen,
+        fixups=fixups,
+        leaf_backing=leaf_backing,
+        allow_input_mask=(bound_varying is None),
+      )
     passed = self._match(spec, leaves, fixups)
     if passed is None:
       raise InternalError(f"freshly compiled specialization of {self.fn.__name__} does not match its arguments")
@@ -3042,7 +3277,8 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         imp._fast = (obj, tuple(passed[out_start:]))
     return passed
 
-  def _elaborate(self, names, arg_keys, cell_keys, leaves, options, state):
+  def _elaborate(self, names, arg_keys, cell_keys, leaves, options, state, *, allow_input_mask: bool = True):
+    n_raw_arg_leaves = sum(sig.count_leaves(k) for k in arg_keys)
     leaf_shapes = {
       i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
       for i, lv in enumerate(leaves)
@@ -3052,16 +3288,30 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       static = frozenset(state.static_leaves)
       keys = _rewrite_keys(arg_keys, cell_keys, leaves, static)
       try:
-        elaborated = Elaborator(self.fn, (names, *keys), state, options, leaf_shapes=leaf_shapes).run()
-        alias_sensitive = sum(isinstance(v, (np.ndarray, DeviceArray, _DeferredCopy)) for v in leaves) > 1 and (
+        elaborated = Elaborator(
+          self.fn, (names, *keys), state, options, leaf_shapes=leaf_shapes, allow_input_mask=allow_input_mask
+        ).run()
+        eff_leaves = (
+          [leaves[i] for i in elaborated.keep_arg_leaves] + leaves[n_raw_arg_leaves:]
+          if elaborated.keep_arg_leaves is not None
+          else leaves
+        )
+        alias_sensitive = sum(isinstance(v, (np.ndarray, DeviceArray, _DeferredCopy)) for v in eff_leaves) > 1 and (
           elaborated.writes_unknown or any(isinstance(p, ArrayParam) and p.writes for p in elaborated.function.params)
         )
-        if alias_sensitive and not options.disjoint_inputs and _disjoint_arrays(leaves):
+        if alias_sensitive and not options.disjoint_inputs and _disjoint_arrays(eff_leaves):
           options.disjoint_inputs = True
           state = ElabState(static_leaves=set(static))
           continue
 
-        def _fmt_operators(fn=self.fn, arg_k=(names, *keys), st=state, opts=options, ls=leaf_shapes):
+        def _fmt_operators(
+          fn=self.fn,
+          arg_k=(names, *keys),
+          st=state,
+          opts=options,
+          ls=leaf_shapes,
+          aim=allow_input_mask,
+        ):
           st_copy = ElabState(
             eager=set(st.eager),
             strict=set(st.strict),
@@ -3074,7 +3324,9 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           )
           while True:
             try:
-              return fmt_function(Elaborator(fn, arg_k, st_copy, opts, leaf_shapes=ls).run().function)
+              return fmt_function(
+                Elaborator(fn, arg_k, st_copy, opts, leaf_shapes=ls, allow_input_mask=aim).run().function
+              )
             except Restart:
               st_copy.restarts += 1
               if st_copy.restarts > MAX_RESTARTS:
@@ -3276,8 +3528,256 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         continue
     return None
 
-  def _compile(self, table, type_key, names, arg_keys, cell_keys, leaves, backend, options, static) -> Specialization:
+  def _try_load_masked_spec_from_disk(
+    self,
+    table: _Table,
+    values: list,
+    names: tuple,
+    raw_arg_keys: tuple,
+    cell_keys: tuple,
+    raw_leaves: list,
+    backend: Backend,
+    options: Options,
+    base_dep_fp,
+    masked_idx_hash: str,
+    variant_base: tuple,
+    eff_backend_name: str,
+    cfg_gen: int,
+    t_start: float,
+  ):
+    """Attempt a cross-process disk cache load using masked dead-field `.idx` candidates."""
+    from .backends import spec_cache, toolchain
+
+    candidates = spec_cache.read_masked_idx_candidates(masked_idx_hash)
+    if not candidates:
+      return None
+
+    tc = toolchain.get_toolchain()
+    store = backend.device_binary_store()
+    live_classes = dict(base_dep_fp.live_classes)
+    _collect_value_classes(values, live_classes)
+    n_raw_arg_leaves = sum(sig.count_leaves(k) for k in raw_arg_keys)
+    cell_leaves = raw_leaves[n_raw_arg_leaves:]
+    raw_leaf_shapes = {
+      i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
+      for i, lv in enumerate(raw_leaves)
+      if isinstance(lv, (np.ndarray, DeviceArray, _DeferredCopy))
+    }
+
+    for cand in candidates:
+      try:
+        (
+          mask_ser,
+          proj_tk_hash,
+          static_mask,
+          full_key_hash,
+          dim_guards_ser,
+          order_guards_ser,
+          alias_sens,
+          has_disj,
+          entry_id,
+          art_kind,
+        ) = cand
+        cand_mask = deserialize_input_mask(mask_ser, live_classes)
+        proj_vals = cand_mask.extract_values(values)
+        if proj_vals is None:
+          continue
+        proj_leaves: list = []
+        proj_fixups: list = []
+        with sig.adapt_scope(), sig.defer_copy_scope():
+          raw_proj_arg_keys = tuple([sig.classify(pv, proj_leaves, proj_fixups) for pv in proj_vals])
+        if cell_leaves:
+          proj_leaves.extend(cell_leaves)
+        proj_backing: dict[int, tuple[np.ndarray, int]] = {}
+        proj_cell_keys = cell_keys
+        if proj_fixups:
+          raw_proj_arg_keys, proj_cell_keys, proj_backing = _resolve_overlapping_leaves(
+            raw_proj_arg_keys, cell_keys, proj_leaves, proj_fixups
+          )
+        proj_torch_cuda = any(
+          getattr(v, "__parakeet_torch_cuda__", False) for v in proj_leaves if isinstance(v, DeviceArray)
+        )
+        proj_variant = (*variant_base, proj_torch_cuda)
+        proj_dep_fp = spec_cache.fingerprint_jit_callable(
+          self.fn, (*raw_proj_arg_keys, *_mask_class_keys(cand_mask)), proj_cell_keys
+        )
+        if not proj_dep_fp.trackable:
+          continue
+        tk_info = spec_cache.compute_type_key_hash(
+          proj_dep_fp, backend.artifact_cache_tag(), proj_variant, raw_proj_arg_keys, proj_cell_keys
+        )
+        if tk_info is None or tk_info[0] != proj_tk_hash:
+          continue
+        cand_static = spec_cache.deserialize_static_mask(static_mask)
+        rewritten_args, rewritten_cells = _rewrite_keys(raw_proj_arg_keys, proj_cell_keys, proj_leaves, cand_static)
+        cur_full_hash = spec_cache.compute_full_key_hash(proj_tk_hash, rewritten_args, rewritten_cells)
+        if cur_full_hash != full_key_hash:
+          continue
+        if bool(alias_sens) and bool(has_disj) != _disjoint_arrays(proj_leaves):
+          continue
+        dim_guards = spec_cache.deserialize_dim_guards(dim_guards_ser)
+        if dim_guards:
+          dim_ok = True
+          for leaf_idx, axis, req in dim_guards:
+            lv = proj_leaves[leaf_idx]
+            sh = lv._host.shape if isinstance(lv, DeviceArray) else lv.shape
+            if not req.matches(int(sh[axis])):
+              dim_ok = False
+              break
+          if not dim_ok:
+            continue
+        order_guards = spec_cache.deserialize_order_guards(order_guards_ser)
+        if order_guards and any(not g.matches(proj_leaves) for g in order_guards):
+          continue
+
+        bin_path = spec_cache.bin_path_for(str(entry_id), artifact_kind=str(art_kind), ext=tc.ext)
+        if not bin_path.is_file():
+          continue
+        lib = None
+        if art_kind == "host_plan":
+          blob = bin_path.read_bytes()
+        else:
+          lib = toolchain.load(bin_path)
+          blob = spec_cache.read_embedded_meta(lib)
+          if blob is None:
+            continue
+        _, _, payload = spec_cache.decode_envelope(blob)
+        if not (isinstance(payload, tuple) and len(payload) >= 19 and payload[0] == "spec_v1"):
+          continue
+        (
+          _tag,
+          fn_name,
+          _tk_h,
+          _fk_h,
+          _eid,
+          _ak,
+          _sm,
+          res_spec_ser,
+          imps_ser,
+          dg_ser,
+          og_ser,
+          lf_ser,
+          alias_s,
+          has_d,
+          disj_idxs,
+          writes_unk,
+          t_cuda,
+          f_math,
+          mod_payload,
+        ) = payload
+
+        all_live_classes = {**live_classes, **proj_dep_fp.live_classes}
+        result_spec = spec_cache.deserialize_result_spec(res_spec_ser, all_live_classes)
+        implicits = spec_cache.deserialize_implicits(imps_ser, self.fn, all_live_classes)
+        live_fields = spec_cache.deserialize_live_fields(lf_ser)
+        dim_guards_m = spec_cache.deserialize_dim_guards(dg_ser)
+        order_guards_m = spec_cache.deserialize_order_guards(og_ser)
+
+        spec_holder: list[Specialization] = []
+
+        def _lazy_source() -> str:
+          from .backends.c import HostEmitter
+
+          sp = spec_holder[0]
+          dev = backend.device()
+          planner = None if dev is None else dev.planner(options.target)
+          return HostEmitter(sp.function, planner).module()
+
+        def _lazy_fallback():
+          from .backends.c import HostEmitter
+
+          sp = spec_holder[0]
+          dev = backend.device()
+          planner = None if dev is None else dev.planner(options.target)
+          em = HostEmitter(sp.function, planner)
+          em.module()
+          return em.lazy_fallbacks, em.stack_bufs
+
+        module = backend.decode_module(
+          mod_payload,
+          store,
+          {
+            "bin_path": bin_path,
+            "lib": lib,
+            "lazy_source_fn": _lazy_source,
+            "lazy_fallback_loader": _lazy_fallback,
+          },
+        )
+        proj_keys = (rewritten_args, rewritten_cells)
+        proj_type_key = (cand_mask, proj_variant, raw_proj_arg_keys, proj_cell_keys)
+        spec = Specialization._from_disk(
+          name=str(fn_name),
+          keys=proj_keys,
+          type_key=proj_type_key,
+          module=module,
+          backend=backend,
+          result_spec=result_spec,
+          implicits=implicits,
+          dim_guards=dim_guards_m,
+          order_guards=order_guards_m,
+          live_fields=live_fields,
+          alias_sensitive=bool(alias_s),
+          has_disjoint_params=bool(has_d),
+          disjoint_param_indices=tuple(int(i) for i in disj_idxs),
+          writes_unknown=bool(writes_unk),
+          torch_cuda=bool(t_cuda),
+          fast_math=bool(f_math),
+          lazy_compile_ctx=(self.fn, names, options, raw_leaf_shapes, frozenset(), (raw_arg_keys, cell_keys)),
+          algebra_source=(self.fn, names, options, raw_leaf_shapes),
+          input_mask=cand_mask,
+        )
+        spec_holder.append(spec)
+        if self._match(spec, proj_leaves, []) is None:
+          continue
+
+        spec_cache._touch_if_stale(bin_path)
+        t_end = time.perf_counter()
+        spec.compile_phases_ms = {
+          "elaborate_ms": 0.0,
+          "middle_end_ms": 0.0,
+          "lower_ms": 0.0,
+          "build_ms": 0.0,
+          "disk_load_ms": round((t_end - t_start) * 1e3, 3),
+          "ir_stmts_before": 0,
+          "ir_stmts_after": 0,
+        }
+        record_specialization(spec, t_start, t_end, disk_hit=True)
+        mask_bucket = (cfg_gen, eff_backend_name, names, proj_cell_keys)
+        with table.lock:
+          mlist = table.masks.setdefault(mask_bucket, [])
+          if cand_mask not in mlist:
+            mlist.append(cand_mask)
+          table.static[proj_type_key] = cand_static
+          proj_full_key = (cand_mask, proj_variant, *proj_keys)
+          table.specs.setdefault(proj_full_key, []).insert(0, spec)
+        return spec, proj_leaves, proj_fixups, proj_backing, cand_static
+      except Exception:  # noqa: BLE001 - treat corrupt/raced/incompatible disk entries as misses
+        continue
+    return None
+
+  def _compile(
+    self,
+    table,
+    type_key,
+    names,
+    arg_keys,
+    cell_keys,
+    leaves,
+    backend,
+    options,
+    static,
+    *,
+    values=None,
+    variant_base=None,
+    eff_backend_name: str = "auto",
+    cfg_gen: int = 0,
+    fixups=None,
+    leaf_backing=None,
+    allow_input_mask: bool = True,
+  ):
     t_start = time.perf_counter()
+    fixups = [] if fixups is None else fixups
+    leaf_backing = {} if leaf_backing is None else leaf_backing
     use_disk = bool(config.disk_cache) and not (
       config.print_operators
       or config.print_ir
@@ -3286,11 +3786,39 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       or config.verify_contracts
     )
     dep_fp = None
+    base_dep_fp = None
     type_key_hash: str | None = None
+    masked_idx_hash: str | None = None
     disk_miss = False
 
     if use_disk:
       from .backends import spec_cache
+
+      if allow_input_mask and values is not None and variant_base is not None:
+        base_dep_fp = spec_cache.fingerprint_jit_callable(self.fn, (), cell_keys)
+        if base_dep_fp.trackable:
+          masked_idx_hash = spec_cache.compute_masked_idx_hash(
+            base_dep_fp, backend.artifact_cache_tag(), variant_base, cell_keys
+          )
+          if masked_idx_hash is not None:
+            mloaded = self._try_load_masked_spec_from_disk(
+              table,
+              values,
+              names,
+              arg_keys,
+              cell_keys,
+              leaves,
+              backend,
+              options,
+              base_dep_fp,
+              masked_idx_hash,
+              variant_base,
+              eff_backend_name,
+              cfg_gen,
+              t_start,
+            )
+            if mloaded is not None:
+              return mloaded
 
       dep_fp = spec_cache.fingerprint_jit_callable(self.fn, arg_keys, cell_keys)
       if dep_fp.trackable:
@@ -3303,15 +3831,54 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
             table, type_key, names, arg_keys, cell_keys, leaves, backend, options, dep_fp, type_key_hash, t_start
           )
           if loaded is not None:
-            return loaded
+            return loaded, leaves, fixups, leaf_backing, table.static.get(type_key, static)
           disk_miss = True
 
     state = ElabState(static_leaves=set(static))
-    elaborated, keys, static, alias_sensitive = self._elaborate(names, arg_keys, cell_keys, leaves, options, state)
+    elaborated, keys, static, alias_sensitive = self._elaborate(
+      names, arg_keys, cell_keys, leaves, options, state, allow_input_mask=allow_input_mask
+    )
     t_elab = time.perf_counter()
+
+    input_mask = elaborated.input_mask
+    n_raw_arg_leaves = sum(sig.count_leaves(k) for k in arg_keys)
+    eff_leaves = leaves
+    eff_fixups = fixups
+    eff_backing = leaf_backing
+    eff_keys = keys
+    eff_static = static
+    eff_type_key = type_key
+    eff_variant = type_key[0]
+    raw_proj_arg_keys = arg_keys
+    if input_mask is not None and variant_base is not None:
+      raw_proj_arg_keys, keep_arg_leaves = input_mask.project_key_and_leaf_order(arg_keys)
+      eff_leaves = [leaves[i] for i in keep_arg_leaves] + leaves[n_raw_arg_leaves:]
+      eff_static = elaborated.projected_static if elaborated.projected_static is not None else frozenset()
+      eff_keys = (elaborated.projected_arg_keys, keys[1])
+      eff_torch_cuda = any(
+        getattr(v, "__parakeet_torch_cuda__", False) for v in eff_leaves if isinstance(v, DeviceArray)
+      )
+      eff_variant = (*variant_base, eff_torch_cuda)
+      eff_type_key = (input_mask, eff_variant, raw_proj_arg_keys, cell_keys)
+      if fixups and values is not None:
+        proj_vals = input_mask.extract_values(values)
+        if proj_vals is not None:
+          p_lv: list = []
+          p_fx: list = []
+          with sig.adapt_scope(), sig.defer_copy_scope():
+            p_ak = tuple([sig.classify(pv, p_lv, p_fx) for pv in proj_vals])
+          p_lv.extend(leaves[n_raw_arg_leaves:])
+          p_bk: dict[int, tuple[np.ndarray, int]] = {}
+          if p_fx:
+            p_ak, _, p_bk = _resolve_overlapping_leaves(p_ak, cell_keys, p_lv, p_fx)
+          eff_leaves, eff_fixups, eff_backing = p_lv, p_fx, p_bk
+      else:
+        eff_fixups = []
+        eff_backing = {}
+
     leaf_shapes = {
       i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
-      for i, lv in enumerate(leaves)
+      for i, lv in enumerate(eff_leaves)
       if isinstance(lv, (np.ndarray, DeviceArray, _DeferredCopy))
     }
     from .transforms import pipeline
@@ -3330,7 +3897,24 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     publish_ctx: dict[str, Any] | None = None
     build_output_path = None
     build_meta_builder = None
-    if use_disk and dep_fp is not None and dep_fp.trackable and type_key_hash is not None:
+    pub_dep_fp = dep_fp
+    pub_tk_hash = type_key_hash
+    pub_mask_ser = None
+    if use_disk and input_mask is not None and masked_idx_hash is not None:
+      from .backends import spec_cache
+
+      proj_dep_fp = spec_cache.fingerprint_jit_callable(
+        self.fn, (*raw_proj_arg_keys, *_mask_class_keys(input_mask)), cell_keys
+      )
+      if proj_dep_fp.trackable:
+        tk_info = spec_cache.compute_type_key_hash(
+          proj_dep_fp, backend.artifact_cache_tag(), eff_variant, raw_proj_arg_keys, cell_keys
+        )
+        if tk_info is not None:
+          pub_dep_fp = proj_dep_fp
+          pub_tk_hash = tk_info[0]
+          pub_mask_ser = serialize_input_mask(input_mask, proj_dep_fp.live_classes)
+    if use_disk and pub_dep_fp is not None and pub_dep_fp.trackable and pub_tk_hash is not None:
       from .backends import spec_cache, toolchain
 
       fn_ir = elaborated.function
@@ -3338,12 +3922,12 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         for p in fn_ir.params:
           if isinstance(p, ArrayParam):
             p.writes = True
-      res_spec_ser = spec_cache.serialize_result_spec(elaborated.result_spec, dep_fp.live_classes)
-      imps_ser = spec_cache.serialize_implicits(elaborated.implicits, dep_fp, self.fn)
+      res_spec_ser = spec_cache.serialize_result_spec(elaborated.result_spec, pub_dep_fp.live_classes)
+      imps_ser = spec_cache.serialize_implicits(elaborated.implicits, pub_dep_fp, self.fn)
       og_ser = spec_cache.serialize_order_guards(fn_ir.order_guards)
-      full_key_hash = spec_cache.compute_full_key_hash(type_key_hash, keys[0], keys[1])
+      full_key_hash = spec_cache.compute_full_key_hash(pub_tk_hash, eff_keys[0], eff_keys[1])
       if res_spec_ser is not None and imps_ser is not None and og_ser is not None and full_key_hash is not None:
-        static_mask = spec_cache.serialize_static_mask(static)
+        static_mask = spec_cache.serialize_static_mask(eff_static)
         dim_guards = coalesce_dim_guards(fn_ir.dim_guards)
         dim_guards_ser = spec_cache.serialize_dim_guards(dim_guards)
         live_fields_ser = spec_cache.serialize_live_fields(analyze_live_fields(fn_ir))
@@ -3357,7 +3941,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         store = backend.device_binary_store()
         build_output_path = spec_cache.bin_path_for(entry_id, artifact_kind=c_art_kind, ext=tc.ext)
         publish_ctx = {
-          "type_key_hash": type_key_hash,
+          "type_key_hash": pub_tk_hash,
           "full_key_hash": full_key_hash,
           "entry_id": entry_id,
           "c_art_kind": c_art_kind,
@@ -3370,9 +3954,11 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           "has_disjoint": has_disjoint,
           "disj_indices": disj_indices,
           "writes_unknown": bool(elaborated.writes_unknown),
-          "torch_cuda": bool(type_key[0][-1]),
+          "torch_cuda": bool(eff_variant[-1]),
           "fast_math": bool(config.fast_math),
           "store": store,
+          "masked_idx_hash": masked_idx_hash if pub_mask_ser is not None else None,
+          "mask_ser": pub_mask_ser,
         }
 
         def _make_embedded_meta(emitter, _ctx=publish_ctx):
@@ -3445,24 +4031,39 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           published_kind = publish_ctx["c_art_kind"]
 
         if published_kind is not None:
-          cand = (
-            publish_ctx["static_mask"],
-            publish_ctx["full_key_hash"],
-            publish_ctx["dim_guards_ser"],
-            publish_ctx["og_ser"],
-            bool(alias_sensitive),
-            publish_ctx["has_disjoint"],
-            publish_ctx["entry_id"],
-            published_kind,
-          )
-          spec_cache.publish_idx_candidate(publish_ctx["type_key_hash"], cand)
+          if publish_ctx["masked_idx_hash"] is not None and publish_ctx["mask_ser"] is not None:
+            mcand = (
+              publish_ctx["mask_ser"],
+              publish_ctx["type_key_hash"],
+              publish_ctx["static_mask"],
+              publish_ctx["full_key_hash"],
+              publish_ctx["dim_guards_ser"],
+              publish_ctx["og_ser"],
+              bool(alias_sensitive),
+              publish_ctx["has_disjoint"],
+              publish_ctx["entry_id"],
+              published_kind,
+            )
+            spec_cache.publish_masked_idx_candidate(publish_ctx["masked_idx_hash"], mcand)
+          else:
+            cand = (
+              publish_ctx["static_mask"],
+              publish_ctx["full_key_hash"],
+              publish_ctx["dim_guards_ser"],
+              publish_ctx["og_ser"],
+              bool(alias_sensitive),
+              publish_ctx["has_disjoint"],
+              publish_ctx["entry_id"],
+              published_kind,
+            )
+            spec_cache.publish_idx_candidate(publish_ctx["type_key_hash"], cand)
           spec_cache.maybe_evict_user_cache()
       except Exception:  # noqa: BLE001 - cache publish must never break user execution
         pass
 
-    spec = Specialization(self.fn.__name__, keys, elaborated, module, backend, type_key)
+    spec = Specialization(self.fn.__name__, eff_keys, elaborated, module, backend, eff_type_key)
     spec.alias_sensitive = alias_sensitive
-    spec.torch_cuda = type_key[0][-1]
+    spec.torch_cuda = eff_variant[-1]
     spec._algebra_source = (self.fn, names, options, leaf_shapes)
     spec.compile_phases_ms = {
       "elaborate_ms": round((t_elab - t_start) * 1e3, 3),
@@ -3474,10 +4075,19 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     }
     record_specialization(spec, t_start, t_build, disk_miss=disk_miss)
     with table.lock:
-      table.static[type_key] = static
-      full_key = (type_key[0], *keys)
-      table.specs.setdefault(full_key, []).insert(0, spec)
-    return spec
+      if input_mask is not None:
+        mask_bucket = (cfg_gen, eff_backend_name, names, cell_keys)
+        mlist = table.masks.setdefault(mask_bucket, [])
+        if input_mask not in mlist:
+          mlist.append(input_mask)
+        table.static[eff_type_key] = eff_static
+        eff_full_key = (input_mask, eff_variant, *eff_keys)
+        table.specs.setdefault(eff_full_key, []).insert(0, spec)
+      else:
+        table.static[type_key] = static
+        full_key = (type_key[0], *keys)
+        table.specs.setdefault(full_key, []).insert(0, spec)
+    return spec, eff_leaves, eff_fixups, eff_backing, eff_static
 
   # ---- introspection ---------------------------------------------------------------
 

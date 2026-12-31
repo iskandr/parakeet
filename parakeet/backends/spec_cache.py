@@ -1810,6 +1810,27 @@ def canonicalize_variant(variant: tuple) -> tuple | None:
   return _canon(variant)
 
 
+def compute_masked_idx_hash(
+  base_dep_fp: JitDepFingerprint,
+  backend_tag: str,
+  variant_base: tuple,
+  cell_keys: tuple,
+) -> str | None:
+  """Compute schema-agnostic Level-1 masked `.idx` hash for dead-field specialization lookup."""
+  cv = canonicalize_variant(variant_base)
+  if cv is None:
+    return None
+  c_cells = []
+  for cname, k in cell_keys:
+    ck = _serialize_sig_key(k)
+    if ck is None:
+      return None
+    c_cells.append((str(cname), ck))
+  payload = ("masked_idx_v1", base_dep_fp.sha, backend_tag, cv, tuple(c_cells))
+  raw = marshal.dumps(payload, 4)
+  return hashlib.sha256(raw).hexdigest()[:24]
+
+
 def compute_type_key_hash(
   dep_fp: JitDepFingerprint,
   backend_tag: str,
@@ -2746,6 +2767,35 @@ def publish_idx_candidate(type_key_hash: str, candidate: tuple) -> None:
   if len(merged) > _MAX_IDX_CANDIDATES:
     merged = merged[:_MAX_IDX_CANDIDATES]
   blob = encode_envelope(("idx_v1", tuple(merged)))
+  _atomic_write_replace(path, blob)
+
+
+def read_masked_idx_candidates(masked_idx_hash: str) -> list[tuple]:
+  """Read masked dead-field specialization `.idx` candidates for `masked_idx_hash`."""
+  path = idx_path_for(masked_idx_hash)
+  try:
+    blob = path.read_bytes()
+  except OSError:
+    return []
+  try:
+    _, _, payload = decode_envelope(blob)
+  except CorruptCacheEntryError:
+    return []
+  if not (isinstance(payload, tuple) and len(payload) == 2 and payload[0] == "midx_v1"):
+    return []
+  _touch_if_stale(path)
+  return list(payload[1])
+
+
+def publish_masked_idx_candidate(masked_idx_hash: str, candidate: tuple) -> None:
+  """Atomically publish a masked dead-field specialization candidate under `masked_idx_hash`."""
+  path = idx_path_for(masked_idx_hash)
+  existing = read_masked_idx_candidates(masked_idx_hash)
+  entry_id = candidate[8]
+  merged = [candidate] + [c for c in existing if len(c) >= 10 and c[8] != entry_id]
+  if len(merged) > _MAX_IDX_CANDIDATES:
+    merged = merged[:_MAX_IDX_CANDIDATES]
+  blob = encode_envelope(("midx_v1", tuple(merged)))
   _atomic_write_replace(path, blob)
 
 

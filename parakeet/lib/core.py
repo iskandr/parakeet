@@ -223,6 +223,12 @@ def _matches_compat_default(val, allowed: tuple[Any, ...]) -> bool:
 def invoke(el, impl: Callable, args: list, kwargs: dict, name: str):
   """Call a staged implementation, turning argument mismatches into
   compile errors that name the user-visible function."""
+  tracker = getattr(el, "_input_tracker", None)
+  if tracker is not None and name not in ("getattr", "hasattr", "isinstance", "callable", "len"):
+    for a in args:
+      tracker.mark_opaque(a)
+    for v in kwargs.values():
+      tracker.mark_opaque(v)
   compat = _COMPAT_KWARGS.get(impl)
   if compat is not None and kwargs:
     aliases, compat_defaults = compat
