@@ -23,15 +23,15 @@ SCALE_CONFIGS: dict[str, dict[str, int]] = {
     "pm_2": 129,
   },
   "suite": {
-    "chain_w": 2048,
-    "path_d0": 1024,
-    "path_d1": 512,
-    "path_d2": 768,
-    "proj_rows": 16384,
+    "chain_w": 4096,
+    "path_d0": 2048,
+    "path_d1": 1024,
+    "path_d2": 1536,
+    "proj_rows": 32768,
     "proj_in": 512,
-    "pm_0": 128,
-    "pm_1": 256,
-    "pm_2": 256,
+    "pm_0": 256,
+    "pm_1": 512,
+    "pm_2": 512,
   },
 }
 

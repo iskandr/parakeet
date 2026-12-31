@@ -35,7 +35,7 @@ def _numpy_dtw(xs, ys):
   return np.sqrt(prev[:, -1])
 
 
-def run_graph_sequence(repeats):
+def run_graph_sequence(repeats, *, scale: str = "default"):
   import cupy
   import cupyx.scipy.sparse as cupy_sp
   import jax
@@ -161,13 +161,14 @@ def run_graph_sequence(repeats):
   )
 
   # 3. Batched HMM Viterbi
-  vit_args = viterbi_inputs()
+  vit_args = viterbi_inputs(scale=scale)
+  b_vit, t_vit, k_vit = vit_args[2].shape
   t_li, t_lt, t_le = (torch.from_numpy(a).cuda() for a in vit_args)
   torch.compiler.reset()
   tc_vit_step = torch.compile(torch_viterbi_step)
   measure(
     "viterbi_2000x128_gpu",
-    "Batched HMM Viterbi (2,000 × 128 × 16)",
+    f"Batched HMM Viterbi ({b_vit:,} × {t_vit} × {k_vit})",
     PARAKEET_VARIANTS["viterbi"],
     vit_args,
     jax_viterbi,

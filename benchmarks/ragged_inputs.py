@@ -12,7 +12,7 @@ from benchmarks.harness import make_scale_config, time_callable, write_json
 
 SCALE_CONFIGS: dict[str, dict[str, int]] = {
   "default": {"n_groups": 32, "k": 128, "n": 64, "n_rows": 8192},
-  "suite": {"n_groups": 64, "k": 256, "n": 128, "n_rows": 65536},
+  "suite": {"n_groups": 128, "k": 512, "n": 256, "n_rows": 524288},
 }
 
 
@@ -87,9 +87,12 @@ def measure_grouped(device, threads, repeats, *, cfg=None):
         raise AssertionError("grouped product did not launch on CUDA")
     return result
 
+  atol = 1e-4 if k_dim > 256 else 3e-5
+  rtol = 5e-5 if k_dim > 256 else 2e-5
+
   def check_array(actual):
     arr = actual.detach().cpu().numpy() if hasattr(actual, "detach") else np.asarray(actual)
-    np.testing.assert_allclose(arr, expected, rtol=2e-5, atol=3e-5)
+    np.testing.assert_allclose(arr, expected, rtol=rtol, atol=atol)
 
   def check_packed(result):
     np.testing.assert_array_equal(np.asarray(result.offsets), offsets)

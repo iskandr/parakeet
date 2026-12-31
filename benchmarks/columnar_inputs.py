@@ -13,7 +13,7 @@ from parakeet.alignment import coverage, pileup_codes
 
 SCALE_CONFIGS: dict[str, dict[str, int]] = {
   "default": {"n": 8192, "m": 4096, "width": 24, "features": 16, "cov_rows": 8192, "cov_size": 32768},
-  "suite": {"n": 32768, "m": 16384, "width": 32, "features": 32, "cov_rows": 65536, "cov_size": 131072},
+  "suite": {"n": 131072, "m": 65536, "width": 48, "features": 64, "cov_rows": 262144, "cov_size": 524288},
 }
 
 

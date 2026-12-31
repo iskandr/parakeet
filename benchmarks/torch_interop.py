@@ -20,25 +20,39 @@ SCALE_CONFIGS: dict[str, dict[str, int]] = {
     "dense_m": 512,
     "dense_k": 384,
     "dense_n": 256,
+    "dense_bf16_m": 512,
+    "dense_bf16_k": 384,
+    "dense_bf16_n": 256,
     "batch_b": 16,
     "batch_m": 64,
     "batch_k": 128,
     "batch_n": 96,
+    "batch_bf16_b": 16,
+    "batch_bf16_m": 64,
+    "batch_bf16_k": 128,
+    "batch_bf16_n": 96,
     "vjp_vocab": 4096,
     "vjp_rows": 8192,
     "vjp_feat": 32,
   },
   "suite": {
-    "proj_m": 4096,
-    "proj_k": 512,
-    "proj_n": 512,
-    "dense_m": 1024,
-    "dense_k": 1024,
-    "dense_n": 1024,
-    "batch_b": 32,
+    "proj_m": 8192,
+    "proj_k": 1024,
+    "proj_n": 1024,
+    "dense_m": 1280,
+    "dense_k": 1280,
+    "dense_n": 1280,
+    "dense_bf16_m": 2048,
+    "dense_bf16_k": 2048,
+    "dense_bf16_n": 2048,
+    "batch_b": 64,
     "batch_m": 128,
     "batch_k": 256,
     "batch_n": 128,
+    "batch_bf16_b": 64,
+    "batch_bf16_m": 256,
+    "batch_bf16_k": 256,
+    "batch_bf16_n": 256,
     "vjp_vocab": 16384,
     "vjp_rows": 32768,
     "vjp_feat": 64,
@@ -426,13 +440,17 @@ def half_contractions(device, repeats, *, cfg=None):
   optimized = par.jit(_product)
   results = {}
   for dtype in (torch.float16, torch.bfloat16):
+    is_bf16 = dtype == torch.bfloat16
+    dm = cfg["dense_bf16_m"] if is_bf16 else cfg["dense_m"]
+    dk = cfg["dense_bf16_k"] if is_bf16 else cfg["dense_k"]
+    dn = cfg["dense_bf16_n"] if is_bf16 else cfg["dense_n"]
+    bb = cfg["batch_bf16_b"] if is_bf16 else cfg["batch_b"]
+    bm = cfg["batch_bf16_m"] if is_bf16 else cfg["batch_m"]
+    bk = cfg["batch_bf16_k"] if is_bf16 else cfg["batch_k"]
+    bn = cfg["batch_bf16_n"] if is_bf16 else cfg["batch_n"]
     for label, left, right in (
-      ("dense", (cfg["dense_m"], cfg["dense_k"]), (cfg["dense_k"], cfg["dense_n"])),
-      (
-        "batched",
-        (cfg["batch_b"], cfg["batch_m"], cfg["batch_k"]),
-        (cfg["batch_b"], cfg["batch_k"], cfg["batch_n"]),
-      ),
+      ("dense", (dm, dk), (dk, dn)),
+      ("batched", (bb, bm, bk), (bb, bk, bn)),
     ):
       # Dyadic inputs make the FP32 sums exact, including across reduction orders.
       a, b = (torch.randint(-16, 17, shape, generator=generator).to(dtype) / 32 for shape in (left, right))

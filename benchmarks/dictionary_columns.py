@@ -12,7 +12,7 @@ from benchmarks.harness import make_scale_config, time_callable, write_json
 
 SCALE_CONFIGS: dict[str, dict[str, int]] = {
   "default": {"n_rows": 1_000_000},
-  "suite": {"n_rows": 16_000_000},
+  "suite": {"n_rows": 64_000_000},
 }
 
 

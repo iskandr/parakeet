@@ -12,8 +12,8 @@ from benchmarks.harness import make_scale_config, time_callable, write_json
 from parakeet.atomistic import Neighbors, angular_energy, message_sum, pair_energy, periodic_neighbors, radial_vectors
 
 SCALE_CONFIGS: dict[str, dict[str, int]] = {
-  "default": {"grid": 6, "mol_rep": 32},
-  "suite": {"grid": 10, "mol_rep": 128},
+  "default": {"grid": 6, "mol_rep": 32, "msg_mol_rep": 32, "msg_feat": 16, "res_tile": 1},
+  "suite": {"grid": 16, "mol_rep": 128, "msg_mol_rep": 1024, "msg_feat": 64, "res_tile": 64},
 }
 
 
@@ -91,7 +91,8 @@ def run(device, threads, repeats, *, scale: str = "default"):
   expected_grad = analytic(np, pos, side, expected_edges)
   expected_moment = analytic(np, pos, side, expected_edges, True)
   expected_angular = angular_reference(np, pos, side, expected_edges)
-  smiles = ("CCO", "CC(=O)O", "c1ccccc1", "CCCC", "C1CCCCC1", "CO", "O=C=O", "CCN") * cfg["mol_rep"]
+  base_smiles = ("CCO", "CC(=O)O", "c1ccccc1", "CCCC", "C1CCCCC1", "CO", "O=C=O", "CCN")
+  smiles = base_smiles * cfg["mol_rep"]
   generator = rdFingerprintGenerator.GetMorganGenerator(radius=2, fpSize=2048)
 
   def parse():
@@ -101,10 +102,15 @@ def run(device, threads, repeats, *, scale: str = "default"):
     return np.stack([par.from_fingerprint(f).words for f in fps])
 
   vectors = parse()
-  expected_sim = np.asarray(DataStructs.BulkTanimotoSimilarity(vectors[0], vectors))
-  graph = par.from_molecules([Chem.MolFromSmiles(s) for s in smiles])
-  x = rng.normal(size=(graph.x.shape[0], 16)).astype(np.float32)
-  weight = rng.normal(size=(16, 16)).astype(np.float32)
+  res_tile = cfg["res_tile"]
+  res_vectors = vectors * res_tile if res_tile > 1 else vectors
+  expected_ingest_sim = np.asarray(DataStructs.BulkTanimotoSimilarity(vectors[0], vectors))
+  expected_sim = np.tile(expected_ingest_sim, res_tile) if res_tile > 1 else expected_ingest_sim
+  base_mols = [Chem.MolFromSmiles(s) for s in base_smiles]
+  graph = par.from_molecules(base_mols * cfg["msg_mol_rep"])
+  msg_feat = cfg["msg_feat"]
+  x = rng.normal(size=(graph.x.shape[0], msg_feat)).astype(np.float32)
+  weight = rng.normal(size=(msg_feat, msg_feat)).astype(np.float32)
   src, dst = graph.edge_index
   expected_msg = messages(np, src, dst, x, weight)
 
@@ -158,7 +164,8 @@ def run(device, threads, repeats, *, scale: str = "default"):
     ref_edges = Neighbors(*(xp.asarray(getattr(expected_edges, s)) for s in ("offsets", "source", "target", "shifts")))
     gargs = resident((graph, x, weight))
     ref_args = tuple(xp.asarray(a) for a in (src, dst, x, weight))
-    w = pack(vectors)
+    w_ingest = pack(vectors)
+    w = np.tile(w_ingest, (res_tile, 1)) if res_tile > 1 else w_ingest
     wargs = resident((w, w[0]))
     rows = {}
 
@@ -198,25 +205,25 @@ def run(device, threads, repeats, *, scale: str = "default"):
     )
     pair(
       "messages",
-      "Graph message passing (16 features)",
+      f"Graph message passing ({len(base_smiles) * cfg['msg_mol_rep']:,} mols × {msg_feat} features)",
       lambda: project(*gargs),
       lambda: messages(xp, *ref_args),
       expected_msg,
     )
     pair(
       "resident",
-      f"Resident fingerprint query ({len(smiles):,} molecules)",
+      f"Resident fingerprint query ({len(res_vectors):,} molecules)",
       lambda: similarity(*wargs),
-      lambda: bulk(vectors),
+      lambda: bulk(res_vectors),
       expected_sim,
       "RDKit bulk (CPU)",
     )
     pair(
       "ingest",
-      "SMILES to fingerprint similarities",
+      f"SMILES to fingerprint similarities ({len(smiles):,} molecules)",
       from_smiles,
       lambda: bulk(parse()),
-      expected_sim,
+      expected_ingest_sim,
       "RDKit parse and bulk (CPU)",
     )
 
