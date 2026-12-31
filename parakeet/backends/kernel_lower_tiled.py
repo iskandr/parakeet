@@ -1,26 +1,26 @@
 """Unified verified KernelIR lowering for tiled GPU contractions & matrix units (#761 Step 1C + #751 Phase 2).
 
-Replaces both legacy raw-string emitters ``tiled_gpu.py`` (-5,936 LOC) and
-``gpu_modern_mma.py`` (-3,824 LOC) with a single capability-parameterized,
+Replaces both legacy raw-string emitters `tiled_gpu.py` (-5,936 LOC) and
+`gpu_modern_mma.py` (-3,824 LOC) with a single capability-parameterized,
 statically verified lowering module covering:
 
-* Generic SIMT multi-stage ``cp.async`` / ``mbarrier`` / TMA block-tiled kernels
-  (CUDA ``__shared__`` and Apple Metal ``threadgroup``) for arbitrary user
+* Generic SIMT multi-stage `cp.async` / `mbarrier` / TMA block-tiled kernels
+  (CUDA `__shared__` and Apple Metal `threadgroup`) for arbitrary user
   prologues, semirings, multi-carry folds, and fused epilogues.
-* Apple Silicon ``simdgroup_matrix<float, 8, 8>`` exact FP32 matrix-unit kernels.
-* NVIDIA Ampere+/Ada/Hopper/Blackwell ``mma.sync`` (FP16/BF16 ``m16n8k16`` and
-  TF32 ``m16n8k8``) kernels with ``ldmatrix``/``stmatrix``, XOR-swizzled SMEM,
+* Apple Silicon `simdgroup_matrix<float, 8, 8>` exact FP32 matrix-unit kernels.
+* NVIDIA Ampere+/Ada/Hopper/Blackwell `mma.sync` (FP16/BF16 `m16n8k16` and
+  TF32 `m16n8k8`) kernels with `ldmatrix`/`stmatrix`, XOR-swizzled SMEM,
   persistent CTAs, Lock-Free Split-K, and lazy multi-variant dispatch.
-* Hopper SM90a ``wgmma`` warpgroup-MMA kernels with multi-slab 128B swizzle,
-  overlapped ``wgmma.wait_group 1``, Lock-Free Split-K, and hardware RTNE TF32.
-* Blackwell SM100a ``tcgen05`` + TMEM kernels with **2-stage TMEM accumulator
-  ping-pong** (``acc_stages = 2`` overlapping tile ``i`` epilogue with tile
-  ``i + 1`` MMA), 1-SM & 2-SM cooperative ``cta_group::2`` execution, and
-  mandatory verified non-cluster ``cta_group=1`` fallbacks.
+* Hopper SM90a `wgmma` warpgroup-MMA kernels with multi-slab 128B swizzle,
+  overlapped `wgmma.wait_group 1`, Lock-Free Split-K, and hardware RTNE TF32.
+* Blackwell SM100a `tcgen05` + TMEM kernels with **2-stage TMEM accumulator
+  ping-pong** (`acc_stages = 2` overlapping tile `i` epilogue with tile
+  `i + 1` MMA), 1-SM & 2-SM cooperative `cta_group::2` execution, and
+  mandatory verified non-cluster `cta_group=1` fallbacks.
 
 Every emitted tiled kernel (and every non-cluster fallback) builds a typed
-:class:`~parakeet.backends.kernel_ir.KernelFn` verified in ``O(nodes)`` by
-:func:`~parakeet.backends.kernel_verify.verify_kernel_ir` prior to return.
+`KernelFn` verified in `O(nodes)` by
+`verify_kernel_ir` prior to return.
 """
 
 from __future__ import annotations
@@ -208,7 +208,7 @@ def _verify_tiled_kernel_fn(
   vec_width: int = 1,
   fallback_fn: KernelFn | None = None,
 ) -> KernelFn:
-  """Construct and statically verify a typed :class:`KernelFn` for any tiled kernel."""
+  """Construct and statically verify a typed `KernelFn` for any tiled kernel."""
   params: list[KernelParam] = [
     ScalarArg("parakeet_total", Int64, is_runtime_extent=True),
     ScalarArg("parakeet_csize", Int64, is_runtime_extent=True),
@@ -455,8 +455,8 @@ def _build_fallback_dict(fb_plan: KernelPlan, default_bk: int, default_aa: bool)
 
 
 def _stage_prefers_dim0_fast(st: ir.TileStage) -> bool:
-  """Return True when a 2D ``TileStage(index=(d0, d1))`` loads memory with unit
-  stride along ``d0`` rather than ``d1``."""
+  """Return True when a 2D `TileStage(index=(d0, d1))` loads memory with unit
+  stride along `d0` rather than `d1`."""
   if len(st.index) != 2:
     return False
   d0, d1 = st.index
@@ -494,7 +494,7 @@ def _stage_prefers_dim0_fast(st: ir.TileStage) -> bool:
 
 
 def tiled_num_blocks(tiled_meta: dict, ctx) -> int:
-  """Compute the 1D threadblock grid size for a tiled GPU launch from ``ctx``."""
+  """Compute the 1D threadblock grid size for a tiled GPU launch from `ctx`."""
   dims = [val if kind == "c" else int(getattr(ctx, val)) for kind, val in tiled_meta["shape"]]
   if any(d <= 0 for d in dims):
     return 0
@@ -508,8 +508,8 @@ def _zero_literal(t: ScalarType) -> str:
 
 
 def _has_interior_checks(plan: ir.SharedTilePlan) -> bool:
-  """Return True if ``plan`` contains ``ir.Check`` inside tile-body blocks or a
-  ``pre_check`` that references loop index variables."""
+  """Return True if `plan` contains `ir.Check` inside tile-body blocks or a
+  `pre_check` that references loop index variables."""
   idx_uids = {v.uid for v in plan.index}
   for chk in plan.pre_checks:
     for e in (chk.cond, *chk.args):
@@ -524,7 +524,7 @@ def _has_interior_checks(plan: ir.SharedTilePlan) -> bool:
 
 
 def _collect_epilogue_before(before: list[ir.Stmt], after: list[ir.Stmt]) -> list[ir.Stmt]:
-  """Return the minimal prefix of ``before`` assigns still needed by ``after``."""
+  """Return the minimal prefix of `before` assigns still needed by `after`."""
   assigns = [s for s in before if isinstance(s, ir.Assign)]
   by_uid = {s.var.uid: s for s in assigns}
   order = {s.var.uid: k for k, s in enumerate(assigns)}
@@ -602,7 +602,7 @@ def _emit_fold_step(
   out: list[str],
   pad: str,
 ) -> None:
-  """Emit one accumulation step updating ``acc_name`` (and any carried accumulators)."""
+  """Emit one accumulation step updating `acc_name` (and any carried accumulators)."""
   if not f.combine and not f.carries and f.op is not None:
     if f.op == "add" and f.a.type.kind == "f" and not f.a.type.low_precision:
       out.append(f"{pad}{acc_name} += ({em.ctype(f.a.type)})({val_expr});")
@@ -665,8 +665,8 @@ def _split_destination_independent(expr: ir.Expr, fold: ir.Fold, defs: dict) -> 
 
 
 def _match_pure_store_epilogue(plan: ir.SharedTilePlan, fold: ir.Fold) -> tuple[list[ir.Stmt], ir.Store] | None:
-  """Return ``(index_assigns, store)`` when ``plan``'s epilogue is a pure
-  linear ``out[idx] = fold.result`` store into a float32 buffer."""
+  """Return `(index_assigns, store)` when `plan`'s epilogue is a pure
+  linear `out[idx] = fold.result` store into a float32 buffer."""
   epilogue_before = _collect_epilogue_before(plan.before, plan.after)
   stmts = [s for s in epilogue_before + plan.after if not isinstance(s, ir.Comment)]
   if not stmts or not isinstance(stmts[-1], ir.Store):
@@ -695,7 +695,7 @@ def _match_pure_store_epilogue(plan: ir.SharedTilePlan, fold: ir.Fold) -> tuple[
 def _match_piecewise_pure_store_epilogue(
   plan: ir.SharedTilePlan, fold: ir.Fold
 ) -> tuple[list[ir.Stmt], ir.If, list[int]] | None:
-  """Match a pure ``If`` decision tree of float32 stores of ``fold.result`` into
+  """Match a pure `If` decision tree of float32 stores of `fold.result` into
   distinct output buffers (eligible for multi-output atomic Split-K)."""
   epilogue_before = _collect_epilogue_before(plan.before, plan.after)
   stmts = [s for s in epilogue_before + plan.after if not isinstance(s, ir.Comment)]
@@ -782,7 +782,7 @@ def _analyze_split_k_epilogue(
 
 
 def _emit_piecewise_atomic_if(em: CFamilyEmitter, stmt: ir.If, lines: list[str], pad: str) -> None:
-  """Emit a piecewise ``If`` tree replacing each leaf ``Store`` with ``atomicAdd``."""
+  """Emit a piecewise `If` tree replacing each leaf `Store` with `atomicAdd`."""
   lines.append(f"{pad}if ({em.expr(stmt.cond)}) {{")
   for s in stmt.then:
     if isinstance(s, ir.Store):
@@ -880,7 +880,7 @@ def _choose_cuda_wmma_config(
   plan: ir.SharedTilePlan, *, mma_dtype: str = "float32"
 ) -> tuple[int, int, int, int, int, int, int, int]:
   """Select a shape-adapted CUDA WMMA block/warp/register tile configuration
-  ``(bm, bn, bk, wm, wn, r_m, r_n, threads)``."""
+  `(bm, bn, bk, wm, wn, r_m, r_n, threads)`."""
   m_hi, n_hi, k_hi = _plan_dim_bounds(plan)
   is_half = mma_dtype in ("float16", "bfloat16")
   large_bk = 32 if (not is_half or (k_hi is not None and k_hi <= 64)) else 64
@@ -916,8 +916,8 @@ def _extract_unit_stride_load(
   *,
   expected_elt: ScalarType | None = None,
 ) -> tuple[ir.Var, list[ir.Stmt], ir.Expr] | None:
-  """If ``st`` is a pure global load of ``expected_elt`` whose index has exact
-  coefficient +1 along ``fast_var``, return ``(buf, index_prep_stmts, raw_index_expr)``."""
+  """If `st` is a pure global load of `expected_elt` whose index has exact
+  coefficient +1 along `fast_var`, return `(buf, index_prep_stmts, raw_index_expr)`."""
   if len(st.index) != 2:
     return None
   want_elt = st.buf.type.elt if expected_elt is None else expected_elt
@@ -1088,8 +1088,8 @@ def _emit_cuda_wmma_stage_load(
   low_inner: tuple[ScalarType, ir.Expr, set[int]] | None = None,
   round_tf32: bool = False,
 ) -> None:
-  """Emit cooperative loading of one A or B tile into ``sh_name`` stage ``buf_expr``,
-  using 128-bit ``cp.async.cg`` DMA when ``unit_load`` is contiguous."""
+  """Emit cooperative loading of one A or B tile into `sh_name` stage `buf_expr`,
+  using 128-bit `cp.async.cg` DMA when `unit_load` is contiguous."""
   is_half = mma_dtype in ("float16", "bfloat16")
   elem_bytes = 2 if is_half else 4
   if isinstance(swiz_mode, SwizzleSpec):
@@ -1558,8 +1558,8 @@ def _match_lowp_unit_stride_epilogue(
   i_var: ir.Var,
   j_var: ir.Var,
 ) -> tuple[list[ir.Stmt], list[ir.Stmt], list[ir.Stmt], ir.Store] | None:
-  """Match any straight-line ``Assign`` prefix + final non-atomic ``Store`` into
-  a ``float16``/``bfloat16`` buffer with unit stride along ``j_var``."""
+  """Match any straight-line `Assign` prefix + final non-atomic `Store` into
+  a `float16`/`bfloat16` buffer with unit stride along `j_var`."""
   non_cmt = [s for s in epilogue_stmts if not isinstance(s, ir.Comment)]
   if not non_cmt or not isinstance(non_cmt[-1], ir.Store):
     return None
@@ -2573,7 +2573,7 @@ def encode_tcgen05_inst_desc(
   a_major: int = 0,
   b_major: int = 0,
 ) -> int:
-  """Encode a Blackwell SM100a 32-bit ``tcgen05.mma`` instruction descriptor."""
+  """Encode a Blackwell SM100a 32-bit `tcgen05.mma` instruction descriptor."""
   if mma_dtype not in _TCGEN05_DTYPE_CODE:
     raise ValueError(f"Unsupported tcgen05 dtype: {mma_dtype!r}")
   if m <= 0 or m % 16 != 0 or n <= 0 or n % 8 != 0:
@@ -2591,7 +2591,7 @@ def encode_tcgen05_inst_desc(
 
 
 def cuda_modern_mma_mode(allow_modern_mma: bool | None = None) -> str:
-  """Return the active CUDA matrix-unit policy: ``"on"``, ``"off"``, or ``"auto"``."""
+  """Return the active CUDA matrix-unit policy: `"on"`, `"off"`, or `"auto"`."""
   if allow_modern_mma is True:
     return "on"
   if allow_modern_mma is False:
@@ -2609,7 +2609,7 @@ def modern_mma_enabled(allow_modern_mma: bool | None = None) -> bool:
 
 
 def select_modern_mma_kind(profile: TargetProfile | None, mma_dtype: str) -> str | None:
-  """Return ``"tcgen05"`` (SM100a), ``"wgmma"`` (SM90a), or ``None`` for ``profile``."""
+  """Return `"tcgen05"` (SM100a), `"wgmma"` (SM90a), or `None` for `profile`."""
   if profile is None or profile.kind != "cuda":
     return None
   if profile.compute_capability < (9, 0) or not profile.supports_arch_accelerated():
@@ -2636,7 +2636,7 @@ def select_cuda_matrix_unit_backend(
   allow_modern_mma: bool | None = None,
   workload: str = "gemm",
 ) -> str | None:
-  """Unified hardware-parameterized selector returning ``"tcgen05"``, ``"wgmma"``, or ``None``."""
+  """Unified hardware-parameterized selector returning `"tcgen05"`, `"wgmma"`, or `None`."""
   mode = cuda_modern_mma_mode(allow_modern_mma)
   if mode == "off":
     return None
@@ -2976,7 +2976,7 @@ def _emit_modern_mma_header_and_coords(
   defer_tile_coords: bool = False,
 ) -> tuple[list[str], str, str, str]:
   """Shared kernel header, shape dims, Split-K slicing, batch/L2-snake tile coords, and pre-checks
-  for both Hopper SM90a ``wgmma`` and Blackwell SM100a ``tcgen05``."""
+  for both Hopper SM90a `wgmma` and Blackwell SM100a `tcgen05`."""
   lines: list[str] = [prelude]
   params = ["long long parakeet_total", "long long parakeet_csize"]
   params += [f"{em.ctype(v.type)} {v.name}" for v in scalars]
@@ -3329,7 +3329,7 @@ def choose_wgmma_config(
   k_hi: int | None = None,
   allow_dynamic_smem: bool = True,
 ) -> WgmmaConfig | None:
-  """Select a Hopper SM90a :class:`WgmmaConfig` from ``profile`` and shape hints."""
+  """Select a Hopper SM90a `WgmmaConfig` from `profile` and shape hints."""
   if profile is None or profile.kind != "cuda" or profile.compute_capability < (9, 0):
     return None
   if not any(mu.kind == "wgmma" and mma_dtype in mu.input_dtypes for mu in profile.matrix_units):
@@ -3450,7 +3450,7 @@ def emit_wgmma_cuda_kernel(
   warp_specialized: bool = False,
   config: WgmmaConfig | None = None,
 ) -> KernelPlan:
-  """Emit a statically verified Hopper SM90a ``wgmma`` CUDA kernel for ``plan``."""
+  """Emit a statically verified Hopper SM90a `wgmma` CUDA kernel for `plan`."""
   m_hi, n_hi, k_hi = _plan_dim_bounds(plan)
   cfg = config or choose_wgmma_config(profile, mma_dtype=mma_dtype, m_hi=m_hi, n_hi=n_hi, k_hi=k_hi)
   if cfg is None:
@@ -4173,7 +4173,7 @@ def emit_wgmma_cuda_kernel(
 
 @dataclass(frozen=True)
 class Tcgen05Config:
-  """Blackwell SM100a ``tcgen05`` MMA geometry and TMEM accumulator-ring plan."""
+  """Blackwell SM100a `tcgen05` MMA geometry and TMEM accumulator-ring plan."""
 
   bm: int
   bn: int
@@ -4213,7 +4213,7 @@ def choose_tcgen05_config(
   allow_dynamic_smem: bool = True,
   persistent_tiles: bool = False,
 ) -> Tcgen05Config | None:
-  """Select a Blackwell SM100a :class:`Tcgen05Config` via ``choose_tmem_tile_tradeoff``."""
+  """Select a Blackwell SM100a `Tcgen05Config` via `choose_tmem_tile_tradeoff`."""
   if profile is None or profile.kind != "cuda" or profile.tmem_columns <= 0:
     return None
   if not any(mu.kind == "tcgen05" and mma_dtype in mu.input_dtypes for mu in profile.matrix_units):
@@ -4353,16 +4353,16 @@ def emit_tcgen05_cuda_kernel(
   allow_2sm: bool | None = None,
   config: Tcgen05Config | None = None,
 ) -> KernelPlan:
-  """Emit a statically verified Blackwell SM100a ``tcgen05`` + TMEM CUDA kernel.
+  """Emit a statically verified Blackwell SM100a `tcgen05` + TMEM CUDA kernel.
 
   Supports:
-  * Single-CTA (``cta_group=1``) and two-SM cooperative (``cta_group=2``) execution
-    with mandatory verified non-cluster ``cta_group=1`` fallback.
-  * **2-stage TMEM accumulator ping-pong** (#751 Phase 2) when ``persistent_tiles=True``
+  * Single-CTA (`cta_group=1`) and two-SM cooperative (`cta_group=2`) execution
+    with mandatory verified non-cluster `cta_group=1` fallback.
+  * **2-stage TMEM accumulator ping-pong** (#751 Phase 2) when `persistent_tiles=True`
     (or automatically on multi-wave 1-CTA non-Split-K WS-TMA GEMMs when
-    ``persistent_tiles is None``), allocating ``acc_stages = 2`` TMEM accumulator
-    buffers so tile ``i``'s epilogue ``tcgen05.ld`` + activation + store overlaps
-    with tile ``i + 1``'s ``tcgen05.mma`` — with exact 2-slot C++17 simulation parity.
+    `persistent_tiles is None`), allocating `acc_stages = 2` TMEM accumulator
+    buffers so tile `i`'s epilogue `tcgen05.ld` + activation + store overlaps
+    with tile `i + 1`'s `tcgen05.mma` — with exact 2-slot C++17 simulation parity.
   """
   m_hi, n_hi, k_hi = _plan_dim_bounds(plan)
   env_2sm = os.environ.get("PARAKEET_CUDA_TCGEN05_2SM", "").strip().lower() in ("1", "true", "yes", "on")
@@ -5581,7 +5581,7 @@ def _generate_matrix_unit_kernel(
   profile: TargetProfile | None = None,
   warp_specialized: bool = False,
 ) -> KernelPlan:
-  """Generate a statically verified CUDA ``mma.sync`` or Metal ``simdgroup_matrix`` kernel."""
+  """Generate a statically verified CUDA `mma.sync` or Metal `simdgroup_matrix` kernel."""
   is_cuda = target == "cuda"
   is_half_mma = is_cuda and mma_dtype in ("float16", "bfloat16")
   mma_atom = select_mma_atom("wmma" if is_cuda else "simdgroup_matrix", mma_dtype if is_cuda else "float32")
@@ -7209,7 +7209,7 @@ def _generate_shared_tile_kernel(
   profile: TargetProfile | None = None,
   warp_specialized: bool = False,
 ) -> KernelPlan | None:
-  """Generate a statically verified generic SIMT block-tiled contraction kernel for ``plan``."""
+  """Generate a statically verified generic SIMT block-tiled contraction kernel for `plan`."""
   is_cuda = target == "cuda"
   row_fold = plan.row_fold
   if is_cuda and row_fold is None:
@@ -8248,7 +8248,7 @@ def generate_tiled_gpu_kernel(
   persistent_tiles: bool | None = None,
   allow_2sm: bool | None = None,
 ) -> KernelPlan | None:
-  """Generate a statically verified block-tiled GPU kernel (CUDA or Metal) for ``loop.shared_tile``."""
+  """Generate a statically verified block-tiled GPU kernel (CUDA or Metal) for `loop.shared_tile`."""
   plan = loop.shared_tile
   if plan is None:
     return None

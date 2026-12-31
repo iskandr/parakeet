@@ -1,10 +1,10 @@
-"""Compiled linear algebra functions (``np.linalg.*``) in Parakeet's Python subset.
+"""Compiled linear algebra functions (`np.linalg.*`) in Parakeet's Python subset.
 
-Provides self-contained, unboxed ``cholesky``, ``solve``, ``inv``, ``det``,
-``qr``, ``eigh`` (cyclic Jacobi), and ``svd`` (one-sided Hestenes Jacobi)
-that compile directly into native C / multicore loops with zero ``PyObject``
-or external LAPACK dependency, work in both ``float32`` and ``float64``, and
-compose inside ``par.parfor`` / ``par.map`` for batched small matrices (such
+Provides self-contained, unboxed `cholesky`, `solve`, `inv`, `det`,
+`qr`, `eigh` (cyclic Jacobi), and `svd` (one-sided Hestenes Jacobi)
+that compile directly into native C / multicore loops with zero `PyObject`
+or external LAPACK dependency, work in both `float32` and `float64`, and
+compose inside `par.parfor` / `par.map` for batched small matrices (such
 as 3x3 Kabsch protein superposition).
 """
 
@@ -25,7 +25,7 @@ def _as_float_mat(a):
 
 
 def _lu_factor(a):
-  """In-place LU factorization with partial pivoting; returns ``(lu, piv, sign)``."""
+  """In-place LU factorization with partial pivoting; returns `(lu, piv, sign)`."""
   n = a.shape[0]
   if a.shape[1] != n:
     raise ValueError("matrix must be square")
@@ -101,7 +101,7 @@ def _cholesky_2d(a):
 
 @source(np.linalg.cholesky)
 def cholesky(a):
-  """Lower-triangular Cholesky decomposition ``L @ L.T == a`` (2-d or batched 3-d)."""
+  """Lower-triangular Cholesky decomposition `L @ L.T == a` (2-d or batched 3-d)."""
   if a.ndim == 3:
     return _adverbs.map(_cholesky_2d, a)
   return _cholesky_2d(a)
@@ -172,7 +172,7 @@ def _solve_2d(a, b):
 
 @source(np.linalg.solve)
 def solve(a, b):
-  """Solve ``a @ x = b`` for square 2-d or batched 3-d ``a``."""
+  """Solve `a @ x = b` for square 2-d or batched 3-d `a`."""
   if a.ndim == 3:
     return _adverbs.map(_solve_2d, a, b)
   return _solve_2d(a, b)
@@ -256,7 +256,7 @@ def _qr_3d(a, mode="reduced"):
 
 @source(np.linalg.qr)
 def qr(a, mode="reduced"):
-  """Householder QR factorization ``a == Q @ R`` (2-d or batched 3-d)."""
+  """Householder QR factorization `a == Q @ R` (2-d or batched 3-d)."""
   if a.ndim == 3:
     return _qr_3d(a, mode)
   return _qr_2d(a, mode)
@@ -365,7 +365,7 @@ def _eigh_2d(a, UPLO="L"):
 
 @source(np.linalg.eigh)
 def eigh(a, UPLO="L"):
-  """Symmetric eigendecomposition ``a == V @ diag(w) @ V.T`` (2-d or batched 3-d)."""
+  """Symmetric eigendecomposition `a == V @ diag(w) @ V.T` (2-d or batched 3-d)."""
   if a.ndim == 3:
     return _adverbs.map(lambda mat: _eigh_2d(mat, UPLO), a)
   return _eigh_2d(a, UPLO)
@@ -381,7 +381,7 @@ def eigvalsh(a, UPLO="L"):
 
 
 def _svd_tall_inplace(B, full_matrices, compute_uv=True):
-  """One-sided Hestenes Jacobi SVD mutating ``B`` (``m >= n``) in place; returns ``(U, S, Vt)``."""
+  """One-sided Hestenes Jacobi SVD mutating `B` (`m >= n`) in place; returns `(U, S, Vt)`."""
   m, n = B.shape[0], B.shape[1]
   dt = B.dtype
   S = np.empty(n, dtype=dt)
@@ -442,7 +442,7 @@ def _svd_2d(a, full_matrices=True, compute_uv=True):
 
 @source(np.linalg.svd)
 def svd(a, full_matrices=True, compute_uv=True):
-  """Singular value decomposition ``a == U @ diag(S) @ Vt`` (2-d or batched 3-d)."""
+  """Singular value decomposition `a == U @ diag(S) @ Vt` (2-d or batched 3-d)."""
   if a.ndim == 3:
     if compute_uv:
       return _adverbs.map(lambda mat: _svd_2d(mat, full_matrices, True), a)
@@ -468,9 +468,9 @@ def pinv(a, rcond=1e-15):
 
 @source(np.linalg.lstsq)
 def lstsq(a, b, rcond=-1.0):
-  """Minimum-norm least-squares solution to ``a @ x = b`` via SVD.
+  """Minimum-norm least-squares solution to `a @ x = b` via SVD.
 
-  Returns ``(x, residuals, rank, s)`` matching NumPy's tuple contract.
+  Returns `(x, residuals, rank, s)` matching NumPy's tuple contract.
   """
   U, S, Vt = _svd_2d(a, False, True)
   dt = S.dtype
@@ -499,7 +499,7 @@ def lstsq(a, b, rcond=-1.0):
 
 
 def _phi_tril(M):
-  """Lower triangle of square matrix ``M`` with diagonal entries halved."""
+  """Lower triangle of square matrix `M` with diagonal entries halved."""
   n = M.shape[0]
   idx = np.arange(n)
   lower = idx[:, None] > idx[None, :]
@@ -720,7 +720,7 @@ def _svd_2d_jvp(a, full_matrices, compute_uv, da, _df, _dc):
 
 
 def _sym_upper(M):
-  """Symmetric matrix copying upper triangle (including diagonal) of ``M`` to lower triangle."""
+  """Symmetric matrix copying upper triangle (including diagonal) of `M` to lower triangle."""
   n = M.shape[0]
   idx = np.arange(n)
   upper = idx[:, None] <= idx[None, :]
@@ -728,7 +728,7 @@ def _sym_upper(M):
 
 
 def _skew_lower(M):
-  """Skew-symmetric matrix ``tril(M, -1) - tril(M, -1).T``."""
+  """Skew-symmetric matrix `tril(M, -1) - tril(M, -1).T`."""
   n = M.shape[0]
   idx = np.arange(n)
   lower = idx[:, None] > idx[None, :]

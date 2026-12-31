@@ -1,27 +1,27 @@
 """Native C CUDA Driver API fast-dispatch runtime (CUDA Graphs + GPU Scratch Arena + Multi-Tile Split-K).
 
-Loaded dynamically via ``dlopen("libcuda.so.1")`` so no CUDA SDK headers or
-``nvcc`` are required.  During steady-state GPU execution, ``parakeet_entry`` calls
-:c:func:`parakeet_cu_dispatch` directly as ``rt->device``:
+Loaded dynamically via `dlopen("libcuda.so.1")` so no CUDA SDK headers or
+`nvcc` are required.  During steady-state GPU execution, `parakeet_entry` calls
+`parakeet_cu_dispatch` directly as `rt->device`:
 
 1. **Multi-tile WMMA dispatch + lock-free Split-K:** Selects the highest
-   SM-wave-efficiency tile variant (``128x128``, ``128x64``, ``64x128``,
-   ``64x64x32``, ``32x64x32``) at runtime from live ``(batch, M, N, K)`` and
-   ``sm_count``, lowering Split-K up to ``64`` into a persistent scratch
-   workspace + ``parakeet_splitk_reduce_f32`` (zero ``cuMemsetD8Async``, zero L2
+   SM-wave-efficiency tile variant (`128x128`, `128x64`, `64x128`,
+   `64x64x32`, `32x64x32`) at runtime from live `(batch, M, N, K)` and
+   `sm_count`, lowering Split-K up to `64` into a persistent scratch
+   workspace + `parakeet_splitk_reduce_f32` (zero `cuMemsetD8Async`, zero L2
    atomics).
-2. **``PARAKEET_DEV_ONLY`` + learned first-fit GPU scratch arena:** Eliminates host
-   ``posix_memalign``/``free`` for non-escaping temporaries; Step 1 records
+2. **`PARAKEET_DEV_ONLY` + learned first-fit GPU scratch arena:** Eliminates host
+   `posix_memalign`/`free` for non-escaping temporaries; Step 1 records
    slot lifetimes and packs them with 256-byte alignment into one persistent
-   GPU arena, so Step 2+ resolves every intermediate buffer in ``O(1)``.
+   GPU arena, so Step 2+ resolves every intermediate buffer in `O(1)`.
 3. **Explicit segment-based CUDA Graph construction & replay:** Builds linear
-   graphs with ``cuGraphAddKernelNode`` / ``cuGraphAddMemsetNode`` (avoiding
+   graphs with `cuGraphAddKernelNode` / `cuGraphAddMemsetNode` (avoiding
    legacy null-stream capture errors), breaking segments automatically at
-   mid-call host syncs (``-3``/``-4``) and updating only rotating boundary
-   parameters via ``cuGraphExecKernelNodeSetParams`` on Step 3+.
+   mid-call host syncs (`-3`/`-4`) and updating only rotating boundary
+   parameters via `cuGraphExecKernelNodeSetParams` on Step 3+.
 
 Any cold-start (uncompiled kernel), overlapping/aliased buffer set, or
-exception condition transparently falls back to the Python ``CudaDevice``
+exception condition transparently falls back to the Python `CudaDevice`
 callback.
 """
 
@@ -5810,7 +5810,7 @@ class _CBlockOwner(NativeDeviceBuffer):
     *,
     device_type: int = 2,
   ):
-    """Build a standard ``dltensor`` PyCapsule in pure C without CuPy or GIL-bound deleters."""
+    """Build a standard `dltensor` PyCapsule in pure C without CuPy or GIL-bound deleters."""
     if not self._handle:
       return None
     dt_name = "bfloat16" if (dtype.kind == "V" and dtype.name == "bfloat16") else dtype.name
@@ -5885,7 +5885,7 @@ def _load_cublas_lt():
 
 
 class NativeCudaRuntime:
-  """Compiled C CUDA fast-dispatch library bound via ``ctypes``."""
+  """Compiled C CUDA fast-dispatch library bound via `ctypes`."""
 
   def __init__(self, *, init_driver: bool = True) -> None:
     extra_flags = ("-ldl", "-lpthread") if sys.platform.startswith("linux") else ("-lpthread",)
@@ -6263,7 +6263,7 @@ class NativeCudaRuntime:
     cluster_n: int = 1,
     device_id: int | None = None,
   ) -> int:
-    """Return a cached device pointer to the packed ``int32`` Gilbert cluster LUT."""
+    """Return a cached device pointer to the packed `int32` Gilbert cluster LUT."""
     return int(
       self._gilbert_luts.get_device(grid_m, grid_n, cluster_m=cluster_m, cluster_n=cluster_n, device_id=device_id)
     )
@@ -6286,17 +6286,17 @@ class NativeCudaRuntime:
 
   @property
   def has_cluster_launch(self) -> bool:
-    """Return True if ``cuLaunchKernelEx`` (SM90+ cluster launch) is loaded."""
+    """Return True if `cuLaunchKernelEx` (SM90+ cluster launch) is loaded."""
     return bool(self.lib.parakeet_cu_has_cluster_launch())
 
   @property
   def has_tma(self) -> bool:
-    """Return True if ``cuTensorMapEncodeTiled`` (SM90+ TMA) is loaded."""
+    """Return True if `cuTensorMapEncodeTiled` (SM90+ TMA) is loaded."""
     return bool(self.lib.parakeet_cu_has_tma())
 
   @property
   def tensor_map_cache(self):
-    """Host-side bounded LRU cache for 128-byte aligned TMA ``CUtensorMap`` descriptors."""
+    """Host-side bounded LRU cache for 128-byte aligned TMA `CUtensorMap` descriptors."""
     if self._tensor_map_cache is None:
       from .gpu_tma import TensorMapCache
 
@@ -6318,7 +6318,7 @@ class NativeCudaRuntime:
     l2_promotion: int,
     oob_fill: int,
   ) -> int:
-    """Invoke ``cuTensorMapEncodeTiled`` via the native CUDA Driver API binding."""
+    """Invoke `cuTensorMapEncodeTiled` via the native CUDA Driver API binding."""
     r = int(rank)
     gdim_arr = (ctypes.c_uint64 * r)(*(int(x) for x in global_dim))
     if r > 1:
@@ -6345,10 +6345,10 @@ class NativeCudaRuntime:
     )
 
   def restore_driver(self) -> int:
-    """Re-initialize the native CUDA driver table from ``libcuda.so`` after mock overrides.
+    """Re-initialize the native CUDA driver table from `libcuda.so` after mock overrides.
 
-    Calls ``parakeet_cu_init`` and raises :class:`RuntimeError` if missing so driver-reset
-    regressions never fail silently. Returns ``0`` on success or non-zero when no physical
+    Calls `parakeet_cu_init` and raises `RuntimeError` if missing so driver-reset
+    regressions never fail silently. Returns `0` on success or non-zero when no physical
     CUDA driver library is available on the host.
     """
     init_fn = getattr(self.lib, "parakeet_cu_init", None)
@@ -6404,7 +6404,7 @@ class NativeCudaRuntime:
       raise RuntimeError(f"cuEventRecord failed (rc={rc})")
 
   def event_sync(self, event: int) -> bool:
-    """Synchronize on ``event`` if ``cuEventSynchronize`` is loaded; return False if unavailable."""
+    """Synchronize on `event` if `cuEventSynchronize` is loaded; return False if unavailable."""
     rc = int(self.lib.parakeet_cu_event_sync(ctypes.c_void_p(int(event))))
     if rc == 0:
       return True
@@ -6481,7 +6481,7 @@ class NativeCudaRuntime:
     return freed
 
   def mem_info(self) -> tuple[int, int] | None:
-    """Query live ``(free_bytes, total_bytes)`` via ``cuMemGetInfo``, or None."""
+    """Query live `(free_bytes, total_bytes)` via `cuMemGetInfo`, or None."""
     free_b = ctypes.c_uint64(0)
     total_b = ctypes.c_uint64(0)
     if self.lib.parakeet_cu_mem_info(ctypes.byref(free_b), ctypes.byref(total_b)) != 1:
@@ -6489,7 +6489,7 @@ class NativeCudaRuntime:
     return int(free_b.value), int(total_b.value)
 
   def current_context_key(self) -> tuple[str, int] | None:
-    """Return an opaque key identifying the calling thread's active ``CUcontext``."""
+    """Return an opaque key identifying the calling thread's active `CUcontext`."""
     fn = getattr(self.lib, "parakeet_cu_current_ctx", None)
     if fn is None:
       return None
@@ -6510,7 +6510,7 @@ class NativeCudaRuntime:
     }
 
   def load_ptx_module(self, ptx_bytes: bytes, func_names: list[str]) -> tuple[int, dict[str, int]]:
-    """Load a null-terminated PTX/CUBIN image via ``cuModuleLoadDataEx`` and resolve ``CUfunction`` handles."""
+    """Load a null-terminated PTX/CUBIN image via `cuModuleLoadDataEx` and resolve `CUfunction` handles."""
     buf = ctypes.create_string_buffer(ptx_bytes)
     mod = ctypes.c_void_p(0)
     err_buf = ctypes.create_string_buffer(4096)

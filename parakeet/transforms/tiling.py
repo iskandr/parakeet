@@ -1,17 +1,17 @@
 """Tiling and reduction interchange for map-of-reduction operators.
 
-*reduction interchange* (``PermuteReductions``)::
+*reduction interchange* (`PermuteReductions`)::
 
     map i.., j over (.., m):
       reduce k.. over (K..):
         fold(op, x[.., k, j])        # unit stride in j, strided in k
 
 When the inner reduction walks memory with a large stride while the map's last
-index ``j`` has unit stride (``np.sum(X, axis=0)``, ``np.mean(X, axis=0)``),
-interchanging the loops over L1-sized tiles of ``j`` turns every load and
+index `j` has unit stride (`np.sum(X, axis=0)`, `np.mean(X, axis=0)`),
+interchanging the loops over L1-sized tiles of `j` turns every load and
 accumulator update into a contiguous SIMD loop.
 
-*tiling and jamming* (``TiledMap``)::
+*tiling and jamming* (`TiledMap`)::
 
     map i.., j over (.., m):          # any rank >= 2
       straight-line code
@@ -19,10 +19,10 @@ accumulator update into a contiguous SIMD loop.
         fold(...), fold(...)          #   with any number of folds
       straight-line code              # the "epilogue": sqrt, tanh, a store, ...
 
-Evaluated row by row, every row of the result sweeps over all of the ``j``
+Evaluated row by row, every row of the result sweeps over all of the `j`
 operand, which stops fitting in cache long before the arrays are large.
-Cutting ``j`` into cache-sized tiles and jamming a 2x4 block of reductions
-into one multi-fold ``IndexReduce`` keeps the ``j`` tile in cache and reuses
+Cutting `j` into cache-sized tiles and jamming a 2x4 block of reductions
+into one multi-fold `IndexReduce` keeps the `j` tile in cache and reuses
 every loaded value.
 """
 
@@ -83,7 +83,7 @@ STRAIGHT = (ir.Assign, ir.Store, ir.Check, ir.Comment)
 
 @dataclass(frozen=True)
 class FoldMonoidInfo:
-  """Algebraic summary for a single :class:`~parakeet.syntax.ir.Fold` (plus its ``Carry`` tuple)."""
+  """Algebraic summary for a single `Fold` (plus its `Carry` tuple)."""
 
   associative: bool
   commutative: bool
@@ -96,9 +96,9 @@ class FoldMonoidInfo:
 
 
 def _match_canonical_witnessed_arg_combine(f: ir.Fold) -> str | None:
-  """Verify that ``f``'s combiner implements exact leftmost-wins, first-NaN-wins ``argmin``/``argmax``.
+  """Verify that `f`'s combiner implements exact leftmost-wins, first-NaN-wins `argmin`/`argmax`.
 
-  Rejects non-strict ``<=``/``>=`` (rightmost-wins), NaN-ignoring float comparators,
+  Rejects non-strict `<=`/`>=` (rightmost-wins), NaN-ignoring float comparators,
   seeded folds, or custom tie-breaking logic so GPU backends never override user semantics.
   """
   if len(f.carries) != 1 or f.init is not None:
@@ -188,7 +188,7 @@ def _is_monotonic_index_carry(
   red_shape: tuple[Expr, ...] | None,
   red_body: list[ir.Stmt] | None,
 ) -> bool:
-  """True when ``carry_val`` is the strictly increasing source coordinate of the reduction."""
+  """True when `carry_val` is the strictly increasing source coordinate of the reduction."""
   if not red_indices:
     return False
   defs: dict[int, Expr] = {}
@@ -219,7 +219,7 @@ def _is_monotonic_index_carry(
 
 
 def _combine_is_pure_gpu_scalar(f: ir.Fold) -> bool:
-  """True when ``f.combine`` and output expressions are pure scalar IR safe for GPU registers."""
+  """True when `f.combine` and output expressions are pure scalar IR safe for GPU registers."""
   for st in ir.walk_stmts(f.combine):
     if not isinstance(st, (Assign, If, ir.Comment)):
       return False
@@ -237,7 +237,7 @@ def _combine_is_pure_gpu_scalar(f: ir.Fold) -> bool:
 
 
 def _has_safe_primitive_identity(op: str | None, elt) -> bool:
-  """True when primitive ``op`` has a finite, NaN-safe identity representable by ``identity(op, elt)``."""
+  """True when primitive `op` has a finite, NaN-safe identity representable by `identity(op, elt)`."""
   if op is None:
     return False
   ax = lookup_primitive_axiom(op, elt)
@@ -262,7 +262,7 @@ def analyze_fold_monoid(
   red_shape: tuple[Expr, ...] | None = None,
   red_body: list[ir.Stmt] | None = None,
 ) -> FoldMonoidInfo:
-  """Infer associativity, commutativity, and register footprint of ``f`` (including ``Carry`` states)."""
+  """Infer associativity, commutativity, and register footprint of `f` (including `Carry` states)."""
   state_types = [f.a.type, *(cy.a.type for cy in f.carries)]
   if any(isinstance(t, BufType) for t in state_types):
     return FoldMonoidInfo(associative=False, commutative=False, n_state_regs=len(state_types))
@@ -345,7 +345,7 @@ def _emit_fold_combine(
   c_accs: list[Var],
   c_vals: list[Expr],
 ) -> None:
-  """Emit one associative combine step ``(acc, *c_accs) = combine((acc, *c_accs), (val, *c_vals))``."""
+  """Emit one associative combine step `(acc, *c_accs) = combine((acc, *c_accs), (val, *c_vals))`."""
   if info.primitive_op is not None and not f.combine and not f.carries:
     lp.emit(Assign(acc, cast(ops.prim(info.primitive_op, (acc, val), f.a.type), f.a.type)))
     return
@@ -369,7 +369,7 @@ def _emit_fold_combine(
 
 
 def _target_supports_warp_reduce(target) -> bool:
-  """True when ``target`` is a GPU target with 32-lane warps / simdgroups."""
+  """True when `target` is a GPU target with 32-lane warps / simdgroups."""
   if target is None or not getattr(target, "is_gpu", False):
     return False
   return getattr(target, "vector_width", 0) == 32
@@ -383,13 +383,13 @@ def _same_domain(s1: tuple[Expr, ...], s2: tuple[Expr, ...], local_facts: IndexF
 
 
 class Shape:
-  """What :func:`match` found: the map is ``before; reduce; after``."""
+  """What `match` found: the map is `before; reduce; after`."""
 
   __slots__ = ("after", "before", "extent", "reduce")
 
 
 def match(s: ir.Stmt, defs: dict[int, Expr], min_rank: int = 2) -> Shape | None:
-  """Is ``s`` a map whose element is one reduction and straight-line code,
+  """Is `s` a map whose element is one reduction and straight-line code,
   over an index space that does not depend on the element?"""
   if not isinstance(s, IndexMap) or s.ordered or len(s.shape) < min_rank or s.scope.owned:
     return None
@@ -433,7 +433,7 @@ def match(s: ir.Stmt, defs: dict[int, Expr], min_rank: int = 2) -> Shape | None:
 
 
 def linear_stride(e: Expr, v: Var, defs: dict[int, Expr], budget: int = 20) -> Expr | None:
-  """Return the affine coefficient of ``v`` in integer expression ``e``, or ``None``."""
+  """Return the affine coefficient of `v` in integer expression `e`, or `None`."""
   facts = IndexFacts(defs)
   for x in ir.walk_expr(e):
     if isinstance(x, Var):
@@ -447,13 +447,13 @@ def linear_stride(e: Expr, v: Var, defs: dict[int, Expr], budget: int = 20) -> E
 
 
 def is_const(e: Expr | None, val: int) -> bool:
-  """True if ``e`` is a constant equal to ``val``."""
+  """True if `e` is a constant equal to `val`."""
   return isinstance(e, Const) and e.value == val
 
 
 def should_interchange(s: IndexMap, m: Shape, defs: dict[int, Expr]) -> bool:
   """True when the reduction is associative+commutative and walks memory
-  strided along its own inner index while ``s.index[-1]`` has unit stride."""
+  strided along its own inner index while `s.index[-1]` has unit stride."""
   red = m.reduce
   if red.scope.owned:
     return False
@@ -483,9 +483,9 @@ def should_interchange(s: IndexMap, m: Shape, defs: dict[int, Expr]) -> bool:
         outer_dep_uids.add(t.var.uid)
       if t_uids & j_dep_uids:
         j_dep_uids.add(t.var.uid)
-  # For a 1-D output reduction (no outer map axes), any load invariant to ``map_inner``
-  # (``map_stride == 0``) is a 1-D broadcast vector that LICM hoists out of the inner
-  # ``j`` SIMD tile, whereas strided ``map_stride == 1`` loads stream the entire 2-D+ array.
+  # For a 1-D output reduction (no outer map axes), any load invariant to `map_inner`
+  # (`map_stride == 0`) is a 1-D broadcast vector that LICM hoists out of the inner
+  # `j` SIMD tile, whereas strided `map_stride == 1` loads stream the entire 2-D+ array.
   allow_bcast_red_load = len(s.shape) == 1
   scan_exprs = [*(e for t in ir.walk_stmts(red.body) for e in ir.stmt_exprs(t)), *(f.value for f in red.folds)]
   unit_map_strided_keys: set[tuple[int, str]] = set()
@@ -518,7 +518,7 @@ def should_interchange(s: IndexMap, m: Shape, defs: dict[int, Expr]) -> bool:
 def interchanged(
   s: IndexMap, m: Shape, defs: dict[int, Expr], owner: Scope, tile_width_val: int = INTERCHANGE_TILE
 ) -> list:
-  """Swap ``m.reduce`` outside an L1-cached strip of ``s.index[-1]`` so the
+  """Swap `m.reduce` outside an L1-cached strip of `s.index[-1]` so the
   innermost loop walks both the input and the tile accumulator with stride 1."""
   out: list = []
   lp = Loops(out, defs, owner)
@@ -560,8 +560,8 @@ def interchanged(
     acc_bufs: list[Var],
     init_only: bool,
   ) -> None:
-    """Evaluate the reduction body at ``(row_coords, j0 + t, k_coords)`` and
-    either initialize or fold into ``acc_bufs``."""
+    """Evaluate the reduction body at `(row_coords, j0 + t, k_coords)` and
+    either initialize or fold into `acc_bufs`."""
     j = iadd(j0, t)
     subst = {v.uid: e for v, e in zip(s.index, (*row_coords, j))}
     subst.update({v.uid: e for v, e in zip(red.index, k_coords)})
@@ -581,7 +581,7 @@ def interchanged(
         step_lp.emit(Store(buf, pos, cast(merged, f.a.type.strong)))
 
   def emit_tile(inner: Loops, row_coords: tuple[Expr, ...], j0: Expr, tile_len: Expr, base: Expr, acc_bufs: list[Var]):
-    """Compute one ``tile_len``-wide strip of columns for ``row_coords``."""
+    """Compute one `tile_len`-wide strip of columns for `row_coords`."""
     # 1. Initialize tile accumulators
     init_body: list = []
     t_init = Var("t", I)
@@ -689,8 +689,8 @@ def interchanged(
         t_base = strip_lp.tmp(iadd(p_base, j0), "tbase")
         init_body: list = []
         t_init = Var("t", I)
-        # Always seed each non-empty partition from its first element ``k_start`` so
-        # non-identity user ``init`` values (e.g. ``initial=10.0``) are applied once
+        # Always seed each non-empty partition from its first element `k_start` so
+        # non-identity user `init` values (e.g. `initial=10.0`) are applied once
         # during the final merge rather than once per partition.
         k0_coords = (k_start,) if len(extent) == 1 else strip_lp.unravel(k_start, extent)
         emit_tile_step(strip_lp.sub(init_body), (), j0, t_init, k0_coords, t_base, part_bufs, True)
@@ -710,7 +710,7 @@ def interchanged(
 
     dst_lp.parallel(total_k, run_k_chunk, kind="reduce", nchunks=nchunks_k, loc=s.loc, heavy=True, work=ncols)
 
-    # Merge the ``nchunks_k`` partition strips (applying ``f.init`` once if seeded)
+    # Merge the `nchunks_k` partition strips (applying `f.init` once if seeded)
     # and execute the original epilogue. Emitting the merge as a single-chunk
     # ParLoop keeps it at full -O3 -march=native (and deduplicated across
     # layers/shapes via canonical worker caching) while leaving the host entry
@@ -809,7 +809,7 @@ def interchanged(
 def interchange_block(
   block: list, defs: dict[int, Expr], owner: Scope, metal_f64_only: bool = False, tile_width_val: int = INTERCHANGE_TILE
 ) -> list:
-  """Rewrite eligible strided map-of-reduction statements throughout ``block``."""
+  """Rewrite eligible strided map-of-reduction statements throughout `block`."""
   out: list = []
   for s in block:
     if isinstance(s, If):
@@ -838,12 +838,12 @@ def should_split_gpu_reduce(
   target,
   facts: IndexFacts | None = None,
 ) -> bool:
-  """True when an ``IndexMap`` wrapping an associative ``IndexReduce`` is a
+  """True when an `IndexMap` wrapping an associative `IndexReduce` is a
   non-contraction axis reduction on GPU that benefits from 2D Split-K
   parallelism when its outer grid is smaller than the GPU's compute capacity
-  (e.g. backward bias/LayerNorm reductions ``sum(x, axis=(0, 1))``, bitwise
-  reductions, ``argmin``/``argmax``, ``online_lse``, Welford, or custom
-  associative ``Fold``+``Carry`` monoids)."""
+  (e.g. backward bias/LayerNorm reductions `sum(x, axis=(0, 1))`, bitwise
+  reductions, `argmin`/`argmax`, `online_lse`, Welford, or custom
+  associative `Fold`+`Carry` monoids)."""
   red = m.reduce
   if s.ordered or not s.parallel or s.scope.owned or red.scope.owned:
     return False
@@ -888,7 +888,7 @@ def _match_atomic_add_after(
   block_allocs: dict[int, Alloc],
   store_counts: dict[int, int],
 ) -> list[tuple[ir.Store, list[ir.Stmt]]] | None:
-  """Check if ``m.after`` simply stores each float32 ``add`` fold result directly
+  """Check if `m.after` simply stores each float32 `add` fold result directly
   to a freshly allocated same-block buffer (eligible for single-pass CUDA atomicAdd)."""
   if not all(
     f.op == "add"
@@ -951,11 +951,11 @@ def split_gpu_reduce(
   temporary partial buffers and 1 kernel launch instead of 2).  Otherwise emits
   a general 2-pass Split-K reduction:
 
-  * Pass 1: parallel ``IndexMap`` over ``(split, *out_shape)`` (with
-    ``out_shape[-1]`` fastest for 100% warp-coalesced HBM reads), reducing
-    balanced slices ``[p*R/split, (p+1)*R/split)`` into ``partials``.
-  * Pass 2: parallel ``IndexMap`` over ``out_shape`` combining ``split``
-    partials and running ``m.after``.
+  * Pass 1: parallel `IndexMap` over `(split, *out_shape)` (with
+    `out_shape[-1]` fastest for 100% warp-coalesced HBM reads), reducing
+    balanced slices `[p*R/split, (p+1)*R/split)` into `partials`.
+  * Pass 2: parallel `IndexMap` over `out_shape` combining `split`
+    partials and running `m.after`.
   """
   out: list = []
   lp = Loops(out, defs, owner)
@@ -1200,7 +1200,7 @@ def split_gpu_reduce_block(
   store_counts: dict[int, int] | None = None,
   facts: IndexFacts | None = None,
 ) -> list:
-  """Apply :func:`split_gpu_reduce` across eligible axis reductions in ``block``."""
+  """Apply `split_gpu_reduce` across eligible axis reductions in `block`."""
   block_allocs: dict[int, Alloc] = {}
   out: list = []
   for s in block:
@@ -1231,8 +1231,8 @@ ROW_STREAM_STRIPS = 64
 
 
 class _ReplaceBufAtIndex(Cloner):
-  """Clone IR statements/expressions, replacing every ``Load(buf, idx)`` for any
-  ``buf.uid in repls`` whose pre-substitution index matches ``target_key``."""
+  """Clone IR statements/expressions, replacing every `Load(buf, idx)` for any
+  `buf.uid in repls` whose pre-substitution index matches `target_key`."""
 
   def __init__(self, subst: dict[int, Expr], repls: dict[int, Var], target_key, facts: IndexFacts):
     super().__init__(subst)
@@ -1278,7 +1278,7 @@ def _row_stream_fold_identity(fold: ir.Fold, body: list) -> Expr | None:
 
 
 def _emit_rs_fold_combine(fold: ir.Fold, acc_expr: Expr, val_expr: Expr) -> tuple[list[Stmt], Expr]:
-  """Instantiate ``fold``'s binary combiner on ``(acc_expr, val_expr)``."""
+  """Instantiate `fold`'s binary combiner on `(acc_expr, val_expr)`."""
   if fold.combine or fold.combined is not None:
     cl = Cloner({fold.a.uid: acc_expr, fold.b.uid: val_expr})
     stmts = cl.block(list(fold.combine))
@@ -1289,7 +1289,7 @@ def _emit_rs_fold_combine(fold: ir.Fold, acc_expr: Expr, val_expr: Expr) -> tupl
 
 
 def _clone_merge_fold(fold: ir.Fold, val_expr: Expr, result_var: Var, init_expr: Expr) -> ir.Fold:
-  """Clone ``fold`` for the post-strip merge reduction over chunk partials."""
+  """Clone `fold` for the post-strip merge reduction over chunk partials."""
   na = Var(fold.a.name.rsplit("_", 1)[0], fold.a.type)
   nb = Var(fold.b.name.rsplit("_", 1)[0], fold.b.type)
   cl = Cloner({fold.a.uid: na, fold.b.uid: nb})
@@ -1301,7 +1301,7 @@ def _clone_merge_fold(fold: ir.Fold, val_expr: Expr, result_var: Var, init_expr:
 def _split_col_reduce_map(
   s: IndexMap,
 ) -> tuple[list[Stmt], IndexReduce, list[Stmt]] | None:
-  """Split a 1-D ``IndexMap`` into ``(before, unique_reduce, after)`` if it contains exactly one top-level ``IndexReduce``."""
+  """Split a 1-D `IndexMap` into `(before, unique_reduce, after)` if it contains exactly one top-level `IndexReduce`."""
   if len(s.shape) != 1 or s.ordered or s.scope.owned:
     return None
   body = [
@@ -1323,14 +1323,14 @@ def _fuse_row_streaming_block(
   facts: IndexFacts,
   target,
 ) -> tuple[list[Stmt], bool]:
-  """Fuse a 1-D row producer ``IndexMap(N)`` with downstream associative scalar
-  ``IndexReduce(N)`` and column ``IndexMap(D)(IndexReduce(N))`` consumers that share
-  an input matrix (e.g. ``X @ w -> elem -> X.T @ diff + sum(diff)``) into a single
-  L1-streaming chunked pass over ``0..N`` (guarded by ``D <= ROW_STREAM_MAX_D``)."""
+  """Fuse a 1-D row producer `IndexMap(N)` with downstream associative scalar
+  `IndexReduce(N)` and column `IndexMap(D)(IndexReduce(N))` consumers that share
+  an input matrix (e.g. `X @ w -> elem -> X.T @ diff + sum(diff)`) into a single
+  L1-streaming chunked pass over `0..N` (guarded by `D <= ROW_STREAM_MAX_D`)."""
   from .fusion import _is_row_major_store, count_reads_in, match_single_output_map
 
   any_changed = False
-  # First descend into nested blocks (e.g. training loops like ``for _ in range(n_steps)``).
+  # First descend into nested blocks (e.g. training loops like `for _ in range(n_steps)`).
   for st in block:
     if isinstance(st, If):
       st.then[:], c1 = _fuse_row_streaming_block(st.then, owner, binfo, facts.fork(), target)
@@ -1884,7 +1884,7 @@ MAX_CPU_COL_TILE = 256
 
 
 def tile_size(lp: Loops, length: Expr, itemsize: int, tile_bytes: int, max_cols: int | None = None) -> Expr:
-  """How many ``j`` rows of ``length`` elements make one tile."""
+  """How many `j` rows of `length` elements make one tile."""
   budget = max(tile_bytes // max(itemsize, 1), 1)
   rows = idiv(Const(budget, I), imax(length, 1))
   if max_cols is not None:
@@ -1899,7 +1899,7 @@ def tile_size(lp: Loops, length: Expr, itemsize: int, tile_bytes: int, max_cols:
 
 
 def _stage_load_index(st: ir.TileStage) -> Expr | None:
-  """Return the global ``Load.index`` if ``st`` is a single pure float32 Load."""
+  """Return the global `Load.index` if `st` is a single pure float32 Load."""
   if len(st.index) != 2 or st.buf.type.elt.name != "float32":
     return None
   local_defs: dict[int, Expr] = {}
@@ -1930,15 +1930,15 @@ def extract_shared_tile_plan(
   facts: IndexFacts | None = None,
   target=None,
 ) -> ir.SharedTilePlan | None:
-  """Analyze a map-of-reduction ``(s, m)`` and extract a general
-  :class:`~parakeet.syntax.ir.SharedTilePlan` for GPU ``__shared__`` /
-  ``threadgroup`` block tiling.
+  """Analyze a map-of-reduction `(s, m)` and extract a general
+  `SharedTilePlan` for GPU `__shared__` /
+  `threadgroup` block tiling.
 
   Automatically discovers every maximal pure sub-expression in the inner
-  reduction that loads from memory along ``(batch..., row, k)``,
-  ``(batch..., col, k)``, or ``(k,)`` — including fused prologues like
-  ``sin(a) @ cos(b)``, ``allpairs``, multi-input contractions, and batched 3D+
-  matmul — and lifts each into a :class:`~parakeet.syntax.ir.TileStage`.
+  reduction that loads from memory along `(batch..., row, k)`,
+  `(batch..., col, k)`, or `(k,)` — including fused prologues like
+  `sin(a) @ cos(b)`, `allpairs`, multi-input contractions, and batched 3D+
+  matmul — and lifts each into a `TileStage`.
   """
   red = m.reduce
   if not s.parallel or len(shape) < 2 or len(extent) != 1:
@@ -1959,7 +1959,7 @@ def extract_shared_tile_plan(
   mask_cache: dict[int, tuple[bool, bool, bool, bool, bool]] = {}
 
   def expr_mask(e: Expr) -> tuple[bool, bool, bool, bool, bool]:
-    """Return ``(uses_i, uses_j, uses_k, has_load, is_pure)``."""
+    """Return `(uses_i, uses_j, uses_k, has_load, is_pure)`."""
     if isinstance(e, Var):
       uid = e.uid
       if uid == i_uid:
@@ -2187,7 +2187,7 @@ def extract_shared_tile_plan(
 
 
 def _has_unit_k_load(stmts: list[ir.Stmt], extra_exprs: list[Expr], k_uid: int, local_defs: dict[int, Expr]) -> bool:
-  """True when at least one global Load in ``stmts`` / ``extra_exprs`` has unit stride along ``k_uid``."""
+  """True when at least one global Load in `stmts` / `extra_exprs` has unit stride along `k_uid`."""
 
   def _has_unit_k(e: Expr, depth: int = 10) -> bool:
     if depth <= 0:
@@ -2224,8 +2224,8 @@ def _has_unit_k_load(stmts: list[ir.Stmt], extra_exprs: list[Expr], k_uid: int, 
 def _has_strided_k_unit_outer_load(
   stmts: list[ir.Stmt], extra_exprs: list[Expr], k_uid: int, outer_uid: int, local_defs: dict[int, Expr]
 ) -> bool:
-  """True when a global Load has unit stride along ``outer_uid`` and non-unit
-  stride along ``k_uid`` (e.g. column reduction ``C[k * N + j]`` along ``k``),
+  """True when a global Load has unit stride along `outer_uid` and non-unit
+  stride along `k_uid` (e.g. column reduction `C[k * N + j]` along `k`),
   where 1-warp-per-row would suffer stride-N uncoalesced memory transactions."""
 
   def _has_unit_var(e: Expr, target_uid: int, depth: int = 10) -> bool:
@@ -2515,11 +2515,11 @@ def tile_projected_reductions(fn: ir.Function, options, ctx=None) -> None:
 def extract_warp_row_pipeline_plan(
   s: IndexMap, defs: dict[int, Expr], target, facts: IndexFacts | None = None
 ) -> ir.WarpRowReducePlan | None:
-  """Return a GPU 1-warp/simdgroup-per-row coalesced plan when ``s`` is a
-  non-contraction ``IndexMap`` containing 1+ sequential contiguous
-  ``IndexReduce`` stages over the same inner domain (1-D or flattened multi-axis
-  such as GroupNorm over ``(C//G, H, W)`` or 2-D LayerNorm) plus an optional
-  trailing ``IndexMap`` epilogue over that domain."""
+  """Return a GPU 1-warp/simdgroup-per-row coalesced plan when `s` is a
+  non-contraction `IndexMap` containing 1+ sequential contiguous
+  `IndexReduce` stages over the same inner domain (1-D or flattened multi-axis
+  such as GroupNorm over `(C//G, H, W)` or 2-D LayerNorm) plus an optional
+  trailing `IndexMap` epilogue over that domain."""
   from .analysis import IndexFacts
 
   if not _target_supports_warp_reduce(target):
@@ -2668,19 +2668,19 @@ def extract_warp_row_pipeline_plan(
 
 
 def extract_warp_reduce_plan(s: IndexMap, m: Shape, target) -> ir.WarpRowReducePlan | None:
-  """Return a CUDA 1-warp-per-row coalesced reduction plan when ``s`` is a
-  non-contraction GPU ``IndexMap`` wrapping a 1-D contiguous associative
-  ``IndexReduce`` (e.g. LayerNorm ``mu``/``var``/``g_mean``+``gx_mean``,
-  softmax ``max``/``sum``, or FlashAttention ``D_i``)."""
+  """Return a CUDA 1-warp-per-row coalesced reduction plan when `s` is a
+  non-contraction GPU `IndexMap` wrapping a 1-D contiguous associative
+  `IndexReduce` (e.g. LayerNorm `mu`/`var`/`g_mean`+`gx_mean`,
+  softmax `max`/`sum`, or FlashAttention `D_i`)."""
   return extract_warp_row_pipeline_plan(s, {}, target)
 
 
 def _choose_cpu_tile_axes(s: IndexMap, m: Shape) -> tuple[int, int]:
-  """Choose the two outer axes ``(m_ax, n_ax)`` for CPU cache + register tiling.
+  """Choose the two outer axes `(m_ax, n_ax)` for CPU cache + register tiling.
 
-  For rank-2 maps this is always ``(0, 1)``. For higher-rank contractions where a
-  batch axis is not leading (e.g. ``einsum("bpi,poi->bpo", patches, w)`` where ``p``
-  appears in both operands while ``b`` and ``o`` each index only one operand), picking
+  For rank-2 maps this is always `(0, 1)`. For higher-rank contractions where a
+  batch axis is not leading (e.g. `einsum("bpi,poi->bpo", patches, w)` where `p`
+  appears in both operands while `b` and `o` each index only one operand), picking
   the two single-operand axes gives true outer-product register reuse across the jammed
   micro-tile instead of jamming a batch axis with zero reuse.
   """
@@ -2740,10 +2740,10 @@ def _choose_cpu_tile_axes(s: IndexMap, m: Shape) -> tuple[int, int]:
 
 
 def _has_2d_contraction_reuse(s: IndexMap, m: Shape, m_ax: int = -2, n_ax: int = -1) -> bool:
-  """True iff ``m.reduce`` has at least one ``Load`` depending on ``s.index[m_ax]`` without
-  ``s.index[n_ax]``, or ``s.index[n_ax]`` without ``s.index[m_ax]`` (classic 2-D matrix / pairwise
-  data reuse). Pure row reductions over a ``(B, T, C)`` tensor (e.g. LayerNorm / RMSNorm /
-  Softmax) access ``x[b, t, c]`` depending on both ``b`` and ``t``, so 32x32 CPU cache-tiling
+  """True iff `m.reduce` has at least one `Load` depending on `s.index[m_ax]` without
+  `s.index[n_ax]`, or `s.index[n_ax]` without `s.index[m_ax]` (classic 2-D matrix / pairwise
+  data reuse). Pure row reductions over a `(B, T, C)` tensor (e.g. LayerNorm / RMSNorm /
+  Softmax) access `x[b, t, c]` depending on both `b` and `t`, so 32x32 CPU cache-tiling
   adds overhead with zero spatial reuse."""
   if len(s.index) < 2:
     return False
@@ -2783,10 +2783,10 @@ def tiled(
   facts: IndexFacts | None = None,
   in_parallel: bool = False,
 ) -> list:
-  """Rewrite a matmul-shaped ``IndexMap`` into nested :class:`IndexTile`
-  operators: an outer L2 ``level="cache"`` tile over rows and columns wrapping
-  an inner ``level="register"`` micro-tile (``UNROLL_I x UNROLL_J``), with an
-  optional :class:`~parakeet.syntax.ir.SharedTilePlan` for GPU shared-memory
+  """Rewrite a matmul-shaped `IndexMap` into nested `IndexTile`
+  operators: an outer L2 `level="cache"` tile over rows and columns wrapping
+  an inner `level="register"` micro-tile (`UNROLL_I x UNROLL_J`), with an
+  optional `SharedTilePlan` for GPU shared-memory
   block tiling."""
   out: list = []
   lp = Loops(out, defs, owner)
@@ -2958,9 +2958,9 @@ def split_dense_epilogue(s, m, defs, owner, tile_bytes, target, facts, allocatio
       value = stage_defs[value.uid]
     if not isinstance(value, Load):
       return None
-  # If m.after adds a 1D column bias ``bias[j]`` to ``fold.result`` before a further
-  # nonlinear epilogue (e.g. ``tanh(A @ B + b)``), keep ``fold.result + bias[j]`` inside
-  # ``pure`` so cuBLASLt fuses the bias epilogue for free and ``post`` becomes a flat
+  # If m.after adds a 1D column bias `bias[j]` to `fold.result` before a further
+  # nonlinear epilogue (e.g. `tanh(A @ B + b)`), keep `fold.result + bias[j]` inside
+  # `pure` so cuBLASLt fuses the bias epilogue for free and `post` becomes a flat
   # 1-input elementwise map with zero index divmod and zero bias reload.
   col_var = s.index[-1]
   col_uid = col_var.uid
@@ -2984,8 +2984,8 @@ def split_dense_epilogue(s, m, defs, owner, tile_bytes, target, facts, allocatio
     return cur
 
   def _is_flat_mod_col(expr: Expr) -> bool:
-    """Recognize ``flat - floordiv(flat, N) * N`` or ``mod(flat, N)`` where ``N == s.shape[-1]``
-    and ``flat == (...) * N + col_var``, which algebraically equals ``col_var``."""
+    """Recognize `flat - floordiv(flat, N) * N` or `mod(flat, N)` where `N == s.shape[-1]`
+    and `flat == (...) * N + col_var`, which algebraically equals `col_var`."""
     e = _unwrap_def(expr)
     while isinstance(e, ir.Prim) and e.op == "add" and len(e.args) == 2:
       if isinstance(e.args[0], Const) and e.args[0].value == 0:
@@ -3054,7 +3054,7 @@ def split_dense_epilogue(s, m, defs, owner, tile_bytes, target, facts, allocatio
           return None
     return cur if saw_col else None
 
-  # Track trivial copy aliases of fold.result (e.g. ``v = fold.result``) in m.after
+  # Track trivial copy aliases of fold.result (e.g. `v = fold.result`) in m.after
   fold_aliases: set[int] = {fold.result.uid}
   for t in m.after:
     if isinstance(t, Assign) and isinstance(t.value, Var) and t.value.uid in fold_aliases:
@@ -3083,7 +3083,7 @@ def split_dense_epilogue(s, m, defs, owner, tile_bytes, target, facts, allocatio
               bias_add_node = x
               bias_load_clean = bl
 
-  # Only fold bias into ``pure`` if fold.result (via aliases) appears solely in that add
+  # Only fold bias into `pure` if fold.result (via aliases) appears solely in that add
   # and there is still a non-trivial operation after the add.
   if fold_real_uses != 1 or bias_add_node is None or bias_load_clean is None or stores[0].value is bias_add_node:
     bias_add_node = None
@@ -3194,7 +3194,7 @@ def _replace_buf_index_linear(
   facts: IndexFacts,
   inner_var: Var,
 ) -> Expr:
-  """Rewrite loads of ``buf_uid[old_base + inner_var]`` to ``new_buf[new_base + inner_var]``."""
+  """Rewrite loads of `buf_uid[old_base + inner_var]` to `new_buf[new_base + inner_var]`."""
   if isinstance(e, ir.Load):
     if e.buf.uid == buf_uid and facts.same_expr(e.index, iadd(old_base, inner_var)):
       return ir.Load(new_buf, iadd(new_base, inner_var))
@@ -3216,13 +3216,13 @@ def _try_gpu_split_slice_accum_map(
   target,
   facts: IndexFacts | None,
 ) -> list[ir.Stmt] | None:
-  """Split a small-domain GPU ``IndexMap(M)`` (``1 <= M <= 256``) whose body runs a
-  ``ForRange(i, lo, hi, 1)`` accumulating pure sums into per-chunk scalar(s) and
-  zero-initialized per-chunk slice buffer(s) (e.g. chunked ``par.parfor`` reductions
-  like ``logreg_train_fused_par``).
+  """Split a small-domain GPU `IndexMap(M)` (`1 <= M <= 256`) whose body runs a
+  `ForRange(i, lo, hi, 1)` accumulating pure sums into per-chunk scalar(s) and
+  zero-initialized per-chunk slice buffer(s) (e.g. chunked `par.parfor` reductions
+  like `logreg_train_fused_par`).
 
-  Splits ``[lo, hi)`` across ``S`` sub-chunks (bounded by a 16 MB scratch cap),
-  increasing GPU parallelism from ``M`` threads (e.g. 64) to ``M * S`` threads
+  Splits `[lo, hi)` across `S` sub-chunks (bounded by a 16 MB scratch cap),
+  increasing GPU parallelism from `M` threads (e.g. 64) to `M * S` threads
   (e.g. 4,096) with deterministic reduction and zero atomics."""
   if target is None or not getattr(target, "is_gpu", False):
     return None
@@ -3696,12 +3696,12 @@ def _invert_injective_scatter(
   fresh_zero_bufs: set[int],
   owner: Scope,
 ) -> IndexMap | None:
-  """Invert an ``IndexScatter`` whose ``target`` is a provably injective mixed-radix
-  affine function of a subset of its iteration axes into a parallel ``IndexMap``
-  (wrapping an ``IndexReduce`` over the remaining axes when non-empty).
+  """Invert an `IndexScatter` whose `target` is a provably injective mixed-radix
+  affine function of a subset of its iteration axes into a parallel `IndexMap`
+  (wrapping an `IndexReduce` over the remaining axes when non-empty).
 
   Works uniformly for all built-in associative/commutative scatter ops and arbitrary
-  user-defined ``Fold`` combiners (properties verified via ``analyze_combiner_ir``).
+  user-defined `Fold` combiners (properties verified via `analyze_combiner_ir`).
   """
   from .lowering import identity
 
@@ -4108,7 +4108,7 @@ def _invert_injective_scatters_block(
 
 
 def invert_injective_scatters(fn: ir.Function, options, ctx=None) -> None:
-  """Invert injective affine ``IndexScatter`` statements into ``IndexMap`` (+ ``IndexReduce``)."""
+  """Invert injective affine `IndexScatter` statements into `IndexMap` (+ `IndexReduce`)."""
   if not options.fusion and not options.tiling:
     return
   facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
@@ -4120,7 +4120,7 @@ def invert_injective_scatters(fn: ir.Function, options, ctx=None) -> None:
 
 
 def tiling(fn: ir.Function, options, ctx=None) -> None:
-  """TiledMap: tile and jam every matmul-shaped map of ``fn``."""
+  """TiledMap: tile and jam every matmul-shaped map of `fn`."""
   if options.tiling:
     invert_injective_scatters(fn, options, ctx=ctx)
     before = tuple(id(s) for s in ir.walk_stmts(fn.body)) if ctx is not None else ()

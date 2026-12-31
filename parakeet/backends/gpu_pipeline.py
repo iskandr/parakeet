@@ -1,21 +1,21 @@
 """Unified multi-stage circular-buffer GPU software-pipelining code generator.
 
-Provides :class:`RingBufferPlan` and composable prologue / prefetch /
-wait-and-advance emitters supporting arbitrary ``S_in >= 2`` stage depth
+Provides `RingBufferPlan` and composable prologue / prefetch /
+wait-and-advance emitters supporting arbitrary `S_in >= 2` stage depth
 parameterized by target synchronization mechanism:
 
-* ``"cp_async_group"`` (SM80/SM86/SM89): ``cp.async.commit_group`` +
-  ``cp.async.wait_group (S_in - 2)`` (preserving ``parakeet_cp_async_wait()``
-  for ``S_in == 2``, ``parakeet_cp_async_wait_1()`` for ``S_in == 3``, and
-  ``parakeet_cp_async_wait_n<S_in - 2>()`` for ``S_in >= 4``).
-* ``"mbarrier"`` (SM90/SM100 scaffolding): per-stage shared-memory phase
-  barriers initialized to ``threads`` with ``cp.async.mbarrier.arrive`` and
-  parity-flipping ``mbarrier.try_wait.parity`` (cleanly falling back to
-  synchronous simulator semantics under ``PARAKEET_CUDA_SIMULATE=1``).
-* ``"bar_sync"`` (SM70/SM75/Metal/fallback): single-stage synchronous loop.
+* `"cp_async_group"` (SM80/SM86/SM89): `cp.async.commit_group` +
+  `cp.async.wait_group (S_in - 2)` (preserving `parakeet_cp_async_wait()`
+  for `S_in == 2`, `parakeet_cp_async_wait_1()` for `S_in == 3`, and
+  `parakeet_cp_async_wait_n<S_in - 2>()` for `S_in >= 4`).
+* `"mbarrier"` (SM90/SM100 scaffolding): per-stage shared-memory phase
+  barriers initialized to `threads` with `cp.async.mbarrier.arrive` and
+  parity-flipping `mbarrier.try_wait.parity` (cleanly falling back to
+  synchronous simulator semantics under `PARAKEET_CUDA_SIMULATE=1`).
+* `"bar_sync"` (SM70/SM75/Metal/fallback): single-stage synchronous loop.
 
 Shared uniformly by CUDA Tensor Core MMA kernels, arbitrary user-defined SIMT
-``SharedTilePlan`` contractions, and online-LSE / Cut Cross-Entropy kernels.
+`SharedTilePlan` contractions, and online-LSE / Cut Cross-Entropy kernels.
 """
 
 from __future__ import annotations
@@ -61,7 +61,7 @@ def mbarrier_smem_bytes(
   acc_stages: int = 1,
   uses_tmem: bool = False,
 ) -> int:
-  """Return 16-byte-aligned SMEM metadata bytes required for ``mbarrier`` arrays."""
+  """Return 16-byte-aligned SMEM metadata bytes required for `mbarrier` arrays."""
   s_in = max(1, int(in_stages))
   n_mbars = (2 * s_in) if warp_specialized else s_in
   if warp_specialized and uses_tmem:
@@ -71,7 +71,7 @@ def mbarrier_smem_bytes(
 
 
 def emit_cp_async_wait_call(wait_n: int) -> str:
-  """Return the CUDA helper invocation for ``cp.async.wait_group <wait_n>``."""
+  """Return the CUDA helper invocation for `cp.async.wait_group <wait_n>`."""
   n = max(0, int(wait_n))
   if n == 0:
     return "parakeet_cp_async_wait();"
@@ -81,7 +81,7 @@ def emit_cp_async_wait_call(wait_n: int) -> str:
 
 
 def emit_ring_buffer_decls(plan: RingBufferPlan, lines: list[str], pad: str = "  ") -> None:
-  """Emit shared-memory barrier declarations required by ``plan`` (no-op unless ``mbarrier``)."""
+  """Emit shared-memory barrier declarations required by `plan` (no-op unless `mbarrier`)."""
   if plan.is_pipelined and plan.barrier_kind == "mbarrier":
     lines.append(f"{pad}__shared__ unsigned long long parakeet_mbar[{plan.in_stages}];")
 
@@ -92,12 +92,12 @@ def emit_ring_buffer_prologue(
   lines: list[str],
   pad: str = "    ",
 ) -> None:
-  """Emit the circular-buffer prologue priming stages ``0 .. S_in - 2`` and
-  waiting until stage ``0`` is ready for consumption.
+  """Emit the circular-buffer prologue priming stages `0 .. S_in - 2` and
+  waiting until stage `0` is ready for consumption.
 
-  Safe for short reduction extents (``K < S_in * BK``): stages past ``k_end``
+  Safe for short reduction extents (`K < S_in * BK`): stages past `k_end`
   skip memory loads while maintaining the exact commit/arrival count so
-  ``wait_group (S_in - 2)`` and ``mbarrier`` parity invariants hold uniformly.
+  `wait_group (S_in - 2)` and `mbarrier` parity invariants hold uniformly.
   """
   s_in = plan.in_stages
   bk = plan.bk
@@ -161,7 +161,7 @@ def emit_ring_buffer_prefetch(
   lines: list[str],
   pad: str = "      ",
 ) -> None:
-  """Emit the in-loop asynchronous prefetch of tile ``k0 + (S_in - 1) * BK``
+  """Emit the in-loop asynchronous prefetch of tile `k0 + (S_in - 1) * BK`
   into the circular-buffer slot freed at the previous barrier."""
   s_in = plan.in_stages
   bk = plan.bk
@@ -188,7 +188,7 @@ def emit_ring_buffer_wait_advance(
   lines: list[str],
   pad: str = "      ",
 ) -> None:
-  """Wait for the next circular-buffer stage to arrive and advance ``stage_var``."""
+  """Wait for the next circular-buffer stage to arrive and advance `stage_var`."""
   s_in = plan.in_stages
   bk = plan.bk
   if plan.barrier_kind == "mbarrier":
@@ -235,7 +235,7 @@ def emit_ring_buffer_loop(
   single_stage_indexed: bool = False,
 ) -> None:
   """Emit the complete K-loop using either a multi-stage circular buffer
-  (``plan.is_pipelined``) or a clean synchronous single-stage fallback."""
+  (`plan.is_pipelined`) or a clean synchronous single-stage fallback."""
   idx_t = plan.idx_t
   bk = plan.bk
   if plan.is_pipelined:

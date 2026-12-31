@@ -1,30 +1,30 @@
-"""Thin pandas library adapter over :mod:`parakeet.arrow` and core ``Index*`` operators.
+"""Thin pandas library adapter over `parakeet.arrow` and core `Index*` operators.
 
 Rather than maintaining a separate DataFrame engine or pandas-specific IR,
-every type here is a thin compile-time record (``__parakeet_record__ = True``)
-backed directly by :class:`parakeet.arrow.Table`,
-:class:`parakeet.arrow.MaskedArray`, :class:`parakeet.RaggedArray`,
-:class:`parakeet.SortedIndex`, and :class:`parakeet.FrozenHashTable`:
+every type here is a thin compile-time record (`__parakeet_record__ = True`)
+backed directly by `parakeet.arrow.Table`,
+`parakeet.arrow.MaskedArray`, `parakeet.RaggedArray`,
+`parakeet.SortedIndex`, and `parakeet.FrozenHashTable`:
 
-* Elementwise column arithmetic, shifts, windows & comparisons -> ``IndexMap``
-* Masked reductions (``sum``, ``mean``, ``min``, ``max``, ``var``, ``std``, ``count``) -> ``IndexReduce(where=valid)``
-* Row filtering (``df[mask]``, ``dropna``) -> ``IndexFilter`` (+ ``IndexExpand`` for ``RaggedArray`` columns)
-* ``groupby(keys)`` aggregations & transforms -> ``par.scatter_reduce`` (fused single-pass ``IndexScatter``)
-* Exponential moving averages (``ewm(alpha=...).mean()``) -> chunkwise parallel affine ``IndexScan``
-* Keyed joins (``merge`` / ``join_lookup``) -> ``np.argsort`` + ``np.searchsorted`` / ``FrozenHashTable``
+* Elementwise column arithmetic, shifts, windows & comparisons -> `IndexMap`
+* Masked reductions (`sum`, `mean`, `min`, `max`, `var`, `std`, `count`) -> `IndexReduce(where=valid)`
+* Row filtering (`df[mask]`, `dropna`) -> `IndexFilter` (+ `IndexExpand` for `RaggedArray` columns)
+* `groupby(keys)` aggregations & transforms -> `par.scatter_reduce` (fused single-pass `IndexScatter`)
+* Exponential moving averages (`ewm(alpha=...).mean()`) -> chunkwise parallel affine `IndexScan`
+* Keyed joins (`merge` / `join_lookup`) -> `np.argsort` + `np.searchsorted` / `FrozenHashTable`
 
 API versioning policy
 ---------------------
 * **Canonical contract:** pandas 3.0 Copy-on-Write / Arrow-first semantics
-  (immutable transforms, ``ddof=1`` default on ``var``/``std``, Arrow-native
-  null propagation via :class:`~parakeet.arrow.MaskedArray`; ``inplace=True``
+  (immutable transforms, `ddof=1` default on `var`/`std`, Arrow-native
+  null propagation via `MaskedArray`; `inplace=True`
   is rejected loudly).
 * **Boundary compatibility (pandas 2.x and 3+):** zero hard dependency on
-  ``pandas``. :func:`from_pandas` / :func:`to_pandas` use the Arrow PyCapsule
-  protocol (``__arrow_c_stream__`` / ``__arrow_c_array__``) when available
+  `pandas`. `from_pandas` / `to_pandas` use the Arrow PyCapsule
+  protocol (`__arrow_c_stream__` / `__arrow_c_array__`) when available
   (pandas 3+ and Arrow-backed pandas 2.x columns), and fall back cleanly to
-  pandas 2.x nullable ``ExtensionArray`` (``_data``/``_mask``), ``object``
-  string arrays (packed to ``RaggedArray[uint8]``), and dense NumPy columns.
+  pandas 2.x nullable `ExtensionArray` (`_data`/`_mask`), `object`
+  string arrays (packed to `RaggedArray[uint8]`), and dense NumPy columns.
 """
 
 from __future__ import annotations
@@ -170,7 +170,7 @@ def _rag_cmp(vals, offs, i, j):
 
 
 def _argsort_ragged(rag: RaggedArray):
-  """Exact lexicographic argsort of a ``RaggedArray[uint8]`` (UTF-8 string column)."""
+  """Exact lexicographic argsort of a `RaggedArray[uint8]` (UTF-8 string column)."""
   n = len(rag)
   if n == 0:
     return np.empty(0, dtype=np.int64)
@@ -234,12 +234,12 @@ def _stable_argsort(vals, ascending=True):
 
 
 def _merge_match_indices(lk_raw, rk_raw, lk_ok, rk_ok):
-  """Compute ``(matched_bool, right_row_idx, n_valid_right)`` for a keyed left/inner join.
+  """Compute `(matched_bool, right_row_idx, n_valid_right)` for a keyed left/inner join.
 
-  Uses an O(1) direct LUT via ``scatter_reduce(..., op='min')`` whenever both key
+  Uses an O(1) direct LUT via `scatter_reduce(..., op='min')` whenever both key
   columns are integers of matching signedness and the right-key span fits within
-  ``_DENSE_INT_FACTORIZE_MAX_SPAN``, avoiding O(M log M) sorting and O(N log M)
-  binary search while matching stable ``argsort`` + ``searchsorted(side='left')``
+  `_DENSE_INT_FACTORIZE_MAX_SPAN`, avoiding O(M log M) sorting and O(N log M)
+  binary search while matching stable `argsort` + `searchsorted(side='left')`
   first-occurrence semantics identically.
   """
   valid_r = rk_raw[rk_ok] if rk_ok is not None else rk_raw
@@ -290,7 +290,7 @@ def _merge_match_indices(lk_raw, rk_raw, lk_ok, rk_ok):
 
 
 def _topk_indices(s: Series, k: int, *, largest: bool):
-  """Return row indices of the top-``k`` largest or smallest elements of ``s`` (stable, NaNs/nulls last).
+  """Return row indices of the top-`k` largest or smallest elements of `s` (stable, NaNs/nulls last).
 
   A sampled threshold filters large numeric inputs in one pass. Sorting all
   candidates, including threshold ties, is exact whenever at least k survive.
@@ -371,12 +371,12 @@ def _unique_preserve_order(clean):
 def _factorize_composite_columns(cols, *, keep_null_group: bool):
   """Collision-free lexicographic tuple factorization across an arbitrary number of columns.
 
-  Uses an O(N) parallel dense bucket path via ``scatter_reduce(..., op='min')``
-  whenever the composite key space fits within ``_DENSE_INT_FACTORIZE_MAX_SPAN``,
+  Uses an O(N) parallel dense bucket path via `scatter_reduce(..., op='min')`
+  whenever the composite key space fits within `_DENSE_INT_FACTORIZE_MAX_SPAN`,
   and falls back to exact lexicographic sorting with overflow-proof intermediate
   compression for wider key spaces (#447).
 
-  Returns ``(codes_int64, n_groups, first_pos_by_group, key_valid_or_None)``.
+  Returns `(codes_int64, n_groups, first_pos_by_group, key_valid_or_None)`.
   """
   n = len(cols[0])
   codes = np.zeros(n, dtype=np.int64)
@@ -488,7 +488,7 @@ def _encode_index_pair(left, right, nl, nr):
 
 
 def _align_series_to_index(target_index, target_len, series, *, require_exact: bool):
-  """Align ``series`` onto ``target_index`` by row label (#448)."""
+  """Align `series` onto `target_index` by row label (#448)."""
   src_vals = series.values
   nr = len(src_vals)
   is_float_nd = not isinstance(src_vals, (MaskedArray, RaggedArray)) and src_vals.dtype.kind == "f"
@@ -580,7 +580,7 @@ def _align_series_to_index(target_index, target_len, series, *, require_exact: b
 
 
 def _factorize_ragged(rag: RaggedArray):
-  """Sorted unique ``RaggedArray[uint8]`` and dense ``0..K-1`` int64 group codes."""
+  """Sorted unique `RaggedArray[uint8]` and dense `0..K-1` int64 group codes."""
   n = len(rag)
   if n == 0:
     return rag[np.empty(0, dtype=np.int64)], np.empty(0, dtype=np.int64)
@@ -605,11 +605,11 @@ _DENSE_INT_FACTORIZE_MAX_SPAN = 65536
 
 
 def _factorize_int_array(arr):
-  """O(N) bounded-range dense integer factorization with exact ``np.unique`` fallback.
+  """O(N) bounded-range dense integer factorization with exact `np.unique` fallback.
 
-  Returns ``(unique_sorted_vals, codes_int64)`` matching ``np.unique(arr, return_inverse=True)``
+  Returns `(unique_sorted_vals, codes_int64)` matching `np.unique(arr, return_inverse=True)`
   while avoiding O(N log N) sorting (and host-CPU sort fallback on GPU) whenever the key span
-  ``max(arr) - min(arr) + 1 <= 65536``."""
+  `max(arr) - min(arr) + 1 <= 65536`."""
   n = len(arr)
   if n == 0:
     return np.empty(0, dtype=arr.dtype), np.empty(0, dtype=np.int64)
@@ -652,7 +652,7 @@ def _factorize_int_array(arr):
 
 
 def _factorize_column(col):
-  """Factorize a numeric, ``MaskedArray``, or ``RaggedArray[uint8]`` column into ``(unique_vals, codes, valid_or_None)``."""
+  """Factorize a numeric, `MaskedArray`, or `RaggedArray[uint8]` column into `(unique_vals, codes, valid_or_None)`."""
   if isinstance(col, MaskedArray):
     kv = col.valid
     raw = col.data
@@ -738,7 +738,7 @@ def _ms_unpack(x):
 
 @dataclass(frozen=True)
 class MaskedScalar:
-  """Null-propagating scalar wrapper used for nullable non-float columns in ``DataFrame.apply(axis=1)``."""
+  """Null-propagating scalar wrapper used for nullable non-float columns in `DataFrame.apply(axis=1)`."""
 
   __parakeet_record__ = True
 
@@ -875,7 +875,7 @@ class MaskedScalar:
 
 @dataclass(frozen=True)
 class DatetimeAccessor:
-  """Vectorized calendar accessor (``s.dt.*``) over a :class:`Series` of ``int64`` epoch nanoseconds."""
+  """Vectorized calendar accessor (`s.dt.*`) over a `Series` of `int64` epoch nanoseconds."""
 
   __parakeet_record__ = True
 
@@ -991,9 +991,9 @@ class DatetimeAccessor:
 
 @dataclass(frozen=True)
 class StringAccessor:
-  """Vectorized byte-level string accessor (``s.str.*``) over a :class:`Series` of :class:`~parakeet.RaggedArray`.
+  """Vectorized byte-level string accessor (`s.str.*`) over a `Series` of `RaggedArray`.
 
-  ``str.len()`` returns UTF-8 byte lengths and ``str.lower()``/``str.upper()`` perform ASCII case folding.
+  `str.len()` returns UTF-8 byte lengths and `str.lower()`/`str.upper()` perform ASCII case folding.
   """
 
   __parakeet_record__ = True
@@ -1108,7 +1108,7 @@ class StringAccessor:
 
 @dataclass(frozen=True)
 class Expanding:
-  """Expanding cumulative window view over a :class:`Series`."""
+  """Expanding cumulative window view over a `Series`."""
 
   __parakeet_record__ = True
 
@@ -1211,7 +1211,7 @@ _ROLLING_SCAN_THRESHOLD = 32
 def _rolling_vhgw(x, w, combine):
   """O(N) van Herk-Gil-Werman fixed-window reduction for any associative combiner.
 
-  Splits ``x`` into blocks of width ``w`` and computes segmented forward prefix
+  Splits `x` into blocks of width `w` and computes segmented forward prefix
   and backward suffix scans, combining at most two half-blocks per window with
   zero subtractions (no catastrophic cancellation and exact NaN behavior).
   """
@@ -1252,7 +1252,7 @@ def _rolling_vhgw_var(x, w, ddof):
   """O(N) van Herk-Gil-Werman fixed-window variance via Chan's parallel monoid."""
   n = len(x)
   ones = np.ones(n, dtype=np.float64)
-  # ``x - x`` is 0.0 for finite inputs and NaN for NaN inputs so singleton blocks
+  # `x - x` is 0.0 for finite inputs and NaN for NaN inputs so singleton blocks
   # (w == 1, ddof == 0) preserve missing observations as NaN (#486).
   zeros = x - x
   f_rst = _pimap(lambda i: (i % w) == 0, n)
@@ -1294,7 +1294,7 @@ def _rolling_direct_var(x, w, ddof):
 
 @dataclass(frozen=True)
 class Rolling:
-  """Fixed-window rolling view over a :class:`Series` lowering to L1 loops (small ``w``) or O(N) scans."""
+  """Fixed-window rolling view over a `Series` lowering to L1 loops (small `w`) or O(N) scans."""
 
   __parakeet_record__ = True
 
@@ -1450,11 +1450,11 @@ class Rolling:
 
 @dataclass(frozen=True)
 class EWM:
-  """Exponentially weighted moving view over a :class:`Series` (``adjust=False`` or ``adjust=True``).
+  """Exponentially weighted moving view over a `Series` (`adjust=False` or `adjust=True`).
 
-  Emits canonical first-order affine recurrences ``s = a_t * s + b_t`` that
+  Emits canonical first-order affine recurrences `s = a_t * s + b_t` that
   lower to chunkwise parallel affine prefix scans across CPU cores and
-  single-pass decoupled look-back ``ChainedScan`` kernels on CUDA GPUs.
+  single-pass decoupled look-back `ChainedScan` kernels on CUDA GPUs.
   """
 
   __parakeet_record__ = True
@@ -1571,7 +1571,7 @@ class EWM:
     return Series(out, self.series.name, self.series.index)
 
   def var(self, bias: bool = False):
-    """Exponentially weighted moving variance (``adjust=False``; data-parallel affine scan)."""
+    """Exponentially weighted moving variance (`adjust=False`; data-parallel affine scan)."""
     vals = self.series.values
     x = vals.data if isinstance(vals, MaskedArray) else vals
     valid = vals.valid if isinstance(vals, MaskedArray) else None
@@ -1646,7 +1646,7 @@ class EWM:
     return Series(MaskedArray(out, out_valid), self.series.name, self.series.index)
 
   def std(self, bias: bool = False):
-    """Exponentially weighted moving standard deviation (``adjust=False``)."""
+    """Exponentially weighted moving standard deviation (`adjust=False`)."""
     v = self.var(bias=bias)
     if isinstance(v.values, MaskedArray):
       return Series(MaskedArray(np.sqrt(v.values.data), v.values.valid), self.series.name, self.series.index)
@@ -1655,8 +1655,8 @@ class EWM:
 
 @dataclass(frozen=True)
 class Series:
-  """Thin 1D column wrapper over a dense ``ndarray``, :class:`~parakeet.arrow.MaskedArray`,
-  or :class:`~parakeet.RaggedArray`."""
+  """Thin 1D column wrapper over a dense `ndarray`, `MaskedArray`,
+  or `RaggedArray`."""
 
   __parakeet_record__ = True
   __array_ufunc__ = None
@@ -2089,9 +2089,9 @@ class Series:
     return DatetimeAccessor(self)
 
   def replace(self, to_replace, value=None):
-    """Replace scalar value(s) or a ``{old: new}`` mapping with new value(s).
+    """Replace scalar value(s) or a `{old: new}` mapping with new value(s).
 
-    Matches ``np.nan`` / ``None`` against both IEEE NaN floats and Arrow
+    Matches `np.nan` / `None` against both IEEE NaN floats and Arrow
     validity bitmaps, updating the output validity bitmap accordingly.
     """
     is_m = isinstance(self.values, MaskedArray)
@@ -2164,7 +2164,7 @@ class Series:
     return Series(out, self.name, self.index)
 
   def corr(self, other):
-    """Pearson correlation coefficient between ``self`` and ``other`` over jointly valid entries."""
+    """Pearson correlation coefficient between `self` and `other` over jointly valid entries."""
     other_s = other if isinstance(other, Series) else Series(other)
     x_raw = (self.values.data if isinstance(self.values, MaskedArray) else self.values).astype(np.float64)
     y_raw = (other_s.values.data if isinstance(other_s.values, MaskedArray) else other_s.values).astype(np.float64)
@@ -2275,7 +2275,7 @@ class Series:
     return self.map(fn)
 
   def ffill(self):
-    """Forward-fill nulls (or float ``NaN``s) with the last valid observation."""
+    """Forward-fill nulls (or float `NaN`s) with the last valid observation."""
     vals = self.values
     if isinstance(vals, MaskedArray):
       x = vals.data
@@ -2300,7 +2300,7 @@ class Series:
     return Series(x.copy(), self.name, self.index)
 
   def bfill(self):
-    """Backward-fill nulls (or float ``NaN``s) with the next valid observation."""
+    """Backward-fill nulls (or float `NaN`s) with the next valid observation."""
     vals = self.values
     if isinstance(vals, MaskedArray):
       x = vals.data
@@ -2329,7 +2329,7 @@ class Series:
     return Series(x.copy(), self.name, self.index)
 
   def rank(self, method: str = "average", ascending: bool = True):
-    """1-based rank matching ``pandas.Series.rank(method=..., ascending=...)``."""
+    """1-based rank matching `pandas.Series.rank(method=..., ascending=...)`."""
     is_masked = isinstance(self.values, MaskedArray)
     raw = self.values.data if is_masked else self.values
     is_float = raw.dtype.kind == "f"
@@ -2583,7 +2583,7 @@ def _agg_col_name(op) -> str:
 
 @dataclass(frozen=True)
 class SeriesGroupBy:
-  """Single-column grouped view returned by ``df.groupby(key)[col]``."""
+  """Single-column grouped view returned by `df.groupby(key)[col]`."""
 
   __parakeet_record__ = True
 
@@ -2642,7 +2642,7 @@ class SeriesGroupBy:
     return self.groupby.transform(self.col_name, op=op)
 
   def agg(self, ops):
-    """Apply a string, callable (``len``/``min``/``max``/``sum``), list/tuple, or dict of aggregations."""
+    """Apply a string, callable (`len`/`min`/`max`/`sum`), list/tuple, or dict of aggregations."""
     if isinstance(ops, str) or callable(ops):
       return self._wrap_result(self.groupby._dispatch_agg(self.col_name, _norm_agg_op(ops)))
     cols: dict[str, Any] = {}
@@ -2668,7 +2668,7 @@ class SeriesGroupBy:
 
 @dataclass(frozen=True)
 class GroupBy:
-  """Grouped view of a :class:`DataFrame` lowering aggregations directly to ``IndexScatter``."""
+  """Grouped view of a `DataFrame` lowering aggregations directly to `IndexScatter`."""
 
   __parakeet_record__ = True
 
@@ -2895,7 +2895,7 @@ class GroupBy:
     return self._nunique_col(self.frame.table.columns[col_name])
 
   def apply(self, fn):
-    """Apply a pure function ``fn(group_df)`` returning a scalar to each group."""
+    """Apply a pure function `fn(group_df)` returning a scalar to each group."""
     m = self.n_groups
     out = np.empty(m, dtype=np.float64)
     for g in range(m):
@@ -3002,11 +3002,11 @@ class GroupBy:
     raise ValueError(f"unsupported groupby aggregation {op!r}")
 
   def agg(self, spec: dict[str, Any]):
-    """Run multiple aggregations into one :class:`DataFrame` (sibling scatters fuse).
+    """Run multiple aggregations into one `DataFrame` (sibling scatters fuse).
 
-    ``spec`` maps ``col_name -> op_name`` (e.g. ``{"salary": "mean"}``),
-    ``col_name -> [op1, op2, ...]`` (producing ``f"{col_name}_{op}"`` columns),
-    or ``out_name -> (col_name, op_name)`` (e.g. ``{"avg_sal": ("salary", "mean")}``).
+    `spec` maps `col_name -> op_name` (e.g. `{"salary": "mean"}`),
+    `col_name -> [op1, op2, ...]` (producing `f"{col_name}_{op}"` columns),
+    or `out_name -> (col_name, op_name)` (e.g. `{"avg_sal": ("salary", "mean")}`).
     """
     cols = self._key_cols_dict()
     memo: dict[tuple[str, str], Any] = {}
@@ -3051,7 +3051,7 @@ class GroupBy:
 
 @dataclass(frozen=True)
 class _ILoc:
-  """Positional row indexer (``df.iloc[start:stop]`` or ``df.iloc[indices]``)."""
+  """Positional row indexer (`df.iloc[start:stop]` or `df.iloc[indices]`)."""
 
   __parakeet_record__ = True
 
@@ -3063,7 +3063,7 @@ class _ILoc:
 
 @dataclass(frozen=True)
 class _Loc:
-  """Boolean-mask and column selector (``df.loc[mask]`` or ``df.loc[mask, col_or_cols]``)."""
+  """Boolean-mask and column selector (`df.loc[mask]` or `df.loc[mask, col_or_cols]`)."""
 
   __parakeet_record__ = True
 
@@ -3078,7 +3078,7 @@ class _Loc:
 
 
 class DataFrame:
-  """Thin columnar DataFrame record wrapping :class:`~parakeet.arrow.Table`."""
+  """Thin columnar DataFrame record wrapping `Table`."""
 
   __parakeet_record__ = True
 
@@ -3213,7 +3213,7 @@ class DataFrame:
     return self
 
   def apply(self, fn, axis=0):
-    """Apply ``fn`` column-wise (``axis=0`` / ``'index'``) or row-wise (``axis=1`` / ``'columns'``)."""
+    """Apply `fn` column-wise (`axis=0` / `'index'`) or row-wise (`axis=1` / `'columns'`)."""
     if axis == 0 or axis == "index":
       col_names = self.table.column_names
       if len(col_names) == 0:
@@ -3345,7 +3345,7 @@ class DataFrame:
     return self._take(_topk_indices(self[columns], n, largest=False))
 
   def drop_duplicates(self, subset=None):
-    """Keep the first row for each unique key combination in ``subset`` (default: all columns)."""
+    """Keep the first row for each unique key combination in `subset` (default: all columns)."""
     if subset is None:
       key_names = self.table.column_names
     elif isinstance(subset, str):
@@ -3390,10 +3390,10 @@ class DataFrame:
     return GroupBy(self, inv, len(u_keys), kv, key_col, u_keys, as_index=as_index)
 
   def join_lookup(self, key_col: str, index: FrozenHashTable, default=0):
-    """O(1) compiled hash join lookup of ``self[key_col]`` against a :class:`FrozenHashTable`.
+    """O(1) compiled hash join lookup of `self[key_col]` against a `FrozenHashTable`.
 
-    When ``self[key_col]`` is a :class:`~parakeet.arrow.MaskedArray`, null keys
-    produce null outputs (with ``default`` in the underlying data buffer) rather
+    When `self[key_col]` is a `MaskedArray`, null keys
+    produce null outputs (with `default` in the underlying data buffer) rather
     than looking up the masked payload value.
     """
     keys = self.table.columns[key_col]
@@ -3403,7 +3403,7 @@ class DataFrame:
     return _pmap(lambda k: index.get(k, default), keys)
 
   def merge(self, right: DataFrame, on: str, how: str = "left", suffixes=("_x", "_y")):
-    """Compiled keyed join (``how='left'`` or ``how='inner'``) on numeric or string keys.
+    """Compiled keyed join (`how='left'` or `how='inner'`) on numeric or string keys.
 
     Each left row matches the first valid right row with the same key.
     Bounded integer keys use a direct lookup table. Wider key ranges use
@@ -3488,10 +3488,10 @@ def merge_asof(
   direction: str = "backward",
   suffixes=("_x", "_y"),
 ) -> DataFrame:
-  """Compiled nearest-key join on sorted ``on`` columns (lowering onto ``np.searchsorted``).
+  """Compiled nearest-key join on sorted `on` columns (lowering onto `np.searchsorted`).
 
-  Matches ``pandas.merge_asof(..., direction='backward'|'forward'|'nearest')``
-  for sorted numeric keys, returning ``MaskedArray`` nulls on unmatched right
+  Matches `pandas.merge_asof(..., direction='backward'|'forward'|'nearest')`
+  for sorted numeric keys, returning `MaskedArray` nulls on unmatched right
   payload columns.
   """
   if direction != "backward" and direction != "forward" and direction != "nearest":
@@ -3569,7 +3569,7 @@ def merge_asof(
 
 @dataclass(frozen=True)
 class PivotTable:
-  """Dense 2D pivot result returned by :func:`pivot_table` (works for dynamic column cardinalities)."""
+  """Dense 2D pivot result returned by `pivot_table` (works for dynamic column cardinalities)."""
 
   __parakeet_record__ = True
 
@@ -3582,7 +3582,7 @@ class PivotTable:
 
 
 def merge(left: DataFrame, right: DataFrame, on: str, how: str = "inner", suffixes=("_x", "_y")) -> DataFrame:
-  """Module-level keyed join matching ``pd.merge(left, right, on=..., how='inner')``."""
+  """Module-level keyed join matching `pd.merge(left, right, on=..., how='inner')`."""
   return left.merge(right, on=on, how=how, suffixes=suffixes)
 
 
@@ -3652,7 +3652,7 @@ def get_dummies(
 
 
 def pivot_table(data: DataFrame, values: str, index: str, columns: str, aggfunc="mean", *, categories=None):
-  """Dense 2D pivot table returning ``PivotTable(index, columns, values)`` via fused ``IndexScatter``."""
+  """Dense 2D pivot table returning `PivotTable(index, columns, values)` via fused `IndexScatter`."""
   u_rows, r_codes, r_ok = _factorize_column(data.table.columns[index])
   raw = data.table.columns[columns]
   if categories is None and isinstance(raw, EncodedArray) and isinstance(raw.domain, tuple):
@@ -3715,11 +3715,11 @@ def pivot_table(data: DataFrame, values: str, index: str, columns: str, aggfunc=
 
 
 def cut(x, bins, *, right: bool = True, labels=False) -> Series:
-  """Bin values into discrete interval indices ``0 .. n_bins - 1`` (like ``pd.cut(..., labels=False)``).
+  """Bin values into discrete interval indices `0 .. n_bins - 1` (like `pd.cut(..., labels=False)`).
 
-  ``bins`` may be an integer bin count (equal-width bins over ``[min(x), max(x)]``)
-  or a sorted sequence/array of bin edges. Values outside ``[edges[0], edges[-1]]``
-  become null in a :class:`~parakeet.arrow.MaskedArray`.
+  `bins` may be an integer bin count (equal-width bins over `[min(x), max(x)]`)
+  or a sorted sequence/array of bin edges. Values outside `[edges[0], edges[-1]]`
+  become null in a `MaskedArray`.
   """
   if labels is not False and labels is not None:
     raise ValueError("cut() currently supports integer bin codes (labels=False or labels=None)")
@@ -3767,7 +3767,7 @@ def cut(x, bins, *, right: bool = True, labels=False) -> Series:
 
 
 def qcut(x, q: int) -> Series:
-  """Quantile-based discretization into ``q`` equal-sized buckets ``0 .. q - 1``."""
+  """Quantile-based discretization into `q` equal-sized buckets `0 .. q - 1`."""
   s = x if isinstance(x, Series) else Series(x)
   edges = np.array([s.quantile(float(k) / float(q)) for k in range(q + 1)], dtype=np.float64)
   e0 = float(edges[0])
@@ -3962,7 +3962,7 @@ def _missing_col_like(sample, n: int):
 
 
 def concat(objs) -> DataFrame | Series:
-  """Concatenate a sequence of :class:`DataFrame`s or :class:`Series` along axis 0."""
+  """Concatenate a sequence of `DataFrame`s or `Series` along axis 0."""
   seq = tuple(objs)
   if not seq:
     raise ValueError("concat() requires at least one DataFrame or Series")
@@ -4143,7 +4143,7 @@ def _pandas_column_names(columns) -> list[tuple[Any, str]]:
 
 
 def from_pandas(obj: Any) -> Series | DataFrame:
-  """Import a pandas ``Series`` or ``DataFrame`` (zero-copy via Arrow on pandas 3+,
+  """Import a pandas `Series` or `DataFrame` (zero-copy via Arrow on pandas 3+,
   with nullable ExtensionArray / string / NumPy adapter on pandas 2.x)."""
   if isinstance(obj, (Series, DataFrame)):
     return obj
@@ -4236,8 +4236,8 @@ def _col_to_pandas_values(v: Any):
 
 
 def to_pandas(obj: Series | DataFrame | Table | MaskedArray | PivotTable):
-  """Convert a Parakeet :class:`DataFrame`, :class:`Series`, :class:`Table`, or
-  :class:`MaskedArray` to a pandas object (requires ``pandas`` installed)."""
+  """Convert a Parakeet `DataFrame`, `Series`, `Table`, or
+  `MaskedArray` to a pandas object (requires `pandas` installed)."""
   import pandas as _pd
 
   if isinstance(obj, PivotTable):
@@ -4297,7 +4297,7 @@ def _make_dataframe(data):
 
 
 def _register_optional_pandas() -> None:
-  """Register real ``pandas.*`` callables if ``pandas`` is already imported (lazy, zero hard dep)."""
+  """Register real `pandas.*` callables if `pandas` is already imported (lazy, zero hard dep)."""
   import sys
 
   _pd = sys.modules.get("pandas")

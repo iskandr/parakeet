@@ -1,21 +1,21 @@
-"""Hyperplane / wavefront macro-tile blocking for 2D and N-D ``IndexWavefront``.
+"""Hyperplane / wavefront macro-tile blocking for 2D and N-D `IndexWavefront`.
 
 Groups cells of causal (all non-negative offsets) and symmetrically reversed
-(all non-positive offsets) ``IndexWavefront`` recurrences into axis-aligned
-macro-tiles ``B_0 x ... x B_{r-1}`` and sweeps macro-hyperplanes ``td = sum(t_a)``:
+(all non-positive offsets) `IndexWavefront` recurrences into axis-aligned
+macro-tiles `B_0 x ... x B_{r-1}` and sweeps macro-hyperplanes `td = sum(t_a)`:
 
-- Reduces parallel barrier / kernel-launch counts by ``~B`` (e.g. 32x in 2D).
+- Reduces parallel barrier / kernel-launch counts by `~B` (e.g. 32x in 2D).
 - Executes each macro-tile sequentially in row-major lexicographical order,
   preserving 100% dependency legality while delivering contiguous L1 cache hits.
-- Marks the macro-hyperplane ``ParLoop`` as ``heavy=True`` so CPU multicore
+- Marks the macro-hyperplane `ParLoop` as `heavy=True` so CPU multicore
   threads parallelize across macro-tiles even at moderate grid sizes.
-- Preserves ``O(M + N)`` cross-tile frontier memory in 2D (triple-buffered
-  horizontal strip ``H`` + double-buffered vertical strip ``V`` + tiny rolling
-  stack buffer ``(R0 + 1) * (B1 + R1)`` per tile) and ``O(B * surface)`` rolling
+- Preserves `O(M + N)` cross-tile frontier memory in 2D (triple-buffered
+  horizontal strip `H` + double-buffered vertical strip `V` + tiny rolling
+  stack buffer `(R0 + 1) * (B1 + R1)` per tile) and `O(B * surface)` rolling
   macro-tile ring memory in 3D+.
-- Falls back cleanly (returns ``None``) whenever any offset has mixed signs
-  (e.g. ``(+1, -1)`` or ``((1, -2), (0, 1))``), when ``band`` / ``track_max``
-  is active, or when ``tiling=False``.
+- Falls back cleanly (returns `None`) whenever any offset has mixed signs
+  (e.g. `(+1, -1)` or `((1, -2), (0, 1))`), when `band` / `track_max`
+  is active, or when `tiling=False`.
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ _GPU_VJP_TILE_2D = 8
 
 @dataclass(frozen=True, slots=True)
 class WavefrontBlockPlan:
-  """Verified macro-tile blocking plan for an ``IndexWavefront``."""
+  """Verified macro-tile blocking plan for an `IndexWavefront`."""
 
   rank: int
   sweep_dir: int  # +1 for all-nonneg forward causal, -1 for all-nonpos reverse/adjoint
@@ -77,19 +77,19 @@ def check_blocking_legality(
 ) -> tuple[int, tuple[tuple[int, ...], ...]] | None:
   """Verify strict dependency legality for axis-aligned macro-tile blocking.
 
-  Returns ``(sweep_dir, sweep_offsets)`` where ``sweep_dir in (+1, -1)`` and
-  every offset ``m`` in ``sweep_offsets`` satisfies:
+  Returns `(sweep_dir, sweep_offsets)` where `sweep_dir in (+1, -1)` and
+  every offset `m` in `sweep_offsets` satisfies:
 
-  1. ``m[a] >= 0`` for every axis ``a``, and
-  2. ``sum(m) > 0`` (strictly causal predecessor).
+  1. `m[a] >= 0` for every axis `a`, and
+  2. `sum(m) > 0` (strictly causal predecessor).
 
-  Under this condition, every predecessor ``q' = q - m`` of a cell ``q`` in
-  macro-tile ``t`` lies either in a strictly earlier macro-hyperplane
-  (``sum(t') < sum(t)``) or strictly earlier in row-major lexicographical order
-  within the same macro-tile ``t``.
+  Under this condition, every predecessor `q' = q - m` of a cell `q` in
+  macro-tile `t` lies either in a strictly earlier macro-hyperplane
+  (`sum(t') < sum(t)`) or strictly earlier in row-major lexicographical order
+  within the same macro-tile `t`.
 
-  Returns ``None`` if offsets have mixed signs (e.g. ``(+1, -1)`` or
-  ``((1, -2), (0, 1))``), forcing safe fallback to unblocked anti-diagonal
+  Returns `None` if offsets have mixed signs (e.g. `(+1, -1)` or
+  `((1, -2), (0, 1))`), forcing safe fallback to unblocked anti-diagonal
   hyperplane lowering.
   """
   if not offsets:
@@ -116,7 +116,7 @@ def plan_wavefront_blocking(
   tile_override: int | None = None,
   for_vjp: bool = False,
 ) -> WavefrontBlockPlan | None:
-  """Return a verified :class:`WavefrontBlockPlan`, or ``None`` to fall back unblocked."""
+  """Return a verified `WavefrontBlockPlan`, or `None` to fall back unblocked."""
   if not tiling:
     return None
   if s.band is not None or s.track_max:
@@ -183,7 +183,7 @@ def plan_wavefront_blocking(
 
 
 def _select_from_table(idx: Expr, table: list[Expr]) -> Expr:
-  """Branch-free select chain for ``table[idx]`` with small static ``len(table)``."""
+  """Branch-free select chain for `table[idx]` with small static `len(table)`."""
   acc = table[-1]
   for i in range(len(table) - 2, -1, -1):
     acc = ops.select(cmp("eq", idx, Const(i, I)), table[i], acc)
@@ -194,7 +194,7 @@ def _can_use_reg_carry_2d(s: ir.IndexWavefront, plan: WavefrontBlockPlan) -> boo
   """True when a 2D wavefront can use the branchless 1D row-buffer + register-carry fast path.
 
   Requires max lags <= 1 along both axes and compatible boundary semantics (either
-  all offsets share the same boundary tuple, or standard ``legacy_edges=True``).
+  all offsets share the same boundary tuple, or standard `legacy_edges=True`).
   """
   r0, r1 = plan.max_lags
   if r0 > 1 or r1 > 1:
@@ -231,7 +231,7 @@ def _emit_2d_reg_carry_tile_chunk(
   bnd_vals: list[list[Expr]],
   init_vals: list[Expr],
 ) -> None:
-  """Branchless 1D row-buffer + scalar register-carry inner tile for ``r0 <= 1, r1 <= 1``."""
+  """Branchless 1D row-buffer + scalar register-carry inner tile for `r0 <= 1, r1 <= 1`."""
   k_fields = len(s.results)
   b0, b1 = plan.tile_shape
   r0, r1 = plan.max_lags
@@ -369,10 +369,10 @@ def _emit_2d_reg_carry_tile_chunk(
 
 
 def lower_blocked_wavefront_2d(lp, s: ir.IndexWavefront, plan: WavefrontBlockPlan) -> None:
-  """Lower a 2D causal or reverse-causal ``IndexWavefront`` with macro-tile blocking.
+  """Lower a 2D causal or reverse-causal `IndexWavefront` with macro-tile blocking.
 
-  Uses ``O(M + N)`` cross-tile boundary strips (triple-buffered ``H`` for north/NW
-  halos and double-buffered ``V`` for west halos) plus a tiny ``(R0 + 1) * (B1 + R1)``
+  Uses `O(M + N)` cross-tile boundary strips (triple-buffered `H` for north/NW
+  halos and double-buffered `V` for west halos) plus a tiny `(R0 + 1) * (B1 + R1)`
   thread-local rolling stack buffer per state field.
   """
   m = lp.tmp(s.shape[0], "wf_m")
@@ -686,10 +686,10 @@ def lower_blocked_wavefront_2d(lp, s: ir.IndexWavefront, plan: WavefrontBlockPla
 
 
 def lower_blocked_wavefront_nd(lp, s: ir.IndexWavefront, plan: WavefrontBlockPlan) -> None:
-  """Lower a rank >= 3 causal or reverse-causal ``IndexWavefront`` with macro-tile blocking.
+  """Lower a rank >= 3 causal or reverse-causal `IndexWavefront` with macro-tile blocking.
 
-  Sweeps macro-hyperplanes ``td = sum(t_a)`` using a rolling macro-tile hyperplane ring
-  of depth ``1 + max_tile_lag`` and clamped tile extents ``eff_B_a = min(B_a, N_a)``
+  Sweeps macro-hyperplanes `td = sum(t_a)` using a rolling macro-tile hyperplane ring
+  of depth `1 + max_tile_lag` and clamped tile extents `eff_B_a = min(B_a, N_a)`
   so small axes pay zero padding overhead.
   """
   from .lowering import row_major_index
@@ -879,9 +879,9 @@ def lower_blocked_wavefront_nd(lp, s: ir.IndexWavefront, plan: WavefrontBlockPla
 
 
 def lower_blocked_wavefront(lp, s: ir.IndexWavefront, target=None, *, tiling: bool = True) -> bool:
-  """Attempt macro-tile blocked lowering for ``IndexWavefront``.
+  """Attempt macro-tile blocked lowering for `IndexWavefront`.
 
-  Returns ``True`` if blocked lowering was emitted, or ``False`` if the caller
+  Returns `True` if blocked lowering was emitted, or `False` if the caller
   should fall back to unblocked anti-diagonal hyperplane lowering.
   """
   plan = plan_wavefront_blocking(s, target=target, tiling=tiling)

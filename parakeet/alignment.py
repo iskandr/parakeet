@@ -71,7 +71,7 @@ def _get_optional_pysam_extractor() -> Any:
 class AlignmentGeometry:
   """Lean core alignment view (coordinates, MAPQ, flags, CIGAR, 4-bit packed bases, qualities, validity).
 
-  Excludes optional metadata columns (``qname``, ``aux``) so ``@par.jit`` kernels
+  Excludes optional metadata columns (`qname`, `aux`) so `@par.jit` kernels
   operating on alignment geometry share a single compiled specialization regardless
   of whether optional metadata columns are populated.
   """
@@ -107,7 +107,7 @@ class AlignmentGeometry:
 
 @dataclass(frozen=True, eq=False)
 class AlignmentBatch:
-  """Columnar read-alignment batch (coordinates, MAPQ, flags, CIGAR, 4-bit packed bases, qualities, optional QNAME/aux) crossing ``@par.jit`` zero-copy."""
+  """Columnar read-alignment batch (coordinates, MAPQ, flags, CIGAR, 4-bit packed bases, qualities, optional QNAME/aux) crossing `@par.jit` zero-copy."""
 
   __parakeet_record__ = True
   chrom_id: Any
@@ -132,7 +132,7 @@ class AlignmentBatch:
 
   @property
   def geometry(self) -> AlignmentGeometry:
-    """Return a zero-copy :class:`AlignmentGeometry` view excluding optional metadata columns."""
+    """Return a zero-copy `AlignmentGeometry` view excluding optional metadata columns."""
     hs = self.has_seq if self.has_seq is not None else (self.lengths > 0)
     hq = self.has_qual if self.has_qual is not None else (np.diff(self.qual.offsets) > 0)
     return AlignmentGeometry(
@@ -182,7 +182,7 @@ class AlignmentBatch:
     return (word >> (4 if index % 2 == 0 else 0)) & 15
 
   def qname_str(self, row: int) -> str | None:
-    """Decode the exact QNAME string for ``row``, or ``None`` if unavailable."""
+    """Decode the exact QNAME string for `row`, or `None` if unavailable."""
     if self.qname is None:
       return None
     raw = self.qname[row]
@@ -308,7 +308,7 @@ def _pack_flat_ascii_sequences(seq_ascii: bytearray) -> np.ndarray:
 
 
 def _encode_pysam_tags_into(tags: list[tuple[str, Any, str]], out: bytearray) -> None:
-  """Encode ``segment.get_tags(with_value_type=True)`` into exact BAM v1 binary aux layout."""
+  """Encode `segment.get_tags(with_value_type=True)` into exact BAM v1 binary aux layout."""
   extend = out.extend
   append = out.append
   for tag, val, vt in tags:
@@ -385,7 +385,7 @@ def _encode_pysam_tags_into(tags: list[tuple[str, Any, str]], out: bytearray) ->
 
 
 class _FlatAlignmentBuilder:
-  """Flat-buffer accumulator producing validated, NumPy-owned :class:`AlignmentBatch` instances."""
+  """Flat-buffer accumulator producing validated, NumPy-owned `AlignmentBatch` instances."""
 
   __slots__ = (
     "include_qname",
@@ -615,7 +615,7 @@ def from_packed_columns(source, references) -> AlignmentBatch:
 
 
 def _batch_from_external_dict(raw: dict[str, Any], references: tuple) -> AlignmentBatch:
-  """Wrap NumPy columns returned by an optional external extractor into a validated :class:`AlignmentBatch`."""
+  """Wrap NumPy columns returned by an optional external extractor into a validated `AlignmentBatch`."""
   cigar = RaggedArray(raw["cigar_values"], raw["cigar_offsets"])
   seq = RaggedArray(raw["seq_values"], raw["seq_offsets"])
   qual = RaggedArray(raw["qual_values"], raw["qual_offsets"])
@@ -665,16 +665,16 @@ def from_pysam(
   include_qname: bool = False,
   include_aux: bool = False,
 ) -> AlignmentBatch:
-  """Snapshot pysam records into a validated columnar :class:`AlignmentBatch`.
+  """Snapshot pysam records into a validated columnar `AlignmentBatch`.
 
   Args:
-    records: Iterable of ``pysam.AlignedSegment`` objects (for example, an open
-      ``pysam.AlignmentFile`` or ``fetch(...)`` iterator).
+    records: Iterable of `pysam.AlignedSegment` objects (for example, an open
+      `pysam.AlignmentFile` or `fetch(...)` iterator).
     references: Optional explicit reference-name sequence defining the expected
       shared header order. When omitted, uses the first record's header.
-    include_qname: When ``True``, populate ``batch.qname`` with exact UTF-8 QNAME bytes.
-    include_aux: When ``True``, populate ``batch.aux`` with raw BAM v1 binary auxiliary
-      tag bytes matching HTSlib's ``bam_get_aux`` layout.
+    include_qname: When `True`, populate `batch.qname` with exact UTF-8 QNAME bytes.
+    include_aux: When `True`, populate `batch.aux` with raw BAM v1 binary auxiliary
+      tag bytes matching HTSlib's `bam_get_aux` layout.
   """
   extractor = _get_optional_pysam_extractor()
   if extractor is not None:
@@ -864,21 +864,21 @@ def iter_pysam(
   include_qname: bool = False,
   include_aux: bool = False,
 ) -> Iterator[AlignmentBatch]:
-  """Stream pysam records into bounded, validated :class:`AlignmentBatch` chunks.
+  """Stream pysam records into bounded, validated `AlignmentBatch` chunks.
 
-  Bounds each emitted batch by **both** ``max_reads`` and ``max_bytes`` so long-read
+  Bounds each emitted batch by **both** `max_reads` and `max_bytes` so long-read
   datasets (PacBio HiFi / ONT) stay within a predictable memory ceiling.
 
   Args:
-    records: Iterable of ``pysam.AlignedSegment`` objects.
+    records: Iterable of `pysam.AlignedSegment` objects.
     references: Optional explicit reference-name sequence defining the shared header order.
-    max_reads: Maximum number of reads per yielded batch (``None`` for no row limit).
-    max_bytes: Approximate NumPy payload byte budget per yielded batch (``None`` for no byte limit).
-    oversized_record: Policy when a single record alone exceeds ``max_bytes``:
-      ``"yield"`` (default) flushes any accumulated batch and yields the oversized record
-      alone in a 1-row batch; ``"raise"`` raises ``ValueError``.
-    include_qname: When ``True``, populate ``batch.qname`` with exact UTF-8 QNAME bytes.
-    include_aux: When ``True``, populate ``batch.aux`` with raw BAM v1 binary auxiliary bytes.
+    max_reads: Maximum number of reads per yielded batch (`None` for no row limit).
+    max_bytes: Approximate NumPy payload byte budget per yielded batch (`None` for no byte limit).
+    oversized_record: Policy when a single record alone exceeds `max_bytes`:
+      `"yield"` (default) flushes any accumulated batch and yields the oversized record
+      alone in a 1-row batch; `"raise"` raises `ValueError`.
+    include_qname: When `True`, populate `batch.qname` with exact UTF-8 QNAME bytes.
+    include_aux: When `True`, populate `batch.aux` with raw BAM v1 binary auxiliary bytes.
   """
   if max_reads is not None and (isinstance(max_reads, bool) or max_reads < 1):
     raise ValueError("max_reads must be a positive integer or None")
@@ -1501,11 +1501,11 @@ def _get_compiled_alignment_kernel(name: str, fn: Any) -> Any:
 
 
 def integer_tag(aux_or_batch: RaggedArray | AlignmentBatch, tag: str) -> tuple[np.ndarray, np.ndarray]:
-  """Extract a BAM integer auxiliary tag (types ``c/C/s/S/i/I``) via compiled scan over ragged ``aux`` bytes.
+  """Extract a BAM integer auxiliary tag (types `c/C/s/S/i/I`) via compiled scan over ragged `aux` bytes.
 
-  Returns ``(values, valid)`` with ``values`` of dtype ``int64`` (preserving full signed/unsigned
-  32-bit BAM range without truncation) and ``valid`` of dtype ``bool`` distinguishing missing tags
-  from valid zero values. Tag matching is strictly case-sensitive (``NM`` != ``nM``).
+  Returns `(values, valid)` with `values` of dtype `int64` (preserving full signed/unsigned
+  32-bit BAM range without truncation) and `valid` of dtype `bool` distinguishing missing tags
+  from valid zero values. Tag matching is strictly case-sensitive (`NM` != `nM`).
   """
   aux = _resolve_aux_ragged(aux_or_batch)
   t0, t1 = _encode_tag_name(tag)
@@ -1517,10 +1517,10 @@ def integer_tag(aux_or_batch: RaggedArray | AlignmentBatch, tag: str) -> tuple[n
 
 
 def float_tag(aux_or_batch: RaggedArray | AlignmentBatch, tag: str) -> tuple[np.ndarray, np.ndarray]:
-  """Extract a BAM floating-point auxiliary tag (types ``f/d``) via compiled scan over ragged ``aux`` bytes.
+  """Extract a BAM floating-point auxiliary tag (types `f/d`) via compiled scan over ragged `aux` bytes.
 
-  Returns ``(values, valid)`` with ``values`` of dtype ``float64`` (bit-exact IEEE-754 decode of
-  BAM ``f`` float32 and ``d`` float64 payloads) and ``valid`` of dtype ``bool``.
+  Returns `(values, valid)` with `values` of dtype `float64` (bit-exact IEEE-754 decode of
+  BAM `f` float32 and `d` float64 payloads) and `valid` of dtype `bool`.
   """
   aux = _resolve_aux_ragged(aux_or_batch)
   t0, t1 = _encode_tag_name(tag)
@@ -1536,9 +1536,9 @@ def float_tag(aux_or_batch: RaggedArray | AlignmentBatch, tag: str) -> tuple[np.
 
 
 def char_tag(aux_or_batch: RaggedArray | AlignmentBatch, tag: str) -> tuple[np.ndarray, np.ndarray]:
-  """Extract a BAM single-character auxiliary tag (type ``A``) via compiled scan over ragged ``aux`` bytes.
+  """Extract a BAM single-character auxiliary tag (type `A`) via compiled scan over ragged `aux` bytes.
 
-  Returns ``(codes, valid)`` where ``codes`` is ``uint8`` ASCII byte value and ``valid`` is ``bool``.
+  Returns `(codes, valid)` where `codes` is `uint8` ASCII byte value and `valid` is `bool`.
   """
   aux = _resolve_aux_ragged(aux_or_batch)
   t0, t1 = _encode_tag_name(tag)
@@ -1550,10 +1550,10 @@ def char_tag(aux_or_batch: RaggedArray | AlignmentBatch, tag: str) -> tuple[np.n
 
 
 def string_tag(aux_or_batch: RaggedArray | AlignmentBatch, tag: str) -> tuple[RaggedArray, np.ndarray]:
-  """Extract a BAM string or hex-string auxiliary tag (types ``Z/H``) via compiled scan over ragged ``aux`` bytes.
+  """Extract a BAM string or hex-string auxiliary tag (types `Z/H`) via compiled scan over ragged `aux` bytes.
 
-  Returns ``(strings, valid)`` where ``strings`` is a ``RaggedArray`` of ``uint8`` bytes (excluding
-  the trailing NUL terminator) and ``valid`` is ``bool`` distinguishing missing tags from empty strings.
+  Returns `(strings, valid)` where `strings` is a `RaggedArray` of `uint8` bytes (excluding
+  the trailing NUL terminator) and `valid` is `bool` distinguishing missing tags from empty strings.
   """
   aux = _resolve_aux_ragged(aux_or_batch)
   t0, t1 = _encode_tag_name(tag)
@@ -1573,13 +1573,13 @@ def string_tag(aux_or_batch: RaggedArray | AlignmentBatch, tag: str) -> tuple[Ra
 
 
 def array_tag(aux_or_batch: RaggedArray | AlignmentBatch, tag: str) -> tuple[RaggedArray, np.ndarray, np.ndarray]:
-  """Extract a BAM typed numeric array auxiliary tag (type ``B``) via compiled scan over ragged ``aux`` bytes.
+  """Extract a BAM typed numeric array auxiliary tag (type `B`) via compiled scan over ragged `aux` bytes.
 
-  Returns ``(payload, subtype, valid)`` where:
-    - ``payload`` is a ``RaggedArray`` of raw little-endian ``uint8`` payload bytes for each row;
-    - ``subtype`` is ``uint8[N]`` holding the exact BAM subtype ASCII code (``ord('c')``, ``ord('C')``,
-      ``ord('s')``, ``ord('S')``, ``ord('i')``, ``ord('I')``, or ``ord('f')``; ``0`` when absent);
-    - ``valid`` is ``bool[N]`` distinguishing missing tags from valid empty arrays.
+  Returns `(payload, subtype, valid)` where:
+    - `payload` is a `RaggedArray` of raw little-endian `uint8` payload bytes for each row;
+    - `subtype` is `uint8[N]` holding the exact BAM subtype ASCII code (`ord('c')`, `ord('C')`,
+      `ord('s')`, `ord('S')`, `ord('i')`, `ord('I')`, or `ord('f')`; `0` when absent);
+    - `valid` is `bool[N]` distinguishing missing tags from valid empty arrays.
   """
   aux = _resolve_aux_ragged(aux_or_batch)
   t0, t1 = _encode_tag_name(tag)
@@ -1611,7 +1611,7 @@ def array_tag(aux_or_batch: RaggedArray | AlignmentBatch, tag: str) -> tuple[Rag
 class CigarGeometry:
   """Precomputed gapless blocks, splice junctions, deletions, insertions, and clip bounds for a batch.
 
-  Enables multiple downstream locus projections (``project_loci``) or analyses over the same
+  Enables multiple downstream locus projections (`project_loci`) or analyses over the same
   fetched alignment window without re-walking CIGAR strings per variant locus.
   """
 
@@ -1650,7 +1650,7 @@ class CigarGeometry:
 
 @dataclass(frozen=True, eq=False)
 class LocusProjection:
-  """Compact multi-locus projection results over a :class:`CigarGeometry` window.
+  """Compact multi-locus projection results over a `CigarGeometry` window.
 
   Preserves anchor status, gapless query spans, deletions, splice junctions, and
   explicit insertion boundaries without baking consumer acceptance/rescue policies.
@@ -2234,7 +2234,7 @@ def _decode_bases_fill_impl(seq_vals, seq_offs, read_idx, q_start, dst_offs, as_
 def soft_clip_bounds(
   batch_or_geom: AlignmentBatch | AlignmentGeometry | CigarGeometry,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-  """Return compiled per-read clip bounds ``(left_soft, right_soft, left_hard, right_hard)``."""
+  """Return compiled per-read clip bounds `(left_soft, right_soft, left_hard, right_hard)`."""
   if isinstance(batch_or_geom, CigarGeometry):
     return (
       batch_or_geom.left_soft_clip,
@@ -2251,7 +2251,7 @@ def soft_clip_bounds(
 
 
 def cigar_geometry(batch_or_geom: AlignmentBatch | AlignmentGeometry | CigarGeometry) -> CigarGeometry:
-  """Compile-walk all CIGAR operations once into a reusable :class:`CigarGeometry`."""
+  """Compile-walk all CIGAR operations once into a reusable `CigarGeometry`."""
   if isinstance(batch_or_geom, CigarGeometry):
     return batch_or_geom
   n = len(batch_or_geom)
@@ -2379,7 +2379,7 @@ def cigar_geometry(batch_or_geom: AlignmentBatch | AlignmentGeometry | CigarGeom
 def splice_junctions(
   batch_or_geom: AlignmentBatch | AlignmentGeometry | CigarGeometry,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-  """Return per-read splice junctions ``(offsets, ref_start, ref_end, query_pos)`` from CIGAR ``N`` ops."""
+  """Return per-read splice junctions `(offsets, ref_start, ref_end, query_pos)` from CIGAR `N` ops."""
   geom = cigar_geometry(batch_or_geom)
   return (
     geom.junction_offsets,
@@ -2395,10 +2395,10 @@ def project_loci(
   locus_start: Any,
   locus_end: Any,
 ) -> LocusProjection:
-  """Project multiple reference loci onto precomputed :class:`CigarGeometry` in one compiled pass.
+  """Project multiple reference loci onto precomputed `CigarGeometry` in one compiled pass.
 
-  Handles both nonempty half-open intervals (``locus_start < locus_end``) and zero-width
-  insertion loci (``locus_start == locus_end``) with distinct anchor and insertion-boundary
+  Handles both nonempty half-open intervals (`locus_start < locus_end`) and zero-width
+  insertion loci (`locus_start == locus_end`) with distinct anchor and insertion-boundary
   semantics.
   """
   geom = cigar_geometry(geom_or_batch)
@@ -2522,10 +2522,10 @@ def decode_bases(
   *,
   as_codes: bool = False,
 ) -> RaggedArray:
-  """Unpack 4-bit BAM nibbles for ``(read_idx[k], query_start[k]:query_end[k])`` slices via compiled kernels.
+  """Unpack 4-bit BAM nibbles for `(read_idx[k], query_start[k]:query_end[k])` slices via compiled kernels.
 
-  Returns a ``RaggedArray`` of ``uint8`` ASCII IUPAC bases (``=ACMGRSVTWYHKDBN``) by default,
-  or raw 4-bit BAM codes ``0..15`` when ``as_codes=True``.
+  Returns a `RaggedArray` of `uint8` ASCII IUPAC bases (`=ACMGRSVTWYHKDBN`) by default,
+  or raw 4-bit BAM codes `0..15` when `as_codes=True`.
   """
   ridx = np.ascontiguousarray(read_idx, dtype=np.int64)
   qs = np.ascontiguousarray(query_start, dtype=np.int64)

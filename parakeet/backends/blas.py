@@ -1,9 +1,9 @@
 """Find a BLAS matrix product to call.
 
 Parakeet's own matrix product is generated code (tiled, see
-:mod:`parakeet.transforms.tiling`).  A hand-tuned BLAS is several times
+`parakeet.transforms.tiling`).  A hand-tuned BLAS is several times
 faster, and one is nearly always already loaded: the one NumPy uses.  This
-module looks for ``cblas_?gemm`` there, or in Apple's Accelerate, and hands
+module looks for `cblas_?gemm` there, or in Apple's Accelerate, and hands
 its address to compiled code; nothing is linked at build time.
 """
 
@@ -49,7 +49,7 @@ def _libraries() -> list[str]:
 
 @functools.lru_cache(maxsize=1)
 def find() -> tuple[int, int, bool, str] | None:
-  """``(address of sgemm, address of dgemm, 64-bit integers?, library)``, or None."""
+  """`(address of sgemm, address of dgemm, 64-bit integers?, library)`, or None."""
   global _thread_ctrl_buf
   _thread_ctrl_buf = None
   if os.environ.get("PARAKEET_BLAS", "1").strip().lower() in ("0", "false", "no", "off"):
@@ -100,14 +100,14 @@ def available() -> bool:
 
 
 def thread_ctrl() -> int:
-  """Pointer to ``int64_t[5] = {get_fn, set_fn, lock, depth, saved_nt}``, or 0."""
+  """Pointer to `int64_t[5] = {get_fn, set_fn, lock, depth, saved_nt}`, or 0."""
   if find() is None or _thread_ctrl_buf is None:
     return 0
   return ctypes.addressof(_thread_ctrl_buf)
 
 
 def supports_parallel_single_thread() -> bool:
-  """Return True if calling ``cblas_?gemm`` concurrently from Parakeet worker
+  """Return True if calling `cblas_?gemm` concurrently from Parakeet worker
   threads is contention-free (either via explicit single-thread BLAS switching
   or Apple's Accelerate framework)."""
   hit = find()

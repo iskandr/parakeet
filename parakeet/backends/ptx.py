@@ -1,17 +1,17 @@
 """Direct PTX emitter (PTX 7.8 / 8.4 / 8.7), dead-register tidy pass, and offline static verifier.
 
-Bypasses NVRTC for plain ``ir.ParLoop`` kernels (maps, broadcasts, transposes,
+Bypasses NVRTC for plain `ir.ParLoop` kernels (maps, broadcasts, transposes,
 gathers, Adam updates, atomic split-reductions, activations, softmax),
-``WarpRowReducePlan`` kernels (coalesced warp-shuffle row reductions such as
-LayerNorm and softmax), ``ColumnReducePlan`` kernels, and SIMT
-``SharedTilePlan`` kernels (2D/batched GEMMs and fused contractions with
+`WarpRowReducePlan` kernels (coalesced warp-shuffle row reductions such as
+LayerNorm and softmax), `ColumnReducePlan` kernels, and SIMT
+`SharedTilePlan` kernels (2D/batched GEMMs and fused contractions with
 register micro-tile FMA loops and cooperative shared-memory tiling), including
-``float16`` and ``bfloat16`` storage and inline ``float32``
-``exp``/``exp2``/``log``/``log2``/``tanh``. Kernels that use unsupported
-operations (e.g. ``float64`` transcendentals, trig/erf, 8/16-bit integer
-arithmetic, stack buffers, WMMA tensor-core / split-K / ``row_fold`` /
-``pre_checks`` schedules, or ``MonoidalTilePlan`` kernels) raise
-:class:`PtxUnsupported` and return ``None`` so ``CuPyDriver`` routes them
+`float16` and `bfloat16` storage and inline `float32`
+`exp`/`exp2`/`log`/`log2`/`tanh`. Kernels that use unsupported
+operations (e.g. `float64` transcendentals, trig/erf, 8/16-bit integer
+arithmetic, stack buffers, WMMA tensor-core / split-K / `row_fold` /
+`pre_checks` schedules, or `MonoidalTilePlan` kernels) raise
+`PtxUnsupported` and return `None` so `CuPyDriver` routes them
 cleanly through NVRTC.
 """
 
@@ -60,7 +60,7 @@ class PtxUnsupported(Exception):
 
 
 class PtxCheckError(Exception):
-  """Raised by :func:`verify_ptx` when generated PTX fails static checks."""
+  """Raised by `verify_ptx` when generated PTX fails static checks."""
 
 
 _SCALAR_REG_CLASS: dict[str, tuple[str, str, int]] = {
@@ -379,7 +379,7 @@ class PtxEmitter:
       raise PtxUnsupported(f"unsupported mov for {t.name}")
 
   def _unpack_low_precision(self, reg_b16: str, t: ScalarType) -> str:
-    """Convert raw 16-bit ``float16`` or ``bfloat16`` storage in ``.b16`` to ``.f32``."""
+    """Convert raw 16-bit `float16` or `bfloat16` storage in `.b16` to `.f32`."""
     if t.name == "float16":
       dst = self.new_f32()
       self.emit(f"cvt.f32.f16 {dst}, {reg_b16};", defs=(dst,), uses=(reg_b16,))
@@ -395,7 +395,7 @@ class PtxEmitter:
     raise PtxUnsupported(f"unsupported low-precision unpack for {t.name}")
 
   def _pack_low_precision(self, reg_f32: str, t: ScalarType) -> str:
-    """Convert ``.f32`` register to raw 16-bit ``float16`` or ``bfloat16`` in ``.b16``."""
+    """Convert `.f32` register to raw 16-bit `float16` or `bfloat16` in `.b16`."""
     cached = self._packed_low.get(reg_f32)
     if cached is not None and cached[0] == t.name:
       return cached[1]
@@ -435,7 +435,7 @@ class PtxEmitter:
     raise PtxUnsupported(f"unsupported low-precision pack for {t.name}")
 
   def _round_low_precision(self, reg_f32: str, t: ScalarType) -> str:
-    """Round an ``.f32`` value to ``float16`` or ``bfloat16`` precision and widen back to ``.f32``."""
+    """Round an `.f32` value to `float16` or `bfloat16` precision and widen back to `.f32`."""
     packed = self._pack_low_precision(reg_f32, t)
     unpacked = self._unpack_low_precision(packed, t)
     self._packed_low[unpacked] = (t.name, packed)
@@ -764,7 +764,7 @@ class PtxEmitter:
     raise PtxUnsupported(f"unsupported prim {op} on {t.name}")
 
   def _emit_scale_pow2_f32(self, p: str, k: str) -> str:
-    """Compute ``p * 2^k`` via split ``2^k1 * 2^k2`` using ``ex2.approx.ftz.f32``."""
+    """Compute `p * 2^k` via split `2^k1 * 2^k2` using `ex2.approx.ftz.f32`."""
     k_half = self.new_f32()
     k1 = self.new_f32()
     k2 = self.new_f32()
@@ -782,7 +782,7 @@ class PtxEmitter:
     return res
 
   def _emit_exp_f32(self, x: str) -> str:
-    """Inline float32 ``exp(x)`` via Cody-Waite reduction + degree-6 minimax poly."""
+    """Inline float32 `exp(x)` via Cody-Waite reduction + degree-6 minimax poly."""
     kf = self.new_f32()
     k = self.new_f32()
     neg_k = self.new_f32()
@@ -813,7 +813,7 @@ class PtxEmitter:
     return dst
 
   def _emit_exp2_f32(self, x: str) -> str:
-    """Inline float32 ``exp2(x)`` via integer/fractional split + degree-6 minimax poly."""
+    """Inline float32 `exp2(x)` via integer/fractional split + degree-6 minimax poly."""
     k = self.new_f32()
     r = self.new_f32()
     self.emit(f"cvt.rni.f32.f32 {k}, {x};", defs=(k,), uses=(x,))
@@ -845,7 +845,7 @@ class PtxEmitter:
     return dst
 
   def _emit_log_common_f32(self, x: str) -> tuple[str, str]:
-    """Decompose ``x > 0`` into ``(e_f, ln_m)`` where ``x = 2^e * m``, ``m in [sqrt(0.5), sqrt(2)]``."""
+    """Decompose `x > 0` into `(e_f, ln_m)` where `x = 2^e * m`, `m in [sqrt(0.5), sqrt(2)]`."""
     p_sub = self.new_pred()
     x_scaled = self.new_f32()
     x_norm = self.new_f32()
@@ -910,7 +910,7 @@ class PtxEmitter:
     return dst
 
   def _emit_log_f32(self, x: str) -> str:
-    """Inline float32 ``log(x)`` via exponent/mantissa extraction + odd rational series."""
+    """Inline float32 `log(x)` via exponent/mantissa extraction + odd rational series."""
     e_f, ln_m = self._emit_log_common_f32(x)
     t1 = self.new_f32()
     res = self.new_f32()
@@ -919,14 +919,14 @@ class PtxEmitter:
     return self._emit_log_specials_f32(x, res)
 
   def _emit_log2_f32(self, x: str) -> str:
-    """Inline float32 ``log2(x)`` via exponent/mantissa extraction + odd rational series."""
+    """Inline float32 `log2(x)` via exponent/mantissa extraction + odd rational series."""
     e_f, ln_m = self._emit_log_common_f32(x)
     res = self.new_f32()
     self.emit(f"fma.rn.f32 {res}, {ln_m}, {_f32_hex(_LOG2E_F32)}, {e_f};", defs=(res,), uses=(ln_m, e_f))
     return self._emit_log_specials_f32(x, res)
 
   def _emit_tanh_f32(self, x: str) -> str:
-    """Inline float32 ``tanh(x)`` using hardware ``tanh.approx.f32`` on sm_75+."""
+    """Inline float32 `tanh(x)` using hardware `tanh.approx.f32` on sm_75+."""
     if self._has_tanh_approx:
       dst = self.new_f32()
       self.emit(f"tanh.approx.f32 {dst}, {x};", defs=(dst,), uses=(x,))
@@ -1431,7 +1431,7 @@ class PtxEmitter:
       raise PtxUnsupported(f"unsupported statement {type(s).__name__}")
 
   def _emit_atomic_cas_op(self, addr: str, val: str, op: str, elt: ScalarType, *, space: str = "global") -> None:
-    """Emit an ``atom.{space}.cas.{b32,b64}`` retry loop for ``op`` on ``elt``."""
+    """Emit an `atom.{space}.cas.{b32,b64}` retry loop for `op` on `elt`."""
     is_32 = elt.itemsize == 4
     bty = "b32" if is_32 else "b64"
     uty = "u32" if is_32 else "u64"
@@ -1466,7 +1466,7 @@ class PtxEmitter:
   def emit_atomic_cas_monoid(
     self, addr: str, val: str, fold: ir.Fold, elt: ScalarType, *, space: str = "global"
   ) -> None:
-    """Emit an ``atom.{space}.cas.{b32,b64}`` retry loop for a scalar associative ``Fold``."""
+    """Emit an `atom.{space}.cas.{b32,b64}` retry loop for a scalar associative `Fold`."""
     info = analyze_fold_monoid(fold)
     if not info.associative or fold.carries or elt.name not in CUDA_ATOMIC_CAS_TYPES:
       raise PtxUnsupported(f"unsupported atomic monoid on {elt.name}")
@@ -1511,7 +1511,7 @@ class PtxEmitter:
     *,
     space: str = "global",
   ) -> None:
-    """Emit a ``global`` or ``shared`` atomic update at address register ``addr``."""
+    """Emit a `global` or `shared` atomic update at address register `addr`."""
     if atomic == "fold" and atomic_fold is not None:
       self.emit_atomic_cas_monoid(addr, val, atomic_fold, elt, space=space)
       return
@@ -1857,7 +1857,7 @@ class PtxEmitter:
     raise PtxUnsupported(f"shfl_bcast unsupported for {t.name}")
 
   def emit_selp(self, pred: str, t_reg: str, f_reg: str, t: ScalarType) -> str:
-    """Select between ``t_reg`` and ``f_reg`` under predicate ``pred`` (including ``bool``)."""
+    """Select between `t_reg` and `f_reg` under predicate `pred` (including `bool`)."""
     if t.name == "bool":
       a, np_r, b, dst = self.new_pred(), self.new_pred(), self.new_pred(), self.new_pred()
       self.emit(f"and.pred {a}, {pred}, {t_reg};", defs=(a,), uses=(pred, t_reg))
@@ -1931,7 +1931,7 @@ class PtxEmitter:
     *,
     index_tiebreak: bool = False,
   ) -> list[str]:
-    """Combine register-tuple ``acc_regs`` with ``rhs_regs`` under ``f``'s monoid law."""
+    """Combine register-tuple `acc_regs` with `rhs_regs` under `f`'s monoid law."""
     if info.primitive_op is not None and not f.combine and not f.carries:
       return [self.emit_combine(info.primitive_op, acc_regs[0], rhs_regs[0], f.a.type)]
 
@@ -2034,7 +2034,7 @@ class PtxEmitter:
           self.var_regs.pop(uid, None)
 
   def emit_shared_store(self, addr: str, val_reg: str, elt: ScalarType, offset: int = 0) -> None:
-    """Emit a ``st.shared.*`` store of ``val_reg`` (scalar of type ``elt``) to ``[addr+offset]``."""
+    """Emit a `st.shared.*` store of `val_reg` (scalar of type `elt`) to `[addr+offset]`."""
     addr_expr = f"{addr}+{offset}" if offset > 0 else addr
     if elt.name == "bool":
       tmp = self.new_b16()
@@ -2051,7 +2051,7 @@ class PtxEmitter:
     self.emit(f"st.shared.{ptx_ty} [{addr_expr}], {val_reg};", uses=(addr, val_reg), side_effect=True)
 
   def emit_shared_load(self, addr: str, elt: ScalarType, offset: int = 0) -> str:
-    """Emit a ``ld.shared.*`` load of type ``elt`` from ``[addr+offset]``."""
+    """Emit a `ld.shared.*` load of type `elt` from `[addr+offset]`."""
     addr_expr = f"{addr}+{offset}" if offset > 0 else addr
     if elt.name == "bool":
       tmp = self.new_b16()
@@ -2073,7 +2073,7 @@ class PtxEmitter:
   # ---- modern SM80 / SM90a / SM100a PTX instruction helpers ----------------
 
   def _to_shared_u32(self, sh_addr_r: str) -> str:
-    """Narrow a 64-bit ``.shared`` state-space register to 32-bit ``.b32`` if needed."""
+    """Narrow a 64-bit `.shared` state-space register to 32-bit `.b32` if needed."""
     if self.reg_types.get(sh_addr_r) == ".b64":
       sh32 = self.new_b32()
       self.emit(f"cvt.u32.u64 {sh32}, {sh_addr_r};", defs=(sh32,), uses=(sh_addr_r,))
@@ -2081,7 +2081,7 @@ class PtxEmitter:
     return sh_addr_r
 
   def emit_cvta_to_shared(self, generic_addr_r: str) -> str:
-    """Convert a generic 64-bit pointer into a 32-bit ``.shared`` state-space address."""
+    """Convert a generic 64-bit pointer into a 32-bit `.shared` state-space address."""
     sh64 = self.new_b64()
     sh32 = self.new_b32()
     self.emit(f"cvta.to.shared.u64 {sh64}, {generic_addr_r};", defs=(sh64,), uses=(generic_addr_r,))
@@ -2089,7 +2089,7 @@ class PtxEmitter:
     return sh32
 
   def emit_cp_async(self, dst_sh_r: str, src_g_r: str, nbytes: int, *, cache_op: str = "ca") -> None:
-    """Emit ``cp.async.{ca,cg}.shared.global [dst], [src], nbytes;`` (``sm_80+``)."""
+    """Emit `cp.async.{ca,cg}.shared.global [dst], [src], nbytes;` (`sm_80+`)."""
     if cache_op not in ("ca", "cg"):
       raise ValueError(f"cp.async cache_op must be 'ca' or 'cg', got {cache_op!r}")
     if cache_op == "cg" and nbytes != 16:
@@ -2104,11 +2104,11 @@ class PtxEmitter:
     )
 
   def emit_cp_async_commit(self) -> None:
-    """Emit ``cp.async.commit_group;`` (``sm_80+``)."""
+    """Emit `cp.async.commit_group;` (`sm_80+`)."""
     self.emit("cp.async.commit_group;", side_effect=True)
 
   def emit_cp_async_wait(self, n: int = 0) -> None:
-    """Emit ``cp.async.wait_group n;`` (``sm_80+``)."""
+    """Emit `cp.async.wait_group n;` (`sm_80+`)."""
     if not isinstance(n, int) or isinstance(n, bool) or n < 0:
       raise ValueError(f"cp.async.wait_group requires non-negative integer, got {n!r}")
     self.emit(f"cp.async.wait_group {n};", side_effect=True)
@@ -2116,7 +2116,7 @@ class PtxEmitter:
   def emit_ldmatrix_x4(
     self, dst_regs: tuple[str, str, str, str] | list[str], sh_addr_r: str, *, trans: bool = False
   ) -> None:
-    """Emit ``ldmatrix.sync.aligned.m8n8.x4{.trans}.shared.b16 {r0..r3}, [addr];`` (``sm_75+``)."""
+    """Emit `ldmatrix.sync.aligned.m8n8.x4{.trans}.shared.b16 {r0..r3}, [addr];` (`sm_75+`)."""
     if len(dst_regs) != 4:
       raise ValueError(f"ldmatrix.x4 requires 4 destination registers, got {len(dst_regs)}")
     sh_op = self._to_shared_u32(sh_addr_r)
@@ -2127,7 +2127,7 @@ class PtxEmitter:
   def emit_stmatrix_x4(
     self, sh_addr_r: str, src_regs: tuple[str, str, str, str] | list[str], *, trans: bool = False
   ) -> None:
-    """Emit ``stmatrix.sync.aligned.m8n8.x4{.trans}.shared::cta.b16 [addr], {r0..r3};`` (``sm_90a+``)."""
+    """Emit `stmatrix.sync.aligned.m8n8.x4{.trans}.shared::cta.b16 [addr], {r0..r3};` (`sm_90a+`)."""
     if len(src_regs) != 4:
       raise ValueError(f"stmatrix.x4 requires 4 source registers, got {len(src_regs)}")
     sh_op = self._to_shared_u32(sh_addr_r)
@@ -2146,7 +2146,7 @@ class PtxEmitter:
     b_regs: tuple[str, str] | list[str],
     c_regs: tuple[str, str, str, str] | list[str],
   ) -> None:
-    """Emit ``mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32`` (``sm_80+``)."""
+    """Emit `mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32` (`sm_80+`)."""
     if len(d_regs) != 4 or len(a_regs) != 4 or len(b_regs) != 2 or len(c_regs) != 4:
       raise ValueError("mma.sync.m16n8k8.tf32 requires 4 d, 4 a, 2 b, 4 c registers")
     d0, d1, d2, d3 = d_regs
@@ -2171,7 +2171,7 @@ class PtxEmitter:
     ab_type: str = "f16",
     cd_type: str = "f32",
   ) -> None:
-    """Emit ``mma.sync.aligned.m16n8k16.row.col.{cd}.{ab}.{ab}.{cd}`` (``sm_80+``)."""
+    """Emit `mma.sync.aligned.m16n8k16.row.col.{cd}.{ab}.{ab}.{cd}` (`sm_80+`)."""
     if len(d_regs) != 4 or len(a_regs) != 4 or len(b_regs) != 2 or len(c_regs) != 4:
       raise ValueError("mma.sync.m16n8k16 requires 4 d, 4 a, 2 b, 4 c registers")
     if ab_type not in ("f16", "bf16"):
@@ -2191,13 +2191,13 @@ class PtxEmitter:
     )
 
   def emit_mbarrier_init(self, mbar_r: str, count_r: str | int) -> None:
-    """Emit ``mbarrier.init.shared.b64 [mbar], count;`` (``sm_80+``)."""
+    """Emit `mbarrier.init.shared.b64 [mbar], count;` (`sm_80+`)."""
     sh_op = self._to_shared_u32(mbar_r)
     uses = (sh_op, count_r) if isinstance(count_r, str) else (sh_op,)
     self.emit(f"mbarrier.init.shared.b64 [{sh_op}], {count_r};", uses=uses, side_effect=True)
 
   def emit_mbarrier_arrive_expect_tx(self, mbar_r: str, tx_bytes_r: str | int, *, state_r: str | None = None) -> None:
-    """Emit ``mbarrier.arrive.expect_tx.shared::cta.b64 dst, [mbar], tx_bytes;`` (``sm_90+``)."""
+    """Emit `mbarrier.arrive.expect_tx.shared::cta.b64 dst, [mbar], tx_bytes;` (`sm_90+`)."""
     sh_op = self._to_shared_u32(mbar_r)
     dst = state_r if state_r is not None else "_"
     defs = (state_r,) if state_r is not None else ()
@@ -2210,7 +2210,7 @@ class PtxEmitter:
     )
 
   def emit_mbarrier_test_wait_parity(self, pred_r: str, mbar_r: str, parity_r: str | int) -> None:
-    """Emit ``mbarrier.test_wait.parity.shared.b64 pred, [mbar], parity;`` (``sm_80+``)."""
+    """Emit `mbarrier.test_wait.parity.shared.b64 pred, [mbar], parity;` (`sm_80+`)."""
     sh_op = self._to_shared_u32(mbar_r)
     uses = (sh_op, parity_r) if isinstance(parity_r, str) else (sh_op,)
     self.emit(
@@ -2221,7 +2221,7 @@ class PtxEmitter:
     )
 
   def emit_mbarrier_try_wait_parity(self, pred_r: str, mbar_r: str, parity_r: str | int) -> None:
-    """Emit ``mbarrier.try_wait.parity.shared.b64 pred, [mbar], parity;`` (``sm_90+``, PTX 7.8+)."""
+    """Emit `mbarrier.try_wait.parity.shared.b64 pred, [mbar], parity;` (`sm_90+`, PTX 7.8+)."""
     sh_op = self._to_shared_u32(mbar_r)
     uses = (sh_op, parity_r) if isinstance(parity_r, str) else (sh_op,)
     self.emit(
@@ -2234,8 +2234,8 @@ class PtxEmitter:
   def emit_mbarrier_wait_parity(self, mbar_r: str, parity_r: str | int) -> None:
     """Emit an arch-appropriate mbarrier parity polling loop.
 
-    Uses ``mbarrier.try_wait.parity.shared.b64`` on ``sm_90+`` (PTX ISA §9.7.15.16.19)
-    and ``mbarrier.test_wait.parity.shared.b64`` on Ampere/Ada (``sm_80``/``sm_89``).
+    Uses `mbarrier.try_wait.parity.shared.b64` on `sm_90+` (PTX ISA §9.7.15.16.19)
+    and `mbarrier.test_wait.parity.shared.b64` on Ampere/Ada (`sm_80`/`sm_89`).
     """
     sm = _parse_sm_number(self.arch)
     lbl = self.new_label("mbar_wait")
@@ -2248,11 +2248,11 @@ class PtxEmitter:
     self.emit(f"@!{p_done} bra {lbl};", uses=(p_done,), side_effect=True)
 
   def emit_fence_proxy_async_shared(self) -> None:
-    """Emit ``fence.proxy.async.shared::cta;`` (``sm_90+``)."""
+    """Emit `fence.proxy.async.shared::cta;` (`sm_90+`)."""
     self.emit("fence.proxy.async.shared::cta;", side_effect=True)
 
   def emit_tma_load_2d(self, dst_sh_r: str, desc_r: str, mbar_r: str, coord0_r: str, coord1_r: str) -> None:
-    """Emit 2D TMA tensor load ``cp.async.bulk.tensor.2d.shared::cluster.global...`` (``sm_90+``)."""
+    """Emit 2D TMA tensor load `cp.async.bulk.tensor.2d.shared::cluster.global...` (`sm_90+`)."""
     sh_op = self._to_shared_u32(dst_sh_r)
     mbar_op = self._to_shared_u32(mbar_r)
     self.emit(
@@ -2263,7 +2263,7 @@ class PtxEmitter:
     )
 
   def emit_tma_store_2d(self, desc_r: str, src_sh_r: str, coord0_r: str, coord1_r: str) -> None:
-    """Emit 2D TMA tensor store ``cp.async.bulk.tensor.2d.global.shared::cta.bulk_group`` (``sm_90+``)."""
+    """Emit 2D TMA tensor store `cp.async.bulk.tensor.2d.global.shared::cta.bulk_group` (`sm_90+`)."""
     sh_op = self._to_shared_u32(src_sh_r)
     self.emit(
       f"cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [{desc_r}, {{{coord0_r}, {coord1_r}}}], [{sh_op}];",
@@ -2272,28 +2272,28 @@ class PtxEmitter:
     )
 
   def emit_setmaxnreg(self, nregs: int, *, dec: bool = True) -> None:
-    """Emit ``setmaxnreg.{dec,inc}.sync.aligned.u32 nregs;`` (``sm_90a+``)."""
+    """Emit `setmaxnreg.{dec,inc}.sync.aligned.u32 nregs;` (`sm_90a+`)."""
     if not isinstance(nregs, int) or isinstance(nregs, bool) or nregs < 24 or nregs > 256 or nregs % 8 != 0:
       raise ValueError(f"setmaxnreg requires register count divisible by 8 in [24, 256], got {nregs!r}")
     direction = "dec" if dec else "inc"
     self.emit(f"setmaxnreg.{direction}.sync.aligned.u32 {nregs};", side_effect=True)
 
   def emit_wgmma_fence(self) -> None:
-    """Emit ``wgmma.fence.sync.aligned;`` (``sm_90a+``)."""
+    """Emit `wgmma.fence.sync.aligned;` (`sm_90a+`)."""
     self.emit("wgmma.fence.sync.aligned;", side_effect=True)
 
   def emit_wgmma_commit_group(self) -> None:
-    """Emit ``wgmma.commit_group.sync.aligned;`` (``sm_90a+``)."""
+    """Emit `wgmma.commit_group.sync.aligned;` (`sm_90a+`)."""
     self.emit("wgmma.commit_group.sync.aligned;", side_effect=True)
 
   def emit_wgmma_wait_group(self, n: int = 0) -> None:
-    """Emit ``wgmma.wait_group.sync.aligned n;`` (``sm_90a+``)."""
+    """Emit `wgmma.wait_group.sync.aligned n;` (`sm_90a+`)."""
     if not isinstance(n, int) or isinstance(n, bool) or n < 0:
       raise ValueError(f"wgmma.wait_group requires non-negative integer, got {n!r}")
     self.emit(f"wgmma.wait_group.sync.aligned {n};", side_effect=True)
 
   def emit_tcgen05_alloc(self, dst_sh_r: str, n_cols: int | str, *, cta_group: int = 1) -> None:
-    """Emit ``tcgen05.alloc.cta_group::{1,2}.sync.aligned.shared::cta.b32 [dst], n_cols;`` (``sm_100a+``)."""
+    """Emit `tcgen05.alloc.cta_group::{1,2}.sync.aligned.shared::cta.b32 [dst], n_cols;` (`sm_100a+`)."""
     if cta_group not in (1, 2):
       raise ValueError(f"tcgen05.alloc cta_group must be 1 or 2, got {cta_group!r}")
     if isinstance(n_cols, int) and (
@@ -2309,7 +2309,7 @@ class PtxEmitter:
     )
 
   def emit_tcgen05_dealloc(self, taddr_r: str, n_cols: int | str, *, cta_group: int = 1) -> None:
-    """Emit ``tcgen05.dealloc.cta_group::{1,2}.sync.aligned.b32 taddr, n_cols;`` (``sm_100a+``)."""
+    """Emit `tcgen05.dealloc.cta_group::{1,2}.sync.aligned.b32 taddr, n_cols;` (`sm_100a+`)."""
     if cta_group not in (1, 2):
       raise ValueError(f"tcgen05.dealloc cta_group must be 1 or 2, got {cta_group!r}")
     if isinstance(n_cols, int) and (
@@ -2324,7 +2324,7 @@ class PtxEmitter:
     )
 
   def emit_tcgen05_commit(self, mbar_r: str, *, cta_group: int = 1, multicast_mask_r: str | None = None) -> None:
-    """Emit ``tcgen05.commit.cta_group::{1,2}.mbarrier::arrive::one.shared::cluster...`` (``sm_100a+``)."""
+    """Emit `tcgen05.commit.cta_group::{1,2}.mbarrier::arrive::one.shared::cluster...` (`sm_100a+`)."""
     if cta_group not in (1, 2):
       raise ValueError(f"tcgen05.commit cta_group must be 1 or 2, got {cta_group!r}")
     mbar_op = self._to_shared_u32(mbar_r)
@@ -2343,7 +2343,7 @@ class PtxEmitter:
       )
 
   def emit_clc_try_cancel(self, dst_sh_r: str, mbar_r: str, *, multicast: bool = False) -> None:
-    """Emit ``clusterlaunchcontrol.try_cancel.async...`` (``sm_100a+``)."""
+    """Emit `clusterlaunchcontrol.try_cancel.async...` (`sm_100a+`)."""
     sh_op = self._to_shared_u32(dst_sh_r)
     mbar_op = self._to_shared_u32(mbar_r)
     mc = ".multicast::cluster::all" if multicast else ""
@@ -2354,7 +2354,7 @@ class PtxEmitter:
     )
 
   def emit_clc_query_cancel(self, dst_r: str, response_r: str | tuple[str, str], *, query: str = "is_canceled") -> None:
-    """Emit ``clusterlaunchcontrol.query_cancel.{is_canceled,get_first_ctaid::{x,y,z}}`` (``sm_100a+``)."""
+    """Emit `clusterlaunchcontrol.query_cancel.{is_canceled,get_first_ctaid::{x,y,z}}` (`sm_100a+`)."""
     if isinstance(response_r, tuple):
       if len(response_r) != 2:
         raise ValueError(f"response_r tuple must have 2 .b64 registers, got {len(response_r)}")
@@ -2383,9 +2383,9 @@ def _expr_has_uid(e: ir.Expr, uid: int) -> bool:
 
 
 def _affine_unit_base(expr: ir.Expr, iv_uid: int, affine_vars: dict[int, ir.Expr]) -> tuple[bool, ir.Expr | None]:
-  """Check whether ``expr`` is either invariant in ``iv_uid`` (returns ``(True, None)``)
-  or strictly affine with coefficient +1 in ``iv_uid`` (returns ``(True, base_expr)``
-  so ``expr(iv + k) == base_expr + iv + k`` for all ``k``)."""
+  """Check whether `expr` is either invariant in `iv_uid` (returns `(True, None)`)
+  or strictly affine with coefficient +1 in `iv_uid` (returns `(True, base_expr)`
+  so `expr(iv + k) == base_expr + iv + k` for all `k`)."""
   if isinstance(expr, ir.Var):
     if expr.uid == iv_uid:
       return True, ir.Const(0, ops.I)
@@ -2432,11 +2432,11 @@ def _match_ptx_vec4_map(
   gs_inner: list[ir.Stmt],
   plan: KernelPlan,
 ) -> tuple[dict[int, ir.Expr], list[tuple[ir.Var, ir.Expr]], list[ir.Expr]] | None:
-  """Return ``(affine_vars, vec_base_pairs, if_bounds)`` when ``gs_inner`` is safe to emit as a
-  4-wide ``v4.f32`` vectorized grid-stride loop with a runtime 16-byte alignment guard.
+  """Return `(affine_vars, vec_base_pairs, if_bounds)` when `gs_inner` is safe to emit as a
+  4-wide `v4.f32` vectorized grid-stride loop with a runtime 16-byte alignment guard.
 
-  For ``gs_kind == "flat"``, also supports pure binary-search ``If(lt(gs_iv, bound), then, orelse)``
-  trees (such as batched multi-tensor Adam/elementwise kernels), checking ``(bound & 3) == 0`` in
+  For `gs_kind == "flat"`, also supports pure binary-search `If(lt(gs_iv, bound), then, orelse)`
+  trees (such as batched multi-tensor Adam/elementwise kernels), checking `(bound & 3) == 0` in
   the entry alignment mask so all 4 lanes always take the same branch.
   """
   if not plan.extra.get("disjoint_ro"):
@@ -2451,7 +2451,7 @@ def _match_ptx_vec4_map(
   n_vec_mem = 0
 
   def _check_expr_no_iv(e: ir.Expr) -> bool:
-    """Return True if ``e`` only uses ``gs_iv`` / ``affine_vars`` inside valid float32 Load indices."""
+    """Return True if `e` only uses `gs_iv` / `affine_vars` inside valid float32 Load indices."""
     nonlocal n_vec_mem
     if isinstance(e, ir.Load):
       ok, base = _affine_unit_base(e.index, gs_iv.uid, affine_vars)
@@ -2588,7 +2588,7 @@ def _emit_ptx_vec4_stmts(
   gs_inner: list[ir.Stmt],
   affine_vars: dict[int, ir.Expr],
 ) -> None:
-  """Emit 4-wide vectorized PTX (``ld.global.{nc.}v4.f32`` / ``st.global.v4.f32``) for ``gs_inner``."""
+  """Emit 4-wide vectorized PTX (`ld.global.{nc.}v4.f32` / `st.global.v4.f32`) for `gs_inner`."""
   em._cse.clear()
   lane_regs: dict[int, tuple[str, str, str, str]] = {}
   load_v4_cache: dict[tuple[int, str], tuple[str, str, str, str]] = {}
@@ -3035,7 +3035,7 @@ def _prepare_ptx_divmod_dim(em: PtxEmitter, dim_expr: ir.Expr | None, dim_reg: s
 
 
 def _emit_ptx_divmod_u64(em: PtxEmitter, coord_r: str, desc: tuple, q_dst: str, rem_dst: str) -> None:
-  """Emit exact unsigned ``q_dst = coord_r // d`` and ``rem_dst = coord_r % d`` for ``coord_r >= 0``."""
+  """Emit exact unsigned `q_dst = coord_r // d` and `rem_dst = coord_r % d` for `coord_r >= 0`."""
   kind = desc[0]
   if kind == "const_one":
     em.emit(f"mov.b64 {q_dst}, {coord_r};", defs=(q_dst,), uses=(coord_r,))
@@ -3102,7 +3102,7 @@ def _emit_ptx_divmod_u64(em: PtxEmitter, coord_r: str, desc: tuple, q_dst: str, 
 
 
 def _prepare_ptx_unravel_dims(em: PtxEmitter, shape: tuple[ir.Expr, ...]) -> list[tuple[int, tuple]]:
-  """Hoist fast-divmod descriptors for ``shape[1:]`` before an unravel loop."""
+  """Hoist fast-divmod descriptors for `shape[1:]` before an unravel loop."""
   return [(ax, _prepare_ptx_divmod_dim(em, shape[ax])) for ax in reversed(range(1, len(shape)))]
 
 
@@ -3114,7 +3114,7 @@ def _emit_ptx_unravel(
   *,
   prepared: list[tuple[int, tuple]] | None = None,
 ) -> None:
-  """Unravel non-negative 64-bit ``flat_r`` into row-major coordinates ``indices`` over ``shape``."""
+  """Unravel non-negative 64-bit `flat_r` into row-major coordinates `indices` over `shape`."""
   if len(indices) == 1:
     idx0_r = em.ensure_var_reg(indices[0])
     em.emit(f"mov.b64 {idx0_r}, {flat_r};", defs=(idx0_r,), uses=(flat_r,))
@@ -3136,9 +3136,9 @@ def _flatten_row_major_red_axes(
   red_body: list[ir.Stmt],
   folds: list[ir.Fold],
 ) -> tuple[ir.Var, list[ir.Stmt], list[ir.Fold]] | None:
-  """When a multi-axis column reduction only uses ``red_index`` via row-major flat
-  expressions ``i0*D1 + i1`` or ``i0*(D1*S) + i1*S`` (e.g. ``(b*T + t)*C + col``),
-  rewrite those directly in terms of a single ``flat_row`` variable so the PTX inner
+  """When a multi-axis column reduction only uses `red_index` via row-major flat
+  expressions `i0*D1 + i1` or `i0*(D1*S) + i1*S` (e.g. `(b*T + t)*C + col`),
+  rewrite those directly in terms of a single `flat_row` variable so the PTX inner
   loop eliminates all per-iteration 64-bit div/mod unravels."""
   if len(red_index) != 2:
     return None
@@ -3244,7 +3244,7 @@ def _flatten_row_major_red_axes(
 
 
 def _is_mult_of_c_or_4(expr: ir.Expr, c_expr: ir.Expr) -> bool:
-  """Return True if ``expr`` is provably a multiple of 4 whenever ``(c_expr & 3) == 0``."""
+  """Return True if `expr` is provably a multiple of 4 whenever `(c_expr & 3) == 0`."""
   if repr(expr) == repr(c_expr):
     return True
   if isinstance(expr, ir.Const):
@@ -3266,8 +3266,8 @@ def _split_col_red_align_guards(
   c_expr: ir.Expr,
   param_uids: frozenset[int],
 ) -> list[ir.Expr] | None:
-  """Return loop-invariant scalar expressions whose ``(e & 3) == 0`` guarantees ``(expr & 3) == 0``
-  whenever ``(c_expr & 3) == 0``, or ``None`` if ``expr`` cannot be statically/entry-guarded."""
+  """Return loop-invariant scalar expressions whose `(e & 3) == 0` guarantees `(expr & 3) == 0`
+  whenever `(c_expr & 3) == 0`, or `None` if `expr` cannot be statically/entry-guarded."""
   if _is_mult_of_c_or_4(expr, c_expr):
     return []
   terms: list[ir.Expr] = []
@@ -3306,12 +3306,12 @@ def _match_col_red_vec4(
   step_folds: list[ir.Fold],
   param_uids: frozenset[int] = frozenset(),
 ) -> tuple[list[ir.Var], list[ir.Expr]] | None:
-  """Check whether a column_reduce step body can be vectorized 4-wide along ``col_var``
-  using 128-bit ``v4.f32`` loads and stores.
+  """Check whether a column_reduce step body can be vectorized 4-wide along `col_var`
+  using 128-bit `v4.f32` loads and stores.
 
-  Returns ``(vec_bufs, align_exprs)`` (float32 buffers to guard for 16-byte alignment and
+  Returns `(vec_bufs, align_exprs)` (float32 buffers to guard for 16-byte alignment and
   loop-invariant offset expressions to guard for 4-element alignment at kernel entry),
-  or ``None`` if not eligible.
+  or `None` if not eligible.
   """
   col_uid = col_var.uid
   affine_vars: dict[int, ir.Expr] = {}
@@ -3402,7 +3402,7 @@ def _emit_col_red_vec4_step(
   infos: list,
   v4_accs: list[list[str]],
 ) -> None:
-  """Emit one 4-column vectorized step of ``column_reduce`` using ``v4.f32`` loads/stores."""
+  """Emit one 4-column vectorized step of `column_reduce` using `v4.f32` loads/stores."""
   col_uid = col_var.uid
   affine_vars: dict[int, ir.Expr] = {}
   v4_vars: dict[int, tuple[str, str, str, str]] = {}
@@ -4849,8 +4849,8 @@ def _prepare_scoped_locals(em: PtxEmitter, stmts: list[ir.Stmt], skip_uids: set[
 
 
 def _match_fma_stage_mul(stplan: ir.SharedTilePlan) -> tuple[int, int] | None:
-  """If ``stplan`` is a pure single-fold float32/float64 ``acc += sv_a * sv_b`` contraction,
-  return ``(stage_idx_a, stage_idx_b)`` so the micro-tile emits direct ``fma.rn.{f32,f64}``."""
+  """If `stplan` is a pure single-fold float32/float64 `acc += sv_a * sv_b` contraction,
+  return `(stage_idx_a, stage_idx_b)` so the micro-tile emits direct `fma.rn.{f32,f64}`."""
   if stplan.has_mixed_loads or len(stplan.mixed_folds) != 1:
     return None
   f = stplan.mixed_folds[0]
@@ -4909,7 +4909,7 @@ def _emit_shared_tile_fold_step(
   p_first_k: str | None,
   base_skip: set[int],
 ) -> None:
-  """Emit one accumulation step updating ``acc_r`` (and any carried ``pacc_rs``)."""
+  """Emit one accumulation step updating `acc_r` (and any carried `pacc_rs`)."""
   acc_t = f.a.type
   if not f.combine and not f.carries and f.op is not None:
     comb = em.emit_combine(f.op, acc_r, val_r, acc_t)
@@ -4976,9 +4976,9 @@ def _pick_ptx_simt_swizzle(
 ) -> tuple[str, int]:
   """Choose bank-conflict-free XOR swizzle mode and row stride for a 2D SIMT SMEM tile.
 
-  Applies XOR swizzling for power-of-two ``fast_dim >= 32`` on 16-bit and 32-bit
+  Applies XOR swizzling for power-of-two `fast_dim >= 32` on 16-bit and 32-bit
   stages (eliminating padding while maintaining zero SMEM bank conflicts). Returns
-  ``("", 0)`` when ``fast_dim < 32`` or non-eligible so the caller uses padded stride.
+  `("", 0)` when `fast_dim < 32` or non-eligible so the caller uses padded stride.
   """
   if fast_dim < 32 or (fast_dim & (fast_dim - 1)) != 0 or itemsize not in (2, 4):
     return "", 0
@@ -5009,7 +5009,7 @@ def _swizzle_mask_const(row: int, swiz_mode: str) -> int:
 
 
 def _emit_ptx_swizzle_mask(em: PtxEmitter, row_r: str, swiz_mode: str) -> str:
-  """Emit PTX ``and.b64`` / ``shl.b64`` instructions for the row-dependent XOR swizzle mask."""
+  """Emit PTX `and.b64` / `shl.b64` instructions for the row-dependent XOR swizzle mask."""
   if swiz_mode == "xor32_vec4":
     t0, t1 = em.new_b64(), em.new_b64()
     em.emit(f"and.b64 {t0}, {row_r}, 7;", defs=(t0,), uses=(row_r,))
@@ -5044,7 +5044,7 @@ def _emit_ptx_swizzle_mask(em: PtxEmitter, row_r: str, swiz_mode: str) -> str:
 
 
 def _emit_ptx_swizzle_col(em: PtxEmitter, row_r: str, col_r: str, swiz_mode: str) -> str:
-  """Return swizzled column register ``col_r ^ mask(row_r)`` (or ``col_r`` when unswizzled)."""
+  """Return swizzled column register `col_r ^ mask(row_r)` (or `col_r` when unswizzled)."""
   if not swiz_mode:
     return col_r
   mask_r = _emit_ptx_swizzle_mask(em, row_r, swiz_mode)
@@ -5061,7 +5061,7 @@ def _plan_ptx_simt_stages(
   *,
   arch_has_cp_async: bool,
 ) -> tuple[list[dict], int]:
-  """Plan per-stage SMEM orientation, XOR swizzle / padding, ``cp.async`` width,
+  """Plan per-stage SMEM orientation, XOR swizzle / padding, `cp.async` width,
   and 16-byte-aligned byte offsets for one pipeline slot."""
   layouts: list[dict] = []
   rel_off = 0
@@ -5165,14 +5165,14 @@ def _plan_ptx_simt_stages(
 
 
 def _emit_shared_tile_entry(plan: KernelPlan, entry_name: str, *, arch: str = "sm_80") -> PtxEntry:
-  """Emit direct PTX for a general SIMT ``SharedTilePlan`` block-tiled contraction kernel.
+  """Emit direct PTX for a general SIMT `SharedTilePlan` block-tiled contraction kernel.
 
-  Supports arbitrary user-defined ``TileStage`` prologues, ``mixed_body`` / ``mixed_folds``
+  Supports arbitrary user-defined `TileStage` prologues, `mixed_body` / `mixed_folds`
   (including custom semirings and multi-carry folds), arbitrary epilogues, dynamic
-  ``.extern .shared`` memory, 2/3-stage ``cp.async.{cg,ca}`` circular pipelining on
-  ``sm_80+`` (with clean 1-stage synchronous fallback on ``sm_75`` and per-stage
+  `.extern .shared` memory, 2/3-stage `cp.async.{cg,ca}` circular pipelining on
+  `sm_80+` (with clean 1-stage synchronous fallback on `sm_75` and per-stage
   synchronous fallback for fused prologues), bank-conflict-free XOR swizzling, L2
-  boustrophedon (snake) CTA swizzling, and ``8x8`` (``128x128x16``) micro-tiling.
+  boustrophedon (snake) CTA swizzling, and `8x8` (`128x128x16`) micro-tiling.
   """
   stplan = plan.loop.shared_tile
   tiled_meta = plan.extra.get("tiled")
@@ -6402,7 +6402,7 @@ def ptx_tidy(entry: PtxEntry) -> PtxEntry:
 
 
 def format_ptx_entry(entry: PtxEntry) -> str:
-  """Serialize one :class:`PtxEntry` to a ``.visible .entry`` PTX block."""
+  """Serialize one `PtxEntry` to a `.visible .entry` PTX block."""
   param_lines = [f"  .param {pty} {pname}" for pty, pname in entry.params]
   lines = [f".visible .entry {entry.name}(", ",\n".join(param_lines), ")", "{"]
 
@@ -6450,11 +6450,11 @@ def bundle_ptx_module(
   *,
   dyn_smem_align: int = 16,
 ) -> str:
-  """Wrap one or more serialized ``.visible .entry`` bodies into a PTX module.
+  """Wrap one or more serialized `.visible .entry` bodies into a PTX module.
 
-  PTX requires ``.extern .shared`` declarations at module scope (not inside
-  ``.entry``).  Whenever any entry body references ``parakeet_dyn_smem``, emit
-  one module-scope ``.extern .shared .align <dyn_smem_align> .b8 parakeet_dyn_smem[];``.
+  PTX requires `.extern .shared` declarations at module scope (not inside
+  `.entry`).  Whenever any entry body references `parakeet_dyn_smem`, emit
+  one module-scope `.extern .shared .align <dyn_smem_align> .b8 parakeet_dyn_smem[];`.
   """
   ver = version if version else default_ptx_version_for_arch(arch)
   header = f".version {ver}\n.target {arch}\n.address_size 64\n"
@@ -6464,7 +6464,7 @@ def bundle_ptx_module(
 
 
 def _emit_block_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "sm_80") -> PtxEntry:
-  """Emit Direct PTX for ``BlockReducePlan`` (coalesced 256-thread grid-stride block reduction)."""
+  """Emit Direct PTX for `BlockReducePlan` (coalesced 256-thread grid-stride block reduction)."""
   bp = plan.loop.block_reduce
   if bp is None or not bp.folds:
     raise PtxUnsupported("missing block_reduce plan")
@@ -6793,7 +6793,7 @@ def _emit_block_reduce_entry(plan: KernelPlan, entry_name: str, *, arch: str = "
 
 
 def _emit_block_filter_entry(plan: KernelPlan, entry_name: str, *, arch: str = "sm_80") -> PtxEntry:
-  """Emit Direct PTX for ``BlockFilterPlan`` (coalesced 256-thread warp-ballot stream compaction)."""
+  """Emit Direct PTX for `BlockFilterPlan` (coalesced 256-thread warp-ballot stream compaction)."""
   bf = plan.loop.block_filter
   if bf is None or not isinstance(bf.n, (ir.Const, ir.Var)):
     raise PtxUnsupported("missing block_filter plan")
@@ -7123,7 +7123,7 @@ def _emit_block_filter_entry(plan: KernelPlan, entry_name: str, *, arch: str = "
 
 
 def _emit_block_scatter_entry(plan: KernelPlan, entry_name: str, *, arch: str = "sm_80") -> PtxEntry:
-  """Direct PTX emitter for coalesced multi-block SMEM-privatized ``BlockScatterPlan``."""
+  """Direct PTX emitter for coalesced multi-block SMEM-privatized `BlockScatterPlan`."""
   bs = plan.loop.block_scatter
   if bs is None or not bs.updates:
     raise PtxUnsupported("missing block_scatter plan")
@@ -7385,7 +7385,7 @@ def _emit_block_scatter_entry(plan: KernelPlan, entry_name: str, *, arch: str = 
 
 
 def emit_ptx_entry_body(plan: KernelPlan, entry_name: str = "parakeet_kernel", arch: str = "sm_80") -> str | None:
-  """Try to emit a tidied ``.visible .entry`` body for ``plan``; return ``None`` on fallback."""
+  """Try to emit a tidied `.visible .entry` body for `plan`; return `None` on fallback."""
   if not isinstance(plan.loop, ir.ParLoop):
     cached_ptx = plan.extra.get("_cached_ptx_body")
     cached_arch = plan.extra.get("_cached_ptx_arch")
@@ -7433,7 +7433,7 @@ def emit_ptx_kernel(
   arch: str = "sm_80",
   version: str | None = None,
 ) -> str | None:
-  """Emit a complete standalone PTX module for ``plan``, or ``None`` if unsupported."""
+  """Emit a complete standalone PTX module for `plan`, or `None` if unsupported."""
   body = emit_ptx_entry_body(plan, entry_name=entry_name, arch=arch)
   if body is None:
     return None
@@ -7480,7 +7480,7 @@ _PTX_TARGET_RE = re.compile(r"^sm_(\d+)([af]?)$")
 
 
 def _split_top_level_operands(operand_str: str) -> list[str]:
-  """Split a PTX operand list on commas outside ``[...]`` and ``{...}``."""
+  """Split a PTX operand list on commas outside `[...]` and `{...}`."""
   if not operand_str.strip():
     return []
   parts: list[str] = []
@@ -7947,7 +7947,7 @@ def ptx_check(ptx_source: str) -> list[str]:
 
 
 def verify_ptx(ptx_source: str) -> None:
-  """Raise :class:`PtxCheckError` if ``ptx_source`` fails static validation."""
+  """Raise `PtxCheckError` if `ptx_source` fails static validation."""
   errs = ptx_check(ptx_source)
   if errs:
     raise PtxCheckError("\n".join(errs[:10]))

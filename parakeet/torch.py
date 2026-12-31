@@ -85,7 +85,7 @@ def _current_cuda_device_id() -> int:
 
 
 def from_torch(value, *, _cuda_device_id: int | None = None):
-  """Borrow a dense tensor directly via NumPy (CPU) or ``data_ptr()`` (CUDA)."""
+  """Borrow a dense tensor directly via NumPy (CPU) or `data_ptr()` (CUDA)."""
   global _BF16_NP_DTYPE, _CUDA_DEVICE_CLS
   if _TORCH is None:
     _ensure_torch()
@@ -173,7 +173,7 @@ _TORCH_CURRENT_STREAM = None
 
 
 def torch_stream_active() -> bool:
-  """Return True if this thread is already inside a :func:`torch_stream` context."""
+  """Return True if this thread is already inside a `torch_stream` context."""
   return getattr(_STREAM_STATE, "depth", 0) > 0
 
 

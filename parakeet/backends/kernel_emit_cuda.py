@@ -1,10 +1,10 @@
-"""Thin stateless CUDA C++ & C++17 Simulator emitter over verified :mod:`kernel_ir` (#761).
+"""Thin stateless CUDA C++ & C++17 Simulator emitter over verified `kernel_ir` (#761).
 
-Consumes verified :class:`~parakeet.backends.kernel_ir.KernelFn` trees and prints
-exact CUDA C++ source that compiles cleanly under both NVRTC/NVCC (``sm_70`` through
-``sm_121a``) and ``PARAKEET_CUDA_SIMULATE=1`` host C++17 compilation.  Also hosts
+Consumes verified `KernelFn` trees and prints
+exact CUDA C++ source that compiles cleanly under both NVRTC/NVCC (`sm_70` through
+`sm_121a`) and `PARAKEET_CUDA_SIMULATE=1` host C++17 compilation.  Also hosts
 the shared C-family statement printer dialect hooks reused by
-:mod:`parakeet.backends.kernel_emit_metal` and portable atomic/monoid helpers.
+`parakeet.backends.kernel_emit_metal` and portable atomic/monoid helpers.
 """
 
 from __future__ import annotations
@@ -104,14 +104,14 @@ def canonical_atomic_op(op: str | None) -> str | None:
 
 
 def c_zero_literal(em: CFamilyEmitter, t: ScalarType) -> str:
-  """Return a typed C zero literal for scalar type ``t``."""
+  """Return a typed C zero literal for scalar type `t`."""
   if t.name == "bool":
     return "false"
   return f"({em.ctype(t)})0"
 
 
 def c_identity_literal(em: CFamilyEmitter, op: str, t: ScalarType) -> str:
-  """Return the identity literal for primitive associative op ``op`` on type ``t``."""
+  """Return the identity literal for primitive associative op `op` on type `t`."""
   c = fold_identity(op, t)
   assert c is not None
   return em.expr(c)
@@ -124,7 +124,7 @@ def emit_c_decl_locals_simple(
   lines: list[str],
   pad: str,
 ) -> None:
-  """Declare scalar locals defined in ``stmts`` not already present in ``declared``."""
+  """Declare scalar locals defined in `stmts` not already present in `declared`."""
   for uid, v in sorted(defined_vars(list(stmts), into_parloops=True).items()):
     if uid in declared:
       continue
@@ -146,7 +146,7 @@ def emit_c_unravel_coords(
   lit_sfx: str = "LL",
   use_floordiv: bool = False,
 ) -> None:
-  """Unravel ``flat_name`` into row-major coordinates ``indices`` over ``shape``."""
+  """Unravel `flat_name` into row-major coordinates `indices` over `shape`."""
   if len(indices) == 1:
     iv0 = indices[0]
     if use_floordiv:
@@ -190,7 +190,7 @@ def emit_c_fold_combine(
   index_tiebreak: bool = False,
   unit_rhs: bool = False,
 ) -> None:
-  """Emit C++/Metal code updating ``acc_vars`` with ``combine(acc_vars, rhs_vars)``."""
+  """Emit C++/Metal code updating `acc_vars` with `combine(acc_vars, rhs_vars)`."""
   if info.primitive_op is not None and not f.combine and not f.carries:
     av, rv = acc_vars[0], rhs_vars[0]
     comb = em.expr(ir.Prim(info.primitive_op, (av, rv), f.a.type))
@@ -306,7 +306,7 @@ def emit_cuda_atomic_cas_monoid(
   out: list[str],
   pad: str,
 ) -> bool:
-  """Emit a CUDA ``atomicCAS`` update loop for a single-register associative ``Fold``."""
+  """Emit a CUDA `atomicCAS` update loop for a single-register associative `Fold`."""
   info = analyze_fold_monoid(fold)
   elt = buf.type.elt
   if not info.associative or fold.carries or elt.name not in CUDA_ATOMIC_CAS_TYPES:
@@ -342,7 +342,7 @@ def emit_cuda_atomic_store(
   out: list[str],
   pad: str,
 ) -> bool:
-  """Emit a CUDA atomic store for ``s.atomic`` (primitive or arbitrary ``Fold``); returns True if emitted."""
+  """Emit a CUDA atomic store for `s.atomic` (primitive or arbitrary `Fold`); returns True if emitted."""
   if s.atomic == "fold" and s.atomic_fold is not None:
     return emit_cuda_atomic_cas_monoid(em, s.buf, s.index, s.value, s.atomic_fold, out, pad)
   op = canonical_atomic_op(s.atomic)
@@ -409,7 +409,7 @@ def emit_host_atomic_store(
   out: list[str],
   pad: str,
 ) -> bool:
-  """Emit a portable CPU host-fallback atomic store for ``s.atomic`` (for CModule host fallback)."""
+  """Emit a portable CPU host-fallback atomic store for `s.atomic` (for CModule host fallback)."""
   elt = s.buf.type.elt
   ename = elt.name
   ptr = f"&{em.data(s.buf)}[{em.expr(s.index)}]"
@@ -481,7 +481,7 @@ def emit_host_atomic_store(
 
 
 class _WavefrontExprPrinter:
-  """Rewrites classified ``Load``s from ``prev``/``curr`` to 3-ring anti-diagonal SMEM buffers."""
+  """Rewrites classified `Load`s from `prev`/`curr` to 3-ring anti-diagonal SMEM buffers."""
 
   def __init__(
     self,
@@ -643,7 +643,7 @@ def emit_cfamily_stmt(
   page_params: dict[str, PageCounterArg] | None = None,
   dialect: str = "cuda",
 ) -> None:
-  """Print one :class:`KernelStmt` in ``"cuda"`` or ``"metal"`` C-family syntax."""
+  """Print one `KernelStmt` in `"cuda"` or `"metal"` C-family syntax."""
   pad = "  " * indent
   is_metal = dialect == "metal"
   idx_t = "long" if is_metal else "long long"
@@ -1523,7 +1523,7 @@ def emit_cuda_kernel(
   *,
   verify: bool = True,
 ) -> str:
-  """Verify ``fn`` via :func:`verify_kernel_ir` and print CUDA C++ / C++17 simulator source."""
+  """Verify `fn` via `verify_kernel_ir` and print CUDA C++ / C++17 simulator source."""
   if verify:
     verify_kernel_ir(fn)
 
@@ -1591,7 +1591,7 @@ def emit_cuda_kernel_plan(
   extra: dict | None = None,
   verify: bool = True,
 ) -> KernelPlan:
-  """Verify and emit ``fn`` (plus any ``fallback_variant``) into a :class:`KernelPlan`."""
+  """Verify and emit `fn` (plus any `fallback_variant`) into a `KernelPlan`."""
   source = emit_cuda_kernel(fn, em, prelude, verify=verify)
   plan_extra = dict(extra) if extra else {}
   plan_extra["kernel_fn"] = fn

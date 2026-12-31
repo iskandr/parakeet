@@ -2,12 +2,12 @@
 
 Provides two closely related abstractions backed by 256-entry lookup tables:
 
-- :class:`Alphabet`: encodes ASCII character sequences (DNA, RNA, proteins,
-  bitmasks) into compact ``uint8`` code arrays. Works identically in Python
-  and inside ``@par.jit`` via ``DNA.encode(seq)`` or ``DNA[seq]`` (compiling to
+- `Alphabet`: encodes ASCII character sequences (DNA, RNA, proteins,
+  bitmasks) into compact `uint8` code arrays. Works identically in Python
+  and inside `@par.jit` via `DNA.encode(seq)` or `DNA[seq]` (compiling to
   a single L1-resident LUT gather).
-- :class:`Vocab`: character-level vocabulary for language models, built from a
-  corpus with ``Vocab.from_text(text)`` and supporting ``encode`` / ``decode``.
+- `Vocab`: character-level vocabulary for language models, built from a
+  corpus with `Vocab.from_text(text)` and supporting `encode` / `decode`.
 """
 
 from __future__ import annotations
@@ -39,13 +39,15 @@ def _to_byte_array(seq):
 class Alphabet:
   """Fixed ASCII categorical mapping compiled as an L1-resident 256-byte LUT.
 
-  Examples::
+  Examples:
 
-      DNA = par.Alphabet("ACGT")
-      codes = DNA.encode("ACGTACGT")        # array([0, 1, 2, 3, 0, 1, 2, 3], dtype=uint8)
-      codes = DNA[read_bytes]               # also works inside @par.jit!
-      GC = par.Alphabet.mask("GC", ignore_case=True)
-      gc_frac = np.mean(GC[read_bytes].astype(np.float32))
+  ```python
+  DNA = par.Alphabet("ACGT")
+  codes = DNA.encode("ACGTACGT")        # array([0, 1, 2, 3, 0, 1, 2, 3], dtype=uint8)
+  codes = DNA[read_bytes]               # also works inside @par.jit!
+  GC = par.Alphabet.mask("GC", ignore_case=True)
+  gc_frac = np.mean(GC[read_bytes].astype(np.float32))
+  ```
   """
 
   __parakeet_record__ = True
@@ -85,7 +87,7 @@ class Alphabet:
 
   @classmethod
   def mask(cls, symbols: str, *, ignore_case: bool = True) -> Alphabet:
-    """Create a 0/1 indicator alphabet (1 for characters in ``symbols``, 0 elsewhere)."""
+    """Create a 0/1 indicator alphabet (1 for characters in `symbols`, 0 elsewhere)."""
     return cls(symbols, ignore_case=ignore_case, unknown=0, mapping={ch: 1 for ch in symbols})
 
   def __len__(self) -> int:
@@ -95,18 +97,18 @@ class Alphabet:
     return f"Alphabet({self.symbols!r}, unknown={self.unknown})"
 
   def code(self, ch: str) -> int:
-    """Return the integer code for a single character (or ``self.unknown`` if out of ASCII range)."""
+    """Return the integer code for a single character (or `self.unknown` if out of ASCII range)."""
     if len(ch) != 1:
       raise ValueError(f"Alphabet.code() expects a single character, got {ch!r}")
     o = ord(ch)
     return int(self.lut[o]) if o < 256 else self.unknown
 
   def __getitem__(self, seq):
-    """Map a ``uint8`` byte or array through the 256-byte LUT (compiles inside ``@par.jit``)."""
+    """Map a `uint8` byte or array through the 256-byte LUT (compiles inside `@par.jit`)."""
     return self.lut[seq]
 
   def encode(self, seq, *, dtype=None):
-    """Encode ``str``, ``bytes``, ``list[str]``, ``RaggedArray``, or ``uint8`` array to codes."""
+    """Encode `str`, `bytes`, `list[str]`, `RaggedArray`, or `uint8` array to codes."""
     if isinstance(seq, RaggedArray):
       vals = self.lut[seq.values]
       if dtype is not None:
@@ -137,11 +139,13 @@ class Alphabet:
 class Vocab:
   """Character vocabulary for tokenizing text into compact integer arrays.
 
-  Example::
+  Example:
 
-      vocab = par.Vocab.from_text(text)
-      ids = vocab.encode(text)   # int64 token array
-      vocab.decode(ids[:32])
+  ```python
+  vocab = par.Vocab.from_text(text)
+  ids = vocab.encode(text)   # int64 token array
+  vocab.decode(ids[:32])
+  ```
   """
 
   __parakeet_record__ = True
@@ -157,7 +161,7 @@ class Vocab:
 
   @classmethod
   def from_text(cls, text: str) -> Vocab:
-    """Build a sorted vocabulary from the distinct characters in ``text``."""
+    """Build a sorted vocabulary from the distinct characters in `text`."""
     return cls(sorted(set(text)))
 
   def __len__(self) -> int:
@@ -167,7 +171,7 @@ class Vocab:
     return f"Vocab(size={len(self.chars)})"
 
   def __getitem__(self, seq):
-    """Map ASCII ``uint8`` bytes/arrays to ``int64`` token IDs (compiles inside ``@par.jit``)."""
+    """Map ASCII `uint8` bytes/arrays to `int64` token IDs (compiles inside `@par.jit`)."""
     return self.lut[seq]
 
   def encode(self, text: str | bytes, *, dtype=np.int64) -> np.ndarray:

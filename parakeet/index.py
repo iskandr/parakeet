@@ -1,4 +1,4 @@
-"""Compiled read-only lookup indices: :class:`SortedIndex` and :class:`FrozenHashTable`."""
+"""Compiled read-only lookup indices: `SortedIndex` and `FrozenHashTable`."""
 
 from __future__ import annotations
 
@@ -26,9 +26,9 @@ def _mix64_scalar(k: int) -> int:
 
 @dataclass(frozen=True)
 class SortedIndex:
-  """Immutable sorted key->value index supporting O(log N) ``get`` and ``range`` lookups.
+  """Immutable sorted key->value index supporting O(log N) `get` and `range` lookups.
 
-  Flattens cleanly to plain array leaves at the ``@jit`` boundary and runs
+  Flattens cleanly to plain array leaves at the `@jit` boundary and runs
   natively on CPU, CUDA, and Metal GPUs.
   """
 
@@ -76,17 +76,17 @@ class SortedIndex:
     raise KeyError(key)
 
   def range(self, lo, hi) -> tuple[int, int]:
-    """Return ``(start, stop)`` bounds of entries with ``lo <= key < hi``."""
+    """Return `(start, stop)` bounds of entries with `lo <= key < hi`."""
     k = self.keys.numpy() if getattr(type(self.keys), "__parakeet_device_array__", False) else np.asarray(self.keys)
     return int(np.searchsorted(k, lo, side="left")), int(np.searchsorted(k, hi, side="left"))
 
 
 @dataclass(frozen=True)
 class FrozenHashTable:
-  """Immutable open-addressing linear-probing hash table for O(1) lookups inside ``@jit``.
+  """Immutable open-addressing linear-probing hash table for O(1) lookups inside `@jit`.
 
-  ``keys`` is a power-of-2 length 1D ``int64`` or ``uint64`` array with unused
-  slots filled with ``empty_key``.  ``values`` has matching length.
+  `keys` is a power-of-2 length 1D `int64` or `uint64` array with unused
+  slots filled with `empty_key`.  `values` has matching length.
   """
 
   keys: Any

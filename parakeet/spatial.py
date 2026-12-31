@@ -1,4 +1,4 @@
-"""CSR block-sparse attention masks (:class:`BlockMask`) for Law 5 sparse tiling."""
+"""CSR block-sparse attention masks (`BlockMask`) for Law 5 sparse tiling."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import numpy as np
 
 
 def _csr_to_csc(row_ptr: np.ndarray, col_idx: np.ndarray, num_k_blocks: int) -> tuple[np.ndarray, np.ndarray]:
-  """Transpose a CSR block graph into CSC ``(col_ptr, row_idx)`` for atomic-free backward ``dK``/``dV``."""
+  """Transpose a CSR block graph into CSC `(col_ptr, row_idx)` for atomic-free backward `dK`/`dV`."""
   n_q = len(row_ptr) - 1
   counts = np.zeros(num_k_blocks, dtype=np.int64)
   if len(col_idx) > 0:
@@ -31,10 +31,10 @@ def _csr_to_csc(row_ptr: np.ndarray, col_idx: np.ndarray, num_k_blocks: int) -> 
 class BlockMask:
   """Immutable CSR + CSC block-sparse mask for Law 5 block-sparse FlashAttention.
 
-  ``row_ptr`` (length ``num_q_blocks + 1``) and ``col_idx`` list the active key
-  block indices for each query block of size ``block_q x block_k``.
-  ``col_ptr`` and ``row_idx`` store the transposed CSC adjacency for atomic-free
-  Law 2 ``dK``/``dV`` backward passes.
+  `row_ptr` (length `num_q_blocks + 1`) and `col_idx` list the active key
+  block indices for each query block of size `block_q x block_k`.
+  `col_ptr` and `row_idx` store the transposed CSC adjacency for atomic-free
+  Law 2 `dK`/`dV` backward passes.
   """
 
   row_ptr: Any
@@ -53,7 +53,7 @@ class BlockMask:
 
   @classmethod
   def from_dense_mask(cls, mask: np.ndarray, block_q: int = 32, block_k: int = 32) -> BlockMask:
-    """Compress a 2D boolean mask ``(M, N)`` into a CSR :class:`BlockMask`."""
+    """Compress a 2D boolean mask `(M, N)` into a CSR `BlockMask`."""
     m = np.asarray(mask, dtype=bool)
     if m.ndim != 2:
       raise ValueError(f"from_dense_mask expects a 2D boolean mask, got shape {m.shape}")
@@ -76,7 +76,7 @@ class BlockMask:
   def banded(
     cls, m: int, n: int, band: int, block_q: int = 32, block_k: int = 32, *, causal: bool = False
   ) -> BlockMask:
-    """Build a banded (optionally causal) CSR :class:`BlockMask` without allocating an ``M x N`` mask."""
+    """Build a banded (optionally causal) CSR `BlockMask` without allocating an `M x N` mask."""
     bq, bk = int(block_q), int(block_k)
     nq = (m + bq - 1) // bq
     nk = (n + bk - 1) // bk
@@ -98,7 +98,7 @@ class BlockMask:
   def from_3d_cutoff(
     cls, coords_q: np.ndarray, coords_k: np.ndarray, cutoff: float, block_q: int = 32, block_k: int = 32
   ) -> BlockMask:
-    """Build an exact 3D AABB-pruned CSR :class:`BlockMask` for pairs within ``cutoff``."""
+    """Build an exact 3D AABB-pruned CSR `BlockMask` for pairs within `cutoff`."""
     cq = np.asarray(coords_q, dtype=np.float64)
     ck = np.asarray(coords_k, dtype=np.float64)
     M, N = cq.shape[0], ck.shape[0]

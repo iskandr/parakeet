@@ -310,8 +310,8 @@ def _operation(layout, parameter_count, pos_spec, kw_spec, options):
 def compile_module(module, **options):
   """Compile one source forward and propagate gradients to its real parameters.
 
-  Supports positional and keyword ``torch.Tensor`` inputs alongside static
-  non-tensor arguments (``None``, ``bool``, ``int``, ``float``, ``str``, or
+  Supports positional and keyword `torch.Tensor` inputs alongside static
+  non-tensor arguments (`None`, `bool`, `int`, `float`, `str`, or
   tuples of static values).
   """
   import torch

@@ -1,12 +1,12 @@
-"""Backward Monoidal Tile Fusion (Law 2): fuses post-AD ``IndexMap`` chains into
-zero-``O(T^2)`` / zero-``O(M*V)`` SRAM-tiled ``IndexTile`` operators:
+"""Backward Monoidal Tile Fusion (Law 2): fuses post-AD `IndexMap` chains into
+zero-`O(T^2)` / zero-`O(M*V)` SRAM-tiled `IndexTile` operators:
 
-* ``fuse_flash_bwd``: FlashAttention backward (``MonoidalTilePlan(kind="flash_monoid_bwd")``),
+* `fuse_flash_bwd`: FlashAttention backward (`MonoidalTilePlan(kind="flash_monoid_bwd")`),
   supporting 2D/3D/4D batched attention, causal/arbitrary masks (with Law 5 affine
   tile-interval pruning), scale, pair bias (full or broadcast), and 3D IPA coordinates.
-* ``fuse_cce_bwd``: Cut Cross-Entropy / LogSumExp backward
-  (``MonoidalTilePlan(kind="cce_bwd")`` when ``dW`` is ``(K, V)`` and ``tgt`` is
-  present, or a general zero-``O(M*V)`` tiled loop for ``(V, K)`` / pure-LSE forms).
+* `fuse_cce_bwd`: Cut Cross-Entropy / LogSumExp backward
+  (`MonoidalTilePlan(kind="cce_bwd")` when `dW` is `(K, V)` and `tgt` is
+  present, or a general zero-`O(M*V)` tiled loop for `(V, K)` / pure-LSE forms).
 """
 
 from __future__ import annotations
@@ -206,7 +206,7 @@ def _unwrap_score_expr(
   ]
   | None
 ):
-  """Parse ``select(mask, ((dot * scale) [- gamma * sq] [+/- bias]), fill)`` from an attention score expr."""
+  """Parse `select(mask, ((dot * scale) [- gamma * sq] [+/- bias]), fill)` from an attention score expr."""
   from .monoid_tile import _parse_scaled_var
 
   m_dim, n_dim = s_map.shape[-2], s_map.shape[-1]
@@ -309,7 +309,7 @@ def _unwrap_score_expr(
 
 @dataclass
 class _FlashBwdSeed:
-  """Parsed score+probability recomputation (either standalone ``P_remat`` or fused into ``dS``)."""
+  """Parsed score+probability recomputation (either standalone `P_remat` or fused into `dS`)."""
 
   stmt_idx: int
   stmt: IndexMap
@@ -347,8 +347,8 @@ class _FlashBwdSeed:
 
 def _match_flash_bwd_seed(s: Stmt, idx: int, facts: IndexFacts) -> _FlashBwdSeed | None:
   """Match either:
-  * Shape A: ``P_remat[*B, i, j] = exp(score(Q@K^T) - m[*B, i]) / l[*B, i]``
-  * Shape B: ``dS[*B, i, j] = (exp(score(Q@K^T) - m[*B, i]) / l[*B, i]) * (dot(dO, V) - D[*B, i])``
+  * Shape A: `P_remat[*B, i, j] = exp(score(Q@K^T) - m[*B, i]) / l[*B, i]`
+  * Shape B: `dS[*B, i, j] = (exp(score(Q@K^T) - m[*B, i]) / l[*B, i]) * (dot(dO, V) - D[*B, i])`
   """
   from .monoid_tile import _analyze_red_contraction
 
@@ -558,8 +558,8 @@ def _match_ds_map_from_p(
   elt: ScalarType,
   facts: IndexFacts,
 ) -> tuple[Var, Var, Expr, TileStage, TileStage, tuple[Var, ...], Var | None] | None:
-  """Match ``dS[*B, i, j] = P_remat[*B, i, j] * (dot(dO, V) - D[*B, i])``
-  (optionally with a sibling-fused ``dBias[*B, i, j] = dS`` / ``-dS`` store)."""
+  """Match `dS[*B, i, j] = P_remat[*B, i, j] * (dot(dO, V) - D[*B, i])`
+  (optionally with a sibling-fused `dBias[*B, i, j] = dS` / `-dS` store)."""
   from .monoid_tile import _analyze_red_contraction
 
   if s.ordered or len(s.shape) != len(batch_shape) + 2 or s.scope.owned:
@@ -657,7 +657,7 @@ def _match_bwd_grad_contraction(
   *,
   reduce_axis: str,  # "m" (reduces over i in M -> out is (*B, N, D/K)) or "n" (reduces over j in N -> out is (*B, M, K))
 ) -> tuple[Var, Expr, TileStage, tuple[Var, ...]] | None:
-  """Match a gradient contraction ``out[*B, out_r, out_c] = sum_{red} (mod(target_buf[*B, i, j]) * other[*B, red, out_c])``."""
+  """Match a gradient contraction `out[*B, out_r, out_c] = sum_{red} (mod(target_buf[*B, i, j]) * other[*B, red, out_c])`."""
   if s.ordered or len(s.shape) != len(batch_shape) + 2 or s.scope.owned:
     return None
   out_r_dim = n_dim if reduce_axis == "m" else m_dim
@@ -753,7 +753,7 @@ def _match_db_map(
   elt: ScalarType,
   facts: IndexFacts,
 ) -> tuple[Var, tuple[bool, ...]] | None:
-  """Match ``dBias`` consumer of ``dS`` (either full ``(*B, M, N)`` copy or broadcast-reduced over leading batch dims)."""
+  """Match `dBias` consumer of `dS` (either full `(*B, M, N)` copy or broadcast-reduced over leading batch dims)."""
   if s.ordered or s.scope.owned:
     return None
   body = [t for t in s.body if not isinstance(t, (ir.Comment, ReleaseScope))]
@@ -803,8 +803,8 @@ def _match_ipa_coord_grad(
   *,
   side: str,  # "xq" (shape (*B, M, C), red N) or "xk" (shape (*B, N, C), red M)
 ) -> Var | None:
-  """Match IPA coordinate gradient ``dXq[*B, i, c] = sum_j (-2*gamma*dS[*B,i,j]*(Xq[*B,i,c] - Xk[*B,j,c]))``
-  (or ``dXk[*B, j, c] = sum_i (+2*gamma*dS[*B,i,j]*(Xq[*B,i,c] - Xk[*B,j,c]))``)."""
+  """Match IPA coordinate gradient `dXq[*B, i, c] = sum_j (-2*gamma*dS[*B,i,j]*(Xq[*B,i,c] - Xk[*B,j,c]))`
+  (or `dXk[*B, j, c] = sum_i (+2*gamma*dS[*B,i,j]*(Xq[*B,i,c] - Xk[*B,j,c]))`)."""
   out_r_dim = m_dim if side == "xq" else n_dim
   red_dim_exp = n_dim if side == "xq" else m_dim
   if s.ordered or len(s.shape) != len(batch_shape) + 2 or s.scope.owned:
@@ -870,8 +870,8 @@ def _extract_bijective_affine_strides(
   shp: tuple[Expr, ...],
   wf: IndexFacts,
 ) -> tuple[tuple[Expr, ...], Expr, Expr, Expr] | None:
-  """If ``pos_e`` is an injective mixed-radix affine layout over ``cvars = (*batch, row, col)``,
-  return ``(batch_strides, row_stride, col_stride, base_offset)``; otherwise ``None``."""
+  """If `pos_e` is an injective mixed-radix affine layout over `cvars = (*batch, row, col)`,
+  return `(batch_strides, row_stride, col_stride, base_offset)`; otherwise `None`."""
   if len(cvars) < 2 or len(cvars) != len(shp):
     return None
   nv_pos = {nv.uid: ci for ci, nv in enumerate(cvars)}
@@ -961,7 +961,7 @@ def _build_flash_bwd_tile(
   cpu_blas: bool = False,
   cpu_tiled: bool = False,
 ) -> IndexTile:
-  """Build ``IndexTile`` with CPU SIMD fallback AND ``MonoidalTilePlan(kind='flash_monoid_bwd')``."""
+  """Build `IndexTile` with CPU SIMD fallback AND `MonoidalTilePlan(kind='flash_monoid_bwd')`."""
   from .monoid_tile import _derive_law5_guards, _extract_dense_batched_blas
 
   elt = seed.elt
@@ -1278,11 +1278,11 @@ def _match_bwd_scatter_consumer(
   *,
   reduce_axis: str,  # "m" (dK / dV -> out (*B, N, K/D)) or "n" (dQ -> out (*B, M, K))
 ) -> tuple[Var, Expr, tuple[Var, ...], Expr] | None:
-  """Match a 5D/N-D ``IndexScatter(add)`` over ``(*B, M, N, K/D)`` or ``(*B, M, K/D, N)``
-  accumulating ``mod(target_buf[*B, i, j]) * other`` into a reshaped/transposed 2D buffer ``g_buf[pos]``.
+  """Match a 5D/N-D `IndexScatter(add)` over `(*B, M, N, K/D)` or `(*B, M, K/D, N)`
+  accumulating `mod(target_buf[*B, i, j]) * other` into a reshaped/transposed 2D buffer `g_buf[pos]`.
 
-  Returns ``(g_buf, pos_expr, (b..., out_r, out_c), dest_size)`` so ``flash_monoid_bwd`` can
-  accumulate into a contiguous 4D buffer and scatter back in ``O(B*T*C)``!
+  Returns `(g_buf, pos_expr, (b..., out_r, out_c), dest_size)` so `flash_monoid_bwd` can
+  accumulate into a contiguous 4D buffer and scatter back in `O(B*T*C)`!
   """
   if len(s.updates) != 1 or s.where is not None or s.scope.owned:
     return None
@@ -1363,7 +1363,7 @@ def fuse_flash_bwd(
   cpu_tiled: bool = False,
   _zero_out_uids_parent: set[int] | None = None,
 ) -> tuple[list[Stmt], bool]:
-  """Fuse post-AD FlashAttention backward chains into ``MonoidalTilePlan(kind='flash_monoid_bwd')``."""
+  """Fuse post-AD FlashAttention backward chains into `MonoidalTilePlan(kind='flash_monoid_bwd')`."""
   out: list[Stmt] = []
   n = len(block)
   k = 0
@@ -1831,8 +1831,8 @@ class _CCEBwdSeed:
 
 
 def _match_cce_bwd_seed(s: Stmt, idx: int, facts: IndexFacts) -> _CCEBwdSeed | None:
-  """Match 2D ``dLogits[i, v] = g[i] * (select(v == t_wrap, 1, 0) - exp(dot(H[i], W[v]) - m[i]) / l[i])``
-  (or negated ``p - select(...)``, or pure LSE ``g[i] * exp(dot - m[i]) / l[i]``)."""
+  """Match 2D `dLogits[i, v] = g[i] * (select(v == t_wrap, 1, 0) - exp(dot(H[i], W[v]) - m[i]) / l[i])`
+  (or negated `p - select(...)`, or pure LSE `g[i] * exp(dot - m[i]) / l[i]`)."""
   from .monoid_tile import _analyze_red_contraction
 
   if not isinstance(s, IndexMap) or s.ordered or len(s.shape) != 2 or s.scope.owned:
@@ -2056,8 +2056,8 @@ def _match_cce_grad_consumer(
   elt: ScalarType,
   facts: IndexFacts,
 ) -> tuple[str, Var, Var | None] | None:
-  """Match ``dH: (M, K)`` (reduces over V), ``dW_kv: (K, V)`` (reduces over M), or ``dW_vk: (V, K)`` (reduces over M),
-  optionally adding onto an existing partial gradient buffer ``prev_buf``."""
+  """Match `dH: (M, K)` (reduces over V), `dW_kv: (K, V)` (reduces over M), or `dW_vk: (V, K)` (reduces over M),
+  optionally adding onto an existing partial gradient buffer `prev_buf`."""
   if s.ordered or len(s.shape) != 2 or s.scope.owned:
     return None
   body = [t for t in s.body if not isinstance(t, (ir.Comment, ReleaseScope))]
@@ -2146,8 +2146,8 @@ def _build_cce_bwd_stmts(
   *,
   cpu_blas: bool = False,
 ) -> list[Stmt]:
-  """Build zero-``O(M*V)`` CCE/LSE backward tile (attaching ``MonoidalTilePlan(kind='cce_bwd')``
-  whenever ``tgt_buf`` is present and ``dw_buf`` is ``(K, V)`` row-major)."""
+  """Build zero-`O(M*V)` CCE/LSE backward tile (attaching `MonoidalTilePlan(kind='cce_bwd')`
+  whenever `tgt_buf` is present and `dw_buf` is `(K, V)` row-major)."""
   elt = seed.elt
   m_dim, n_dim, k_dim = seed.m_dim, seed.n_dim, seed.k_dim
   pre: list[Stmt] = []
@@ -2302,8 +2302,8 @@ def _match_cce_grad_scatter(
   elt: ScalarType,
   facts: IndexFacts,
 ) -> tuple[str, Var, Var | None] | None:
-  """Match 3D ``IndexScatter(add)`` over ``(M, V, K)`` accumulating ``dLogits[i, v] * W[k, v]``
-  directly into row-major ``(M, K)`` buffer ``dh_buf[i * K + k]`` (e.g. reshaped 3D hidden state)."""
+  """Match 3D `IndexScatter(add)` over `(M, V, K)` accumulating `dLogits[i, v] * W[k, v]`
+  directly into row-major `(M, K)` buffer `dh_buf[i * K + k]` (e.g. reshaped 3D hidden state)."""
   if len(s.updates) != 1 or s.where is not None or s.scope.owned or len(s.shape) != 3:
     return None
   upd = s.updates[0]
@@ -2341,15 +2341,15 @@ def _find_materialized_dot_buf(
   seed: _CCEBwdSeed,
   facts: IndexFacts,
 ) -> Var | None:
-  """Return an already-materialized ``(M, N)`` buffer in ``out`` holding the exact same
-  ``dot(H[i], W[v])`` as ``seed``, provided neither the buffer nor ``H``/``W`` was
+  """Return an already-materialized `(M, N)` buffer in `out` holding the exact same
+  `dot(H[i], W[v])` as `seed`, provided neither the buffer nor `H`/`W` was
   overwritten afterwards.
 
-  When the forward logits matrix ``logits = H @ W`` is still materialized in memory
-  (not eliminated by ``flash_lse``), recomputing ``H @ W`` inside ``cce_bwd`` saves zero
+  When the forward logits matrix `logits = H @ W` is still materialized in memory
+  (not eliminated by `flash_lse`), recomputing `H @ W` inside `cce_bwd` saves zero
   peak memory while replacing two fast GEMMs with an atomic-heavy recomputation kernel.
-  Reusing ``logits`` turns ``dLogits`` into a cheap elementwise kernel and keeps ``dW`` /
-  ``dH`` as pure GEMMs (fast on both vendor BLAS and compiled tiled GEMM).
+  Reusing `logits` turns `dLogits` into a cheap elementwise kernel and keeps `dW` /
+  `dH` as pure GEMMs (fast on both vendor BLAS and compiled tiled GEMM).
   """
   from .monoid_tile import _analyze_red_contraction
 
@@ -2421,7 +2421,7 @@ def fuse_cce_bwd(
   cpu_blas: bool = False,
   _zero_out_uids_parent: set[int] | None = None,
 ) -> tuple[list[Stmt], bool]:
-  """Fuse post-AD Cut Cross-Entropy / LogSumExp backward chains into zero-``O(M*V)`` ``cce_bwd`` tiles."""
+  """Fuse post-AD Cut Cross-Entropy / LogSumExp backward chains into zero-`O(M*V)` `cce_bwd` tiles."""
   out: list[Stmt] = []
   n = len(block)
   k = 0
@@ -2701,9 +2701,9 @@ def _match_row_major_vars(
   vals: dict[int, Expr],
   facts: IndexFacts,
 ) -> tuple[Var, ...] | None:
-  """Peel a row-major index expression over ``full_shape`` (either flat-stride
-  ``b*(H*M*N) + h*(M*N) + i*N + j`` or Horner-nested ``((b*H + h)*M + i)*N + j``)
-  to recover the exact tuple of distinct loop variables from ``cand_vars``."""
+  """Peel a row-major index expression over `full_shape` (either flat-stride
+  `b*(H*M*N) + h*(M*N) + i*N + j` or Horner-nested `((b*H + h)*M + i)*N + j`)
+  to recover the exact tuple of distinct loop variables from `cand_vars`."""
   r = len(full_shape)
   if len(cand_vars) < r:
     return None
@@ -2842,9 +2842,9 @@ def _match_ephemeral_map(
   binfo: BufferInfo,
   allowed_eph_uids: set[int],
 ) -> _EphNode | None:
-  """Match a pure local non-escaping ``(*B, M, N)`` ``IndexMap`` writing a single buffer
-  at ``row_major_index(s.index, s.shape)``, reading any earlier ephemeral buffers only at
-  the exact same coordinate ``(*b, i, j)``."""
+  """Match a pure local non-escaping `(*B, M, N)` `IndexMap` writing a single buffer
+  at `row_major_index(s.index, s.shape)`, reading any earlier ephemeral buffers only at
+  the exact same coordinate `(*b, i, j)`."""
   if not isinstance(s, IndexMap) or s.ordered or len(s.shape) < 2 or s.scope.owned:
     return None
   if expected_shape is not None and not facts.same_shape(s.shape, expected_shape):
@@ -2931,7 +2931,7 @@ def _match_eph_consumer(
   eph_uids: set[int],
   facts: IndexFacts,
 ) -> _EphConsumer | None:
-  """Classify a statement reading ephemeral ``(*B, M, N)`` buffer(s) into a fusible tiled consumer."""
+  """Classify a statement reading ephemeral `(*B, M, N)` buffer(s) into a fusible tiled consumer."""
   full_shape = (*batch_shape, m_dim, n_dim)
   nb = len(batch_shape)
 
@@ -3213,9 +3213,9 @@ def _emit_eph_pass_tile(
   scalar_bufs: dict[int, Var],
   loc,
 ) -> IndexTile:
-  """Build one parallel multi-tile ``IndexTile(level='shared', parallel=True)`` over
-  ``(*batch_shape, M)`` (``side='m'``, origin ``epqo``) or ``(*batch_shape, N)``
-  (``side='n'``, origin ``epko``), computing the ephemeral DAG in registers."""
+  """Build one parallel multi-tile `IndexTile(level='shared', parallel=True)` over
+  `(*batch_shape, M)` (`side='m'`, origin `epqo`) or `(*batch_shape, N)`
+  (`side='n'`, origin `epko`), computing the ephemeral DAG in registers."""
   tile_dim = m_dim if side == "m" else n_dim
   inner_dim = n_dim if side == "m" else m_dim
   outer_shape = (*batch_shape, tile_dim)
@@ -3371,10 +3371,10 @@ def fuse_ephemeral_pairwise_bwd(
   *,
   cpu_blas: bool = False,
 ) -> tuple[list[Stmt], bool]:
-  """Fuse general ephemeral ``(*B, M, N)`` backward DAGs (softcap/ALiBi/RBF/L1/sigmoid
+  """Fuse general ephemeral `(*B, M, N)` backward DAGs (softcap/ALiBi/RBF/L1/sigmoid
   attention, pairwise LSE, z-loss / label-smoothed CCE, MLP hidden backward) into 1 or 2
-  race-free parallel ``IndexTile(level='shared', parallel=True)`` passes with zero
-  ``O(M*N)`` scratch allocations."""
+  race-free parallel `IndexTile(level='shared', parallel=True)` passes with zero
+  `O(M*N)` scratch allocations."""
   out: list[Stmt] = []
   n = len(block)
   k = 0
@@ -3754,7 +3754,7 @@ def fuse_ephemeral_pairwise_bwd(
 
 
 def _decompose_row_major_index(idx: Expr, shape: tuple[Expr, ...], facts: IndexFacts) -> tuple[Expr, ...] | None:
-  """Decompose a flat index expression into coordinates ``(c_0, ..., c_{r-1})`` for row-major ``shape``."""
+  """Decompose a flat index expression into coordinates `(c_0, ..., c_{r-1})` for row-major `shape`."""
   r = len(shape)
   if r == 0:
     return None
@@ -3992,9 +3992,9 @@ def _match_mixed_radix_o_transpose(
   src_shape: tuple[Expr, ...],
   facts: IndexFacts,
 ) -> tuple[Var, tuple[Expr, ...]] | None:
-  """Match a pure flat-to-permuted copy ``dst[flat] = o_buf[row_major(perm(digits(flat)), src_shape)]``.
+  """Match a pure flat-to-permuted copy `dst[flat] = o_buf[row_major(perm(digits(flat)), src_shape)]`.
 
-  Returns ``(dst_buf, dst_strides_for_src_shape)`` when ``dst_strides[-1] == 1`` (unit inner stride).
+  Returns `(dst_buf, dst_strides_for_src_shape)` when `dst_strides[-1] == 1` (unit inner stride).
   """
   if s.scope.owned:
     return None

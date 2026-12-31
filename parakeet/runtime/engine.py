@@ -2,7 +2,7 @@
 selection, 2-stream CUDA overlap gating, and live-VRAM pressure adaptation.
 
 Replaces scattered heuristic decisions with one explicit, inspectable
-:class:`ExecutionPlan` that:
+`ExecutionPlan` that:
 
 1. Accounts for vendor-library scratch workspaces (such as cuBLASLt's 32 MiB
    workspace on CUDA) — inspecting compiled CUDA kernel descriptors first so
@@ -10,16 +10,16 @@ Replaces scattered heuristic decisions with one explicit, inspectable
    in direct mode.
 2. Keeps direct mode completely free of arena evictions so CUDA Graphs and warm
    allocator arenas remain hot.
-3. Re-evaluates :class:`~parakeet.backends.vendor_libs.VendorLibRegistry` on the
+3. Re-evaluates `VendorLibRegistry` on the
    actual planned chunk shape when out-of-core chunking is required.
 4. Roofline-gates 2-stream double-buffered CUDA overlap
-   (:class:`~parakeet.backends.cuda_overlap.TwoStreamChunkPipeline`) against
+   (`TwoStreamChunkPipeline`) against
    sequential chunk dependencies, overlap configuration/driver availability,
    multi-chunk count, non-zero transfer bytes, full double-buffer + live output
    headroom, and compute-vs-transfer overlap benefit.
 5. Implements a deterministic 3-step live-VRAM pressure degradation ladder:
-   ``evict_idle_arenas -> drop_to_1stream -> shrink_chunk``, raising
-   :class:`MemoryError` if even ``min_chunk_size`` exceeds the live budget.
+   `evict_idle_arenas -> drop_to_1stream -> shrink_chunk`, raising
+   `MemoryError` if even `min_chunk_size` exceeds the live budget.
 """
 
 from __future__ import annotations
@@ -75,7 +75,7 @@ _SEQUENTIAL_STREAM_MODES = frozenset({"scan", "scatter_copy_chain", "scatter_inp
 
 
 class ExecutionMode(StrEnum):
-  """Top-level execution mode chosen by :class:`ExecutionEngine`."""
+  """Top-level execution mode chosen by `ExecutionEngine`."""
 
   DIRECT = "direct"
   CHUNKED_1STREAM = "chunked_1stream"
@@ -102,7 +102,7 @@ class VendorWorkspaceEstimate:
 
 @dataclass
 class ThreeStageOverlapStats:
-  """Execution statistics for 3-stage ``[I/O ‖ H2D ‖ GPU Update]`` streaming execution (#765)."""
+  """Execution statistics for 3-stage `[I/O ‖ H2D ‖ GPU Update]` streaming execution (#765)."""
 
   chunks_processed: int = 0
   rows_processed: int = 0
@@ -114,13 +114,13 @@ class ThreeStageOverlapStats:
 
 
 class SpillableGroupMap:
-  """VRAM-watermarked external hash aggregation state for dynamic-key ``GroupMap`` streaming (#765).
+  """VRAM-watermarked external hash aggregation state for dynamic-key `GroupMap` streaming (#765).
 
   Accumulates arbitrary user-defined associative per-key states in active memory.
-  Whenever ``active_bytes`` crosses ``watermark_bytes`` (e.g. 50% of free VRAM),
+  Whenever `active_bytes` crosses `watermark_bytes` (e.g. 50% of free VRAM),
   spills the pre-aggregated partial table to disk (or host memory), resets active
   state to identity, and merges all spilled partials at finalization using the
-  exact same associative ``merge_value`` combiner (zero hardcoded SQL allowlists).
+  exact same associative `merge_value` combiner (zero hardcoded SQL allowlists).
   """
 
   def __init__(
@@ -147,7 +147,7 @@ class SpillableGroupMap:
     return len(self._active) * self._entry_bytes
 
   def update_entries(self, pairs: Iterable[tuple[Any, Any]]) -> None:
-    """Fold ``(key, partial_val)`` pairs into active state, spilling if watermark is reached."""
+    """Fold `(key, partial_val)` pairs into active state, spilling if watermark is reached."""
     merge_fn = self._merge_value
     active = self._active
     for k, v in pairs:
@@ -204,7 +204,7 @@ class SpillableGroupMap:
 
 @dataclass(frozen=True)
 class ExecutionPlan:
-  """Complete, immutable runtime execution plan produced by :class:`ExecutionEngine`."""
+  """Complete, immutable runtime execution plan produced by `ExecutionEngine`."""
 
   mode: ExecutionMode
   backend: str
@@ -225,7 +225,7 @@ class ExecutionPlan:
 
 
 def build_shape_env(fn: ir.Function, leaves: Sequence[Any] | None = None) -> dict[int, int]:
-  """Build a ``var.uid -> int`` shape environment from ``fn`` and optional runtime ``leaves``."""
+  """Build a `var.uid -> int` shape environment from `fn` and optional runtime `leaves`."""
   env: dict[int, int] = dict(getattr(fn, "dim_samples", {}) or {})
   if leaves is None:
     return env
@@ -243,12 +243,12 @@ def build_shape_env(fn: ir.Function, leaves: Sequence[Any] | None = None) -> dic
 
 
 def _compiled_cuda_dense_gemm_decisions(spec_or_fn: Any) -> tuple[VendorDecision, ...] | None:
-  """Inspect compiled CUDA kernel descriptors for attached ``dense_gemm`` cuBLASLt plans.
+  """Inspect compiled CUDA kernel descriptors for attached `dense_gemm` cuBLASLt plans.
 
-  Returns ``None`` when ``spec_or_fn`` does not carry a compiled ``module.kernels`` table
+  Returns `None` when `spec_or_fn` does not carry a compiled `module.kernels` table
   (so callers fall back to IR candidate analysis).  When a compiled module is present,
-  returns a tuple of cuBLASLt :class:`VendorDecision` entries for every kernel that
-  attaches ``extra["tiled"]["dense_gemm"]`` (empty tuple if none do or vendor BLAS is off).
+  returns a tuple of cuBLASLt `VendorDecision` entries for every kernel that
+  attaches `extra["tiled"]["dense_gemm"]` (empty tuple if none do or vendor BLAS is off).
   """
   module = getattr(spec_or_fn, "module", None)
   kernels = getattr(module, "kernels", None) if module is not None else None
@@ -285,7 +285,7 @@ def _resolve_dim_expr(
   uid_env: dict[int, int],
   name_env: dict[str, int],
 ) -> int | None:
-  """Evaluate an IR integer dimension expression using ``uid_env`` and ``name_env``."""
+  """Evaluate an IR integer dimension expression using `uid_env` and `name_env`."""
   if isinstance(expr, ir.Const):
     if isinstance(expr.value, bool):
       return int(expr.value)
@@ -351,7 +351,7 @@ def _candidate_from_shared_tile(
   uid_env: dict[int, int],
   name_env: dict[str, int],
 ) -> VendorCandidate | None:
-  """Extract a :class:`VendorCandidate` from a :class:`~parakeet.syntax.ir.SharedTilePlan`."""
+  """Extract a `VendorCandidate` from a `SharedTilePlan`."""
   if plan.row_fold is not None or len(plan.shape) < 2 or len(plan.reduce.shape) != 1:
     return None
 
@@ -424,7 +424,7 @@ def _candidate_from_rtcall(
   uid_env: dict[int, int],
   name_env: dict[str, int],
 ) -> VendorCandidate | None:
-  """Extract a :class:`VendorCandidate` from a BLAS / cuBLASLt :class:`~parakeet.syntax.ir.RtCall`."""
+  """Extract a `VendorCandidate` from a BLAS / cuBLASLt `RtCall`."""
   name_l = rtcall.name.lower()
   if rtcall.name in ("gemm", "gemm_acc") and len(rtcall.args) >= 14:
     dbl = _resolve_dim_expr(rtcall.args[0], uid_env, name_env)
@@ -485,7 +485,7 @@ def _extract_vendor_candidates(
   fn: ir.Function,
   shape_env: Mapping[int | str, int] | None = None,
 ) -> tuple[VendorCandidate, ...]:
-  """Inspect ``fn`` (and its subfunctions) for post-bufferization contraction / BLAS candidates."""
+  """Inspect `fn` (and its subfunctions) for post-bufferization contraction / BLAS candidates."""
   uid_env: dict[int, int] = dict(getattr(fn, "dim_samples", {}) or {})
   name_env: dict[str, int] = {}
   if shape_env is not None:
@@ -526,7 +526,7 @@ def _scale_candidate_for_chunk(
   chunk_size: int | None,
   extent: int | None,
 ) -> VendorCandidate:
-  """Project ``candidate`` onto the actual planned chunk shape for late re-evaluation."""
+  """Project `candidate` onto the actual planned chunk shape for late re-evaluation."""
   if chunk_size is None or chunk_size <= 0:
     return candidate
   if extent is not None and extent > 0 and chunk_size >= extent:
@@ -640,12 +640,12 @@ class ExecutionEngine:
     return self._last_stream_stats
 
   def record_plan(self, plan: ExecutionPlan) -> ExecutionPlan:
-    """Record ``plan`` as :attr:`last_plan` and return it."""
+    """Record `plan` as `last_plan` and return it."""
     self._last_plan = plan
     return plan
 
   def record_overlap_stats(self, stats: OverlapStats | None) -> None:
-    """Record the latest :class:`OverlapStats` from a 2-stream execution."""
+    """Record the latest `OverlapStats` from a 2-stream execution."""
     self._last_overlap_stats = stats
 
   def estimate_vendor_workspace(
@@ -657,13 +657,13 @@ class ExecutionEngine:
     profile: TargetProfile | None = None,
     vendor_candidates: Sequence[VendorCandidate] = (),
   ) -> VendorWorkspaceEstimate:
-    """Inspect ``spec_or_fn`` for vendor-library usage and compute reserved scratch workspace.
+    """Inspect `spec_or_fn` for vendor-library usage and compute reserved scratch workspace.
 
-    When ``spec_or_fn`` is a compiled CUDA specialization with ``spec.module.kernels``,
+    When `spec_or_fn` is a compiled CUDA specialization with `spec.module.kernels`,
     inspects the compiled kernel descriptors FIRST so that any kernel attaching
-    ``extra["tiled"]["dense_gemm"]`` reserves the exact 32 MiB cuBLASLt workspace
+    `extra["tiled"]["dense_gemm"]` reserves the exact 32 MiB cuBLASLt workspace
     allocated by the native CUDA runtime. Falls back to IR candidate inspection when
-    no compiled module is available or explicit ``vendor_candidates`` are supplied.
+    no compiled module is available or explicit `vendor_candidates` are supplied.
     """
     backend_key = normalize_vendor_backend(backend)
 
@@ -736,7 +736,7 @@ class ExecutionEngine:
     use_additional_peak: bool = False,
     pressure_history: Sequence[PressureStep] = (),
   ) -> ExecutionPlan:
-    """Construct a cohesive :class:`ExecutionPlan` for ``spec_or_fn`` under ``budget_bytes``."""
+    """Construct a cohesive `ExecutionPlan` for `spec_or_fn` under `budget_bytes`."""
     backend_key = normalize_vendor_backend(backend)
     fn: ir.Function | None = None
     if isinstance(spec_or_fn, ir.Function):
@@ -949,17 +949,17 @@ class ExecutionEngine:
     requery_free_fn: Callable[[], int | None] | None = None,
     estimate_chunk_peak_fn: Callable[[int], int] | None = None,
   ) -> tuple[ExecutionPlan, PressureStep]:
-    """Apply the smooth live-VRAM pressure degradation ladder to ``plan``.
+    """Apply the smooth live-VRAM pressure degradation ladder to `plan`.
 
     Ladder:
-      0. Fits within ``int(live_free_bytes * 0.80)`` -> ``PressureStep.NONE``.
-      1. Evict idle arenas via ``evict_fn()`` and re-query ``requery_free_fn()``;
-         if now sufficient, keep current mode & chunk size -> ``EVICT_IDLE_ARENAS``.
-      2. If currently ``CHUNKED_2STREAM`` and 1-stream peak fits in ``live_budget``,
-         downgrade to ``CHUNKED_1STREAM`` without shrinking chunks -> ``DROP_TO_1STREAM``.
-      3. Otherwise proportionally shrink ``chunk_size`` (at least halving or scaling
-         by ``live_budget / needed``, clamped to ``>= min_chunk_size``) -> ``SHRINK_CHUNK``.
-         Raises :class:`MemoryError` if even ``min_chunk_size`` exceeds ``live_budget``.
+      0. Fits within `int(live_free_bytes * 0.80)` -> `PressureStep.NONE`.
+      1. Evict idle arenas via `evict_fn()` and re-query `requery_free_fn()`;
+         if now sufficient, keep current mode & chunk size -> `EVICT_IDLE_ARENAS`.
+      2. If currently `CHUNKED_2STREAM` and 1-stream peak fits in `live_budget`,
+         downgrade to `CHUNKED_1STREAM` without shrinking chunks -> `DROP_TO_1STREAM`.
+      3. Otherwise proportionally shrink `chunk_size` (at least halving or scaling
+         by `live_budget / needed`, clamped to `>= min_chunk_size`) -> `SHRINK_CHUNK`.
+         Raises `MemoryError` if even `min_chunk_size` exceeds `live_budget`.
     """
     ws = max(0, int(plan.vendor_workspace_bytes))
     peak_1s = max(0, int(chunk_peak_bytes))
@@ -1078,10 +1078,10 @@ class ExecutionEngine:
     cuda_launch_cb: Callable[[int, int, int, int, list[int]], int] | None = None,
     blas_cb: Callable[[int, list[int]], int] | None = None,
   ) -> list[tuple[Any, ...]]:
-    """Invoke a precompiled loop-free :class:`HostPlan` per chunk with runtime symbolic ``n_c``.
+    """Invoke a precompiled loop-free `HostPlan` per chunk with runtime symbolic `n_c`.
 
-    Preserves the single runtime hierarchy (#291 / #763 / #765): :class:`ExecutionEngine`
-    owns inter-chunk / out-of-core / multi-device scheduling while ``libparakeet_exec``
+    Preserves the single runtime hierarchy (#291 / #763 / #765): `ExecutionEngine`
+    owns inter-chunk / out-of-core / multi-device scheduling while `libparakeet_exec`
     performs zero-gcc native intra-chunk host dispatch.
     """
     results: list[tuple[Any, ...]] = []
@@ -1109,16 +1109,16 @@ class ExecutionEngine:
     spill_watermark_bytes: int | None = None,
     is_gpu: bool = False,
   ) -> tuple[Any, ThreeStageOverlapStats]:
-    """Execute 3-stage ``[CPU I/O C+2 ‖ H2D C+1 ‖ GPU Update(S, C)]`` streaming loop (#765).
+    """Execute 3-stage `[CPU I/O C+2 ‖ H2D C+1 ‖ GPU Update(S, C)]` streaming loop (#765).
 
-    * Stage 1 is driven lazily by ``ArrowStreamSource``'s background prefetch thread.
-    * Stage 2 performs 1-chunk H2D lookahead when ``stage_h2d`` is provided so transfer
-      for chunk ``c + 1`` is issued before ``update_chunk`` executes on chunk ``c``.
-    * Stage 3 runs ``update_chunk(S, chunk, global_row_offset)`` with optional
+    * Stage 1 is driven lazily by `ArrowStreamSource`'s background prefetch thread.
+    * Stage 2 performs 1-chunk H2D lookahead when `stage_h2d` is provided so transfer
+      for chunk `c + 1` is issued before `update_chunk` executes on chunk `c`.
+    * Stage 3 runs `update_chunk(S, chunk, global_row_offset)` with optional
       watermark-triggered disk spilling and strict left-to-right associative
-      ``merge_states`` finalization.
-    * ``stats.gpu_updates`` counts updates only when ``stage_h2d is not None`` or
-      ``is_gpu=True``; ``stats.chunks_processed`` counts all processed chunks.
+      `merge_states` finalization.
+    * `stats.gpu_updates` counts updates only when `stage_h2d is not None` or
+      `is_gpu=True`; `stats.chunks_processed` counts all processed chunks.
     """
     stats = ThreeStageOverlapStats()
     state = init_state()
@@ -1283,7 +1283,7 @@ class ExecutionEngine:
     is_gpu: bool = False,
     **kwargs: Any,
   ) -> Any:
-    """Plan and execute a ``@par.jit`` query over an :class:`~parakeet.arrow.ArrowStreamSource` (#812)."""
+    """Plan and execute a `@par.jit` query over an `ArrowStreamSource` (#812)."""
     opts = StreamQueryOptions(
       backend=backend,
       stage_h2d=stage_h2d,
@@ -1299,7 +1299,7 @@ class ExecutionEngine:
     user_kwargs: dict[str, Any],
     options: StreamQueryOptions | None = None,
   ) -> Any:
-    """Bind ``user_args`` / ``user_kwargs`` independently of engine ``options`` (#826),
+    """Bind `user_args` / `user_kwargs` independently of engine `options` (#826),
     plan over an isolated per-query scan view (#821), and execute the exact dependency schedule (#845)."""
     import numpy as np
 
@@ -1743,7 +1743,7 @@ class StreamQueryOptions:
 
 
 def _flatten_result_tree(result_spec: Any, py_val: Any) -> list[Any]:
-  """Flatten a decoded Python return value into dynamic IR result leaves using ``spec.result_spec`` (#827)."""
+  """Flatten a decoded Python return value into dynamic IR result leaves using `spec.result_spec` (#827)."""
   tag = result_spec[0]
   if tag in ("s", "a"):
     return [py_val]
@@ -1775,7 +1775,7 @@ def _flatten_result_tree(result_spec: Any, py_val: Any) -> list[Any]:
 
 
 def _rebuild_result_tree(result_spec: Any, leaves: Sequence[Any]) -> Any:
-  """Reconstruct the exact Python result tree from flat dynamic IR leaves using ``spec.result_spec`` (#827)."""
+  """Reconstruct the exact Python result tree from flat dynamic IR leaves using `spec.result_spec` (#827)."""
   from ..api import _scalar
 
   it = iter(leaves)
@@ -1809,7 +1809,7 @@ def _rebuild_result_tree(result_spec: Any, leaves: Sequence[Any]) -> Any:
 
 
 def _concat_result_trees(result_spec: Any, chunks_out: list[Any], concat_columns_fn: Callable[[list[Any]], Any]) -> Any:
-  """Concatenate chunk-local Python outputs along axis 0 while preserving exact ``result_spec`` structure (#827)."""
+  """Concatenate chunk-local Python outputs along axis 0 while preserving exact `result_spec` structure (#827)."""
   import numpy as np
 
   from ..arrow import MaskedArray, Table
@@ -1851,8 +1851,8 @@ def _compile_ir_result_fold_mergers(
   ir_fn: ir.Function,
   compile_fold_combiner: Callable[[ir.Fold], tuple[Callable[..., Any], bool, int] | None],
 ) -> list[Callable[[Any, Any], Any]] | None:
-  """Compile per-result associative merge callables directly from ``ir.Fold`` nodes
-  (including ``IndexFilter -> IndexReduce``, modular ``CallSub -> IndexReduce``, and invariant leaves)."""
+  """Compile per-result associative merge callables directly from `ir.Fold` nodes
+  (including `IndexFilter -> IndexReduce`, modular `CallSub -> IndexReduce`, and invariant leaves)."""
   uid_to_fold: dict[int, ir.Fold] = {}
 
   def _collect_fn_folds(f: ir.Function) -> dict[int, ir.Fold]:
@@ -1926,7 +1926,7 @@ class _ScheduledPassPlan:
 
 @dataclass
 class _ScheduledExecPlan:
-  """Preflight-validated execution schedule matching ``StreamPlan.passes`` (#822, #823, #824, #825, #845)."""
+  """Preflight-validated execution schedule matching `StreamPlan.passes` (#822, #823, #824, #825, #845)."""
 
   ir_fn: ir.Function
   param_cols: dict[int, tuple[str, str, int, int]]  # buf_uid -> (col_name, leaf_role, off_uid, len_uid)
@@ -1949,9 +1949,9 @@ def _plan_scheduled_stream_exec(
   view_fields: dict[str, Any],
   compile_fold_combiner: Callable[[ir.Fold], tuple[Callable[..., Any], bool, int] | None],
 ) -> _ScheduledExecPlan | None:
-  """Preflight-validate and schedule a streaming ``ir.Function`` BEFORE pulling any batch (#825, #845).
+  """Preflight-validate and schedule a streaming `ir.Function` BEFORE pulling any batch (#825, #845).
 
-  Returns a concrete :class:`_ScheduledExecPlan` or ``None`` if statically unsupported.
+  Returns a concrete `_ScheduledExecPlan` or `None` if statically unsupported.
   Never touches the stream source or runs any user callback.
   """
   import numpy as np
@@ -2484,7 +2484,7 @@ def _execute_scheduled_stream_plan(
   stage_h2d: Callable[[Any], Any] | None,
   is_gpu: bool,
 ) -> Any:
-  """Execute a preflight-validated :class:`_ScheduledExecPlan` without swallowing errors (#824, #825, #845)."""
+  """Execute a preflight-validated `_ScheduledExecPlan` without swallowing errors (#824, #825, #845)."""
   import numpy as np
 
   from ..arrow import MaskedArray, PackedValidityColumn
@@ -2993,7 +2993,7 @@ _default_execution_engine: ExecutionEngine | None = None
 
 
 def get_execution_engine() -> ExecutionEngine:
-  """Return the process-wide default :class:`ExecutionEngine` singleton."""
+  """Return the process-wide default `ExecutionEngine` singleton."""
   global _default_execution_engine
   if _default_execution_engine is None:
     _default_execution_engine = ExecutionEngine()

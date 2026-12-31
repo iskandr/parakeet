@@ -1,18 +1,18 @@
-"""Tier-1 shape- and caller-agnostic ``@core_op`` registry, policy gate, and disk cache.
+"""Tier-1 shape- and caller-agnostic `@core_op` registry, policy gate, and disk cache.
 
-Every ``@core_op`` is authored once in high-level Parakeet data-parallel Python
+Every `@core_op` is authored once in high-level Parakeet data-parallel Python
 and declares an explicit lowering policy:
 
-- ``policy="outlined"``: compiled standalone as a strided-descriptor binary
-  persisted under ``PARAKEET_CACHE_DIR/core/core_ops/`` and keyed strictly by
-  ``(parakeet_abi_ver, op_id, dtypes, target_profile_key, toolchain_fingerprint,
-  content_sha)`` — never by caller function or input shape.
-- ``policy="inline"``: always inlined directly into the caller's IR and
-  :class:`~parakeet.AlgebraicGraph` so producers and consumers fuse without
+- `policy="outlined"`: compiled standalone as a strided-descriptor binary
+  persisted under `PARAKEET_CACHE_DIR/core/core_ops/` and keyed strictly by
+  `(parakeet_abi_ver, op_id, dtypes, target_profile_key, toolchain_fingerprint,
+  content_sha)` — never by caller function or input shape.
+- `policy="inline"`: always inlined directly into the caller's IR and
+  `AlgebraicGraph` so producers and consumers fuse without
   intermediate DRAM round-trips.
-- ``policy="adaptive"``: outlines by default; inlines only when the caller has
+- `policy="adaptive"`: outlines by default; inlines only when the caller has
   a provably fusible producer or consumer on the same domain AND the body's
-  coarse-operator count is at most ``max_inline_ops``.
+  coarse-operator count is at most `max_inline_ops`.
 """
 
 from __future__ import annotations
@@ -177,7 +177,7 @@ def _hash_scalar_value(h: hashlib._Hash, val: Any) -> None:
 
 
 def _hash_code_const(h: hashlib._Hash, const: Any) -> bool:
-  """Hash a single entry from ``code.co_consts`` without memory addresses."""
+  """Hash a single entry from `code.co_consts` without memory addresses."""
   if const is None or const is Ellipsis or isinstance(const, (bool, int, float, complex, str, bytes)):
     _hash_scalar_value(h, const)
     return True
@@ -230,7 +230,7 @@ def _hash_code_object(h: hashlib._Hash, code: pytypes.CodeType) -> bool:
 
 
 def _collect_code_globals(code: pytypes.CodeType) -> set[str]:
-  """Collect all global names loaded by ``code`` and any nested code objects."""
+  """Collect all global names loaded by `code` and any nested code objects."""
   names: set[str] = set()
   stack: list[pytypes.CodeType] = [code]
   while stack:
@@ -247,7 +247,7 @@ def _collect_code_globals(code: pytypes.CodeType) -> set[str]:
 def _extract_ast_global_refs(
   fn_node: ast.AST, global_names: set[str]
 ) -> tuple[set[str], dict[str, set[tuple[str, ...]]], bool]:
-  """Extract bare global uses and attribute chains rooted at globals from ``fn_node``."""
+  """Extract bare global uses and attribute chains rooted at globals from `fn_node`."""
   bare_uses: set[str] = set()
   attr_chains: dict[str, set[tuple[str, ...]]] = {}
   ast_trackable = True
@@ -285,7 +285,7 @@ def _extract_ast_global_refs(
 
 
 def _hash_sig_key(h: hashlib._Hash, key: tuple) -> bool:
-  """Deterministically hash a ``signature.classify`` key for global scalar/array types."""
+  """Deterministically hash a `signature.classify` key for global scalar/array types."""
   tag = key[0]
   if tag == "s":
     t: ScalarType = key[1]
@@ -330,8 +330,8 @@ def _hash_sig_key(h: hashlib._Hash, key: tuple) -> bool:
 def _fingerprint_callable_deps(root: Any) -> _DepFingerprint:
   """Recursively fingerprint a callable and its transitive global/closure dependencies.
 
-  Returns ``_DepFingerprint(sha, trackable, globals_map)``. When ``trackable`` is
-  ``False``, callers must decline persistent disk caching so stale code cannot be
+  Returns `_DepFingerprint(sha, trackable, globals_map)`. When `trackable` is
+  `False`, callers must decline persistent disk caching so stale code cannot be
   reused across processes.
   """
   from .. import lib, prims
@@ -760,7 +760,7 @@ def _short_dtype_tag(dtypes: tuple[tuple, ...]) -> str:
 
 
 def _target_profile_key(target: TargetProfile, device=None) -> tuple[str, str]:
-  """Return ``(canonical_target_profile_key, short_target_tag)``."""
+  """Return `(canonical_target_profile_key, short_target_tag)`."""
   kind = target.kind
   if kind == "cpu":
     key = f"cpu|vw={target.vector_width}|l1={target.l1_bytes}|l2={target.l2_bytes}|tb={target.tile_bytes}"
@@ -784,7 +784,7 @@ def _target_profile_key(target: TargetProfile, device=None) -> tuple[str, str]:
 
 @dataclass(frozen=True)
 class CoreOpKey:
-  """Strictly shape- and caller-agnostic cache key for a Tier-1 outlined ``@core_op``."""
+  """Strictly shape- and caller-agnostic cache key for a Tier-1 outlined `@core_op`."""
 
   abi_ver: str
   op_id: str
@@ -901,7 +901,7 @@ def _deserialize_results_plan(data: list[list]) -> list[tuple]:
 
 
 def _match_source_anchor(loc: SourceLocation, anchors: Sequence[_SourceAnchor]) -> int | None:
-  """Return the narrowest matching anchor index for ``loc``, or ``None``."""
+  """Return the narrowest matching anchor index for `loc`, or `None`."""
   best_idx: int | None = None
   best_rank: tuple[int, int] | None = None
   for idx, a in enumerate(anchors):
@@ -1035,7 +1035,7 @@ def _deserialize_errors(
 
 
 def _relocate_error_info(err: ir.ErrorInfo, caller_loc: SourceLocation | None) -> ir.ErrorInfo:
-  """Relocate a child ``ErrorInfo`` into an enclosing caller while preserving its
+  """Relocate a child `ErrorInfo` into an enclosing caller while preserving its
   original exception class, format string, source span, and enclosing call context."""
   if err.loc is None:
     return ir.ErrorInfo(exc=err.exc, fmt=err.fmt, loc=caller_loc, context_locs=err.context_locs)
@@ -1045,7 +1045,7 @@ def _relocate_error_info(err: ir.ErrorInfo, caller_loc: SourceLocation | None) -
 
 @dataclass(frozen=True)
 class CoreOpImplicitSpec:
-  """Persisted descriptor for a global implicit referenced by an outlined ``@core_op``."""
+  """Persisted descriptor for a global implicit referenced by an outlined `@core_op`."""
 
   owner_kind: str  # "self" | "module"
   owner_module: str | None
@@ -1184,7 +1184,7 @@ def _extract_implicit_specs(
   globals_map: dict[int, tuple[str, str | None]],
   visited_fn_ids: frozenset[int],
 ) -> tuple[tuple[CoreOpImplicitSpec, ...], bool, bool]:
-  """Inspect ``elaborated.implicits`` and return ``(specs, can_outline, can_persist)``."""
+  """Inspect `elaborated.implicits` and return `(specs, can_outline, can_persist)`."""
   specs: list[CoreOpImplicitSpec] = []
   can_persist = True
   self_gid = id(op.fn.__globals__)
@@ -1253,26 +1253,26 @@ class _ScalarArgSpec:
 
 @dataclass(frozen=True)
 class PrewarmSpec:
-  """Declarative prewarm signature for a ``@core_op``.
+  """Declarative prewarm signature for a `@core_op`.
 
   Parameters
   ----------
   args : tuple
       Positional argument descriptors. Each entry may be:
 
-      - ``(dtype, rank)`` for a strided array argument, where ``dtype`` is a
-        dtype name / NumPy dtype / :class:`~parakeet.ndtypes.ScalarType` or
-        ``"*"`` / ``None`` to expand across the ``dtypes`` passed to
-        :func:`~parakeet.prewarm_core`.
-      - ``("scalar", dtype)``, a ``ScalarType`` / NumPy dtype / Python scalar
+      - `(dtype, rank)` for a strided array argument, where `dtype` is a
+        dtype name / NumPy dtype / `ScalarType` or
+        `"*"` / `None` to expand across the `dtypes` passed to
+        `prewarm_core`.
+      - `("scalar", dtype)`, a `ScalarType` / NumPy dtype / Python scalar
         type or sample scalar for a scalar argument.
-      - An ``np.ndarray`` sample (using its dtype and rank).
-      - A static value (``None``, ``str``, or non-closure callable).
+      - An `np.ndarray` sample (using its dtype and rank).
+      - A static value (`None`, `str`, or non-closure callable).
   kwargs : tuple of (str, Any), optional
-      Keyword argument descriptors in ``((name, spec), ...)`` form.
+      Keyword argument descriptors in `((name, spec), ...)` form.
   targets : tuple of str, optional
-      Subset of target families (``"cpu"``, ``"cuda"``, ``"metal"``) eligible
-      for this prewarm spec. ``None`` prewarms on all requested targets.
+      Subset of target families (`"cpu"`, `"cuda"`, `"metal"`) eligible
+      for this prewarm spec. `None` prewarms on all requested targets.
   """
 
   args: tuple[Any, ...]
@@ -1443,7 +1443,7 @@ def _signed_i64_addr(addr: int) -> np.int64:
 
 
 class CompiledCoreOp:
-  """A loaded, shape-polymorphic compiled Tier-1 ``@core_op`` binary."""
+  """A loaded, shape-polymorphic compiled Tier-1 `@core_op` binary."""
 
   def __init__(
     self,
@@ -1550,13 +1550,13 @@ class CompiledCoreOp:
     return _run_py, _CORE_OP_ENTRY_CFUNC(_trampoline)
 
   def get_dispatch_addr_i64(self) -> np.int64:
-    """Stable getter used by ``Elaborator.implicit_value`` to supply the live function pointer."""
+    """Stable getter used by `Elaborator.implicit_value` to supply the live function pointer."""
     return self._dispatch_addr_i64
 
   def resolve_runtime_implicits(self, op: CoreOp) -> list[Any] | None:
     """Validate and resolve live runtime values for persisted global implicits.
 
-    Returns ``None`` if any required global is missing or its current type key
+    Returns `None` if any required global is missing or its current type key
     no longer matches this compiled binary.
     """
     if not self.implicit_specs:
@@ -1585,7 +1585,7 @@ class CompiledCoreOp:
     return self.resolve_runtime_implicits(op) is not None
 
   def run_direct(self, runtime_leaves: list[Any], backend) -> Any:
-    """Execute this compiled core op directly from Python against ``runtime_leaves``."""
+    """Execute this compiled core op directly from Python against `runtime_leaves`."""
     from ..api import _decode_array_leaf, _next_rng_key, _scalar
 
     ia = (ctypes.c_int64 * self.n_ia)()
@@ -1699,7 +1699,7 @@ class CompiledCoreOp:
 
 
 class CoreOpCache:
-  """Two-level (in-memory + ``PARAKEET_CACHE_DIR/core/core_ops/``) Tier-1 cache."""
+  """Two-level (in-memory + `PARAKEET_CACHE_DIR/core/core_ops/`) Tier-1 cache."""
 
   def __init__(self) -> None:
     self._lock = threading.RLock()
@@ -1843,9 +1843,9 @@ class CoreOpCache:
     count_event: bool = True,
     persist_disk: bool = True,
   ) -> CompiledCoreOp | None:
-    """Resolve ``op`` from memory or ``core/core_ops/`` disk cache, compiling once on miss.
+    """Resolve `op` from memory or `core/core_ops/` disk cache, compiling once on miss.
 
-    Returns ``None`` when ``op`` closes over non-global / static / compound
+    Returns `None` when `op` closes over non-global / static / compound
     implicits that should instead be handled by the ordinary elaborator or JIT path.
     """
     from ..api import MAX_RESTARTS, Specialization, get_backend
@@ -1985,7 +1985,7 @@ class CoreOpCache:
 
 
 class CoreOpRegistry:
-  """Global registry of all declared ``@core_op`` definitions."""
+  """Global registry of all declared `@core_op` definitions."""
 
   def __init__(self) -> None:
     self._lock = threading.RLock()
@@ -2026,12 +2026,12 @@ def get_core_op_cache() -> CoreOpCache:
 
 
 def clear_core_op_memory_cache() -> None:
-  """Clear in-memory compiled ``@core_op`` handles (invoked by ``clear_cache(include_core=True)``)."""
+  """Clear in-memory compiled `@core_op` handles (invoked by `clear_cache(include_core=True)`)."""
   _CACHE.clear_memory()
 
 
 def _block_fusible_def_bufs(block: list[ir.Stmt]) -> set[int]:
-  """Return buffer UIDs defined/written by fusible data-parallel operators in ``block``."""
+  """Return buffer UIDs defined/written by fusible data-parallel operators in `block`."""
   bufs: set[int] = set()
   for st in block:
     if isinstance(st, (ir.IndexMap, ir.IndexTile, ir.IndexReduce, ir.IndexScan, ir.IndexWavefront)):
@@ -2051,7 +2051,7 @@ def _block_fusible_def_bufs(block: list[ir.Stmt]) -> set[int]:
 
 
 def _ast_has_fusible_consumer(el, call_node: ast.AST | None) -> bool:
-  """Return True if ``call_node`` feeds a fusible expression or array consumer in the caller AST."""
+  """Return True if `call_node` feeds a fusible expression or array consumer in the caller AST."""
   if call_node is None:
     return False
   stack = getattr(el, "node_stack", ())
@@ -2168,7 +2168,7 @@ class CoreOp:
 
   @property
   def source_sha(self) -> str:
-    """Live transitive dependency content SHA for ``self.fn``."""
+    """Live transitive dependency content SHA for `self.fn`."""
     return _callable_source_sha(self.fn)
 
   def _bind_arguments(self, args: list | tuple, kwargs: dict) -> tuple[tuple[str, ...], list[Any]]:
@@ -2187,7 +2187,7 @@ class CoreOp:
     return wrapper(*args, _backend=_backend, **kwargs)
 
   def iter_prewarm_recipes(self, *, target: str, dtypes: Sequence[ScalarType]) -> list[_PrewarmRecipe]:
-    """Expand declared ``prewarm_specs`` into concrete compile recipes for ``target``."""
+    """Expand declared `prewarm_specs` into concrete compile recipes for `target`."""
     from ..frontend import signature as sig
 
     canon_tgt = _normalize_prewarm_target(target)
@@ -2303,8 +2303,8 @@ class CoreOp:
   ) -> tuple[tuple[tuple, ...], tuple[tuple, ...], list[Any], str, bool] | None:
     """Normalize staged caller args into standalone strided compile keys.
 
-    Returns ``(dtypes_key, compile_arg_keys, runtime_args, static_extra, args_trackable)``
-    or ``None`` when arguments contain caller-coupled closures/containers that must
+    Returns `(dtypes_key, compile_arg_keys, runtime_args, static_extra, args_trackable)`
+    or `None` when arguments contain caller-coupled closures/containers that must
     be elaborated inline.
     """
     from ..frontend import signature as sig
@@ -2439,7 +2439,7 @@ class CoreOp:
     orig_kwargs: dict,
     node: ast.AST | None,
   ):
-    """Emit O(1) descriptor-packing + ``parakeet_core_op_invoke`` + output-unpacking IR."""
+    """Emit O(1) descriptor-packing + `parakeet_core_op_invoke` + output-unpacking IR."""
     from ..frontend import signature as sig
 
     # Pre-validate all persisted global implicits before mutating caller IR.
@@ -2652,7 +2652,7 @@ class CoreOp:
     return _unpack(compiled.result_spec)
 
   def _elaborate_call(self, el, args: list, kwargs: dict, node: ast.AST | None):
-    """Hook invoked by ``Elaborator.call`` when a ``@par.jit`` caller calls this ``@core_op``."""
+    """Hook invoked by `Elaborator.call` when a `@par.jit` caller calls this `@core_op`."""
     if self.policy == "inline" or self.fn.__closure__:
       return self._inline_in_elaborator(el, args, kwargs, node)
 
@@ -2697,7 +2697,7 @@ class CoreOp:
     return self._emit_outlined_call(el, compiled, runtime_args, len(seen_sites), args, kwargs, node)
 
   def __call__(self, *args, _backend: str | None = None, **kwargs):
-    """Invoke this ``@core_op`` directly from Python."""
+    """Invoke this `@core_op` directly from Python."""
     from ..api import get_backend
     from ..frontend import signature as sig
 
@@ -2799,24 +2799,24 @@ def core_op(
 
   Parameters
   ----------
-  policy : ``"outlined" | "inline" | "adaptive"``
-      Controls whether calls inside ``@par.jit`` dispatch to a Tier-1 cached
-      standalone strided binary under ``PARAKEET_CACHE_DIR/core/core_ops/``
-      (``"outlined"``), inline directly into the caller's ``AlgebraicGraph``
-      (``"inline"``), or outline by default and inline only when the caller has
-      a fusible producer/consumer and body coarse-op count <= ``max_inline_ops``
-      (``"adaptive"``).
+  policy : `"outlined" | "inline" | "adaptive"`
+      Controls whether calls inside `@par.jit` dispatch to a Tier-1 cached
+      standalone strided binary under `PARAKEET_CACHE_DIR/core/core_ops/`
+      (`"outlined"`), inline directly into the caller's `AlgebraicGraph`
+      (`"inline"`), or outline by default and inline only when the caller has
+      a fusible producer/consumer and body coarse-op count <= `max_inline_ops`
+      (`"adaptive"`).
   op_id : str, optional
-      Stable registry and cache identifier (defaults to ``fn.__name__``).
+      Stable registry and cache identifier (defaults to `fn.__name__`).
   max_inline_ops : int, default 4
       Maximum number of coarse operators permitted when inlining under
-      ``policy="adaptive"``.
+      `policy="adaptive"`.
   prewarm_specs : sequence or callable, optional
-      Declarative signatures to compile during :func:`~parakeet.prewarm_core`.
-      Entries may be ``(dtype, rank)`` single-array shorthands (such as
-      ``(("float32", 1),)``), multi-argument tuples, sample arrays/scalars,
-      :class:`PrewarmSpec` instances (with optional ``targets`` filtering and
-      ``"*"`` wildcard dtypes), or a callable ``(dtypes, target) -> specs``.
+      Declarative signatures to compile during `prewarm_core`.
+      Entries may be `(dtype, rank)` single-array shorthands (such as
+      `(("float32", 1),)`), multi-argument tuples, sample arrays/scalars,
+      `PrewarmSpec` instances (with optional `targets` filtering and
+      `"*"` wildcard dtypes), or a callable `(dtypes, target) -> specs`.
   """
 
   def _wrap(target: Callable) -> CoreOp:

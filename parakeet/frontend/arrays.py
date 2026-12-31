@@ -1,7 +1,7 @@
 """Array machinery of the frontend: views, broadcasting, fusion and loops.
 
-Everything here is mixed into :class:`parakeet.frontend.elab.Elaborator`.  The central
-idea is that array expressions are *delayed*: ``np.tanh(x * a) + b`` builds a
+Everything here is mixed into `parakeet.frontend.elab.Elaborator`.  The central
+idea is that array expressions are *delayed*: `np.tanh(x * a) + b` builds a
 function from index to element, and a loop is only emitted when something
 consumes the array (a store, a reduction, the function's return).  A delayed
 array that turns out to be used in a way that would duplicate work or observe
@@ -65,9 +65,9 @@ class _GatherCheck:
   """Deferred bounds check for a fused integer-array gather.
 
   If the gather is consumed unconditionally over its full index domain (e.g.
-  ``wte[tokens] + wpe``), the consumer's loop already executes every bounds
-  check and nothing extra is emitted. Otherwise (e.g. ``x[idx][0]``,
-  ``x[idx][:1]``, or ``x[idx].shape``), the check is flushed as a lightweight
+  `wte[tokens] + wpe`), the consumer's loop already executes every bounds
+  check and nothing extra is emitted. Otherwise (e.g. `x[idx][0]`,
+  `x[idx][:1]`, or `x[idx].shape`), the check is flushed as a lightweight
   index-only loop before the block exits or before any index array is mutated.
   """
 
@@ -236,7 +236,7 @@ class ArrayMixin:
     return pos
 
   def elem(self, arr: ArrayVal, idx: Sequence[Expr]) -> Expr:
-    """Element of ``arr`` at a full index (no bounds checks, no bookkeeping)."""
+    """Element of `arr` at a full index (no bounds checks, no bookkeeping)."""
     if arr.buf is not None:
       if self.journal is None:
         fresh = getattr(self, "_fresh_bufs", None)
@@ -311,9 +311,9 @@ class ArrayMixin:
     """Batch multi-use conflicts across an entire elaboration pass when safe.
 
     For bounded-cost delayed arrays, defers the restart directly. For expensive
-    (``cost > 64`` / ``INF_COST``) delayed arrays outside speculative rollbacks,
-    marks the origin eager/strict, sets ``_deferred_restart``, and replaces
-    ``arr`` in-place with a zero-cost concrete discovery placeholder so the
+    (`cost > 64` / `INF_COST`) delayed arrays outside speculative rollbacks,
+    marks the origin eager/strict, sets `_deferred_restart`, and replaces
+    `arr` in-place with a zero-cost concrete discovery placeholder so the
     throwaway discovery pass finishes in O(1) passes instead of O(layers) restarts.
     """
     if self.journal is None and getattr(self, "_deferred_count", 0) < 512:
@@ -335,13 +335,13 @@ class ArrayMixin:
     self.conflict(arr, why, defer=False)
 
   def _can_absorb_fresh_producer(self, arr: ArrayVal) -> bool:
-    """True when ``arr`` combines >= 2 distinct arrays including an unread, same-shape
+    """True when `arr` combines >= 2 distinct arrays including an unread, same-shape
     contiguous local producer from the current IR block.
 
     Materializing such a multi-use expression lets middle-end vertical fusion fold it
     directly into the producer (eliminating the intermediate buffer and reducing total
     DRAM traffic from 5N to 4N, while preserving single-residual GEMM epilogue fusion
-    in downstream layers) instead of duplicating ``producer + other`` into every user.
+    in downstream layers) instead of duplicating `producer + other` into every user.
     """
     if (
       self.journal is not None
@@ -383,7 +383,7 @@ class ArrayMixin:
     )
 
   def consume(self, arr: ArrayVal) -> None:
-    """Note that the whole of ``arr`` is about to be evaluated once."""
+    """Note that the whole of `arr` is about to be evaluated once."""
     if arr.buf is not None:
       return
     self.check_fresh(arr)
@@ -403,7 +403,7 @@ class ArrayMixin:
     return self.materialize(arr)
 
   def materialize(self, arr: ArrayVal, label: str = "arr") -> ArrayVal:
-    """Evaluate ``arr`` into a freshly allocated C-contiguous array."""
+    """Evaluate `arr` into a freshly allocated C-contiguous array."""
     self.consume(arr)
     out = self.alloc_array(arr.elt, arr.shape, label=label)
     self.fill(out, arr)
@@ -414,7 +414,7 @@ class ArrayMixin:
     return out
 
   def fill(self, dest: ArrayVal, src, parallel: bool = True) -> None:
-    """``dest[...] = src`` where shapes already agree (or ``src`` is a scalar)."""
+    """`dest[...] = src` where shapes already agree (or `src` is a scalar)."""
     elt = dest.elt
     if isinstance(src, ArrayVal):
 
@@ -461,9 +461,9 @@ class ArrayMixin:
   def _conflict_delayed_view_root(self, root_d: ArrayVal, why: str) -> None:
     """Force a delayed view root to materialize eagerly on restart.
 
-    If ``root_d`` was created within the currently active AST node (e.g. inside
+    If `root_d` was created within the currently active AST node (e.g. inside
     a library helper that also constructs a view before returning), promote its
-    origin directly to ``strict`` so ``root_d`` materializes before the view is
+    origin directly to `strict` so `root_d` materializes before the view is
     built.
     """
     if root_d.origin is not None and self.node_stack and root_d.origin is self.node_stack[-1]:
@@ -526,30 +526,30 @@ class ArrayMixin:
     """Whether an elaborated operator is eligible for top-level parallelism.
 
     Tiny-shape thresholding and nested-operator conflict resolution are handled
-    by the target-aware :mod:`parakeet.transforms.schedule` pass right before
+    by the target-aware `parakeet.transforms.schedule` pass right before
     lowering rather than prematurely during elaboration.
     """
     return bool(self.options.parallel and self.par_depth == 0)
 
   def loop_nest(self, shape: Sequence[Expr], body: Callable[[tuple[Expr, ...]], None], parallel: bool = True) -> None:
-    """Run ``body(idx)`` for every index of ``shape``: an ``IndexMap`` whose
-    iterations are independent (``parallel=False``: in index order)."""
+    """Run `body(idx)` for every index of `shape`: an `IndexMap` whose
+    iterations are independent (`parallel=False`: in index order)."""
     if not shape:
       body(())
       return
     self.index_map(shape, body, ordered=not parallel)
 
   def seq_nest(self, shape: Sequence[Expr], body) -> None:
-    """``body(idx)`` for every index of ``shape``, in order."""
+    """`body(idx)` for every index of `shape`, in order."""
     if not shape:
       body(())
       return
     self.index_map(shape, body, ordered=True)
 
   def index_map(self, shape: Sequence[Expr], body: Callable[[tuple[Expr, ...]], None], ordered: bool = False) -> None:
-    """Emit an :class:`~parakeet.syntax.ir.IndexMap` whose body is what
-    ``body(idx)`` elaborates to.  Which loops it becomes is decided later, by
-    the passes in :mod:`parakeet.transforms`."""
+    """Emit an `IndexMap` whose body is what
+    `body(idx)` elaborates to.  Which loops it becomes is decided later, by
+    the passes in `parakeet.transforms`."""
     shape = tuple(self.tmp(d, "n") for d in shape)
     index = tuple(Var("i", I) for _ in shape)
     for v, d in zip(index, shape):
@@ -572,9 +572,9 @@ class ArrayMixin:
     base_depth: int = 1,
     work: Expr | None = None,
   ) -> Expr:
-    """Emit a chunked parallel loop over ``[0, total)``.
+    """Emit a chunked parallel loop over `[0, total)`.
 
-    ``base_depth`` is the loop nesting the chunk iteration itself needs;
+    `base_depth` is the loop nesting the chunk iteration itself needs;
     anything deeper means each element is expensive ("heavy"), which lets
     the runtime use threads even for few elements."""
     from ..transforms.lowering import depth as loop_depth
@@ -597,7 +597,7 @@ class ArrayMixin:
     return nchunks
 
   def unravel(self, flat: Expr, shape: Sequence[Expr]) -> tuple[Expr, ...]:
-    """Index tuple of flat position ``flat`` in a C-ordered ``shape``."""
+    """Index tuple of flat position `flat` in a C-ordered `shape`."""
     idx: list[Expr] = []
     rest = flat
     for k in range(len(shape) - 1, 0, -1):
@@ -613,7 +613,7 @@ class ArrayMixin:
     return out
 
   def chunk_iter(self, shape: Sequence[Expr], start: Expr, stop: Expr, body, reduction: tuple | None = None) -> None:
-    """Visit flat positions ``[start, stop)`` of ``shape`` in order."""
+    """Visit flat positions `[start, stop)` of `shape` in order."""
     if len(shape) == 1:
 
       def flat_body(i: Var) -> None:
@@ -769,7 +769,7 @@ class ArrayMixin:
     return False
 
   def proven_less(self, i: Expr, dim: Expr) -> bool:
-    """Is ``i < dim`` known from the loop structure?"""
+    """Is `i < dim` known from the loop structure?"""
     if isinstance(i, Const) and isinstance(dim, Const):
       return i.value < dim.value
     if isinstance(i, Var):
@@ -786,8 +786,8 @@ class ArrayMixin:
   def remap(self, arr: ArrayVal, shape: Sequence[Expr], mapping, consumed: bool = False) -> ArrayVal:
     """General strided view.
 
-    ``mapping[k] = (j, start, step)`` says that source dimension ``k`` is
-    indexed by ``start + idx[j] * step`` (or just ``start`` if ``j`` is None).
+    `mapping[k] = (j, start, step)` says that source dimension `k` is
+    indexed by `start + idx[j] * step` (or just `start` if `j` is None).
     """
     shape = tuple(shape)
     arr = self.settle(arr)
@@ -862,7 +862,7 @@ class ArrayMixin:
     return arr
 
   def axis_view(self, arr: ArrayVal, axis: int, i: Expr, consumed: bool = False):
-    """``arr`` with ``axis`` fixed at ``i``: a scalar for 1-d arrays, else a view."""
+    """`arr` with `axis` fixed at `i`: a scalar for 1-d arrays, else a view."""
     if arr.rank == 1:
       return self.tmp(self.elem(arr, (i,)), "x")
     mapping = []
@@ -903,7 +903,7 @@ class ArrayMixin:
     return self.remap(arr, shape, mapping)
 
   def flat_view(self, arr: ArrayVal) -> ArrayVal:
-    """1-d C-order view of ``arr`` (copying only if it is strided)."""
+    """1-d C-order view of `arr` (copying only if it is strided)."""
     return self.reshape(arr, (self.tmp(iprod(arr.shape), "size"),), checked=True)
 
   def reshape_view_strides(self, arr: ArrayVal, shape: tuple[Expr, ...], src_strides: tuple[Expr, ...] | None = None):
@@ -1175,7 +1175,7 @@ class ArrayMixin:
   def broadcast_to(
     self, arr: ArrayVal, shape: Sequence[Expr], consumed: bool = False, check: bool = False, what: str = ""
   ) -> ArrayVal:
-    """View ``arr`` as ``shape`` (dims already known compatible unless ``check``)."""
+    """View `arr` as `shape` (dims already known compatible unless `check`)."""
     shape = tuple(shape)
     lead = len(shape) - arr.rank
     if lead < 0:
@@ -1216,7 +1216,7 @@ class ArrayMixin:
     if identity:
       return arr
     # Materialize expensive delayed expressions (e.g. transcendental chains like
-    # ``exp(-r2) / sqrt(r2)``) before expanding them across a broadcast axis so
+    # `exp(-r2) / sqrt(r2)`) before expanding them across a broadcast axis so
     # each element is evaluated once instead of once per broadcast slice (and
     # reverse-mode AD can reuse the materialized value without recomputing it).
     if expanded and arr.buf is None and 4 <= arr.cost < INF_COST and self.journal is None and self.par_depth == 0:
@@ -1229,9 +1229,9 @@ class ArrayMixin:
     return self.remap(arr, shape, mapping, consumed=consumed)
 
   def elementwise(self, args: Sequence[Any], fn: Callable[..., Expr], elt: ScalarType, cost: int = 1) -> ArrayVal:
-    """Delayed array computing ``fn(*elements)`` over the broadcast of ``args``.
+    """Delayed array computing `fn(*elements)` over the broadcast of `args`.
 
-    ``args`` mixes arrays and scalar expressions; scalars are passed through.
+    `args` mixes arrays and scalar expressions; scalars are passed through.
     """
     return self.elementwise_plain(args, fn, elt, cost)
 
@@ -1331,7 +1331,7 @@ class ArrayMixin:
     return wrapped
 
   def _slice_bound(self, v, dim: Expr, lo, hi_is_dim: bool) -> Expr:
-    """Clamp a slice bound the way ``slice.indices`` does (positive step:
+    """Clamp a slice bound the way `slice.indices` does (positive step:
     into [0, dim]; negative step: into [-1, dim - 1])."""
     v = ops.cast(self.as_index(v, "slice bounds"), I)
     if isinstance(v, Const):
@@ -1347,7 +1347,7 @@ class ArrayMixin:
     return imin(imax(w, lo), hi)
 
   def slice_params(self, sl: slice, dim: Expr) -> tuple[Expr, Expr, Expr]:
-    """``(start, step, length)`` of ``sl`` applied to a dimension of size ``dim``."""
+    """`(start, step, length)` of `sl` applied to a dimension of size `dim`."""
     step = ONE if sl.step is None else ops.cast(self.as_index(sl.step, "slice step"), I)
     if isinstance(step, Const):
       if step.value == 0:
@@ -1369,7 +1369,7 @@ class ArrayMixin:
           and same(start.args[1], dim)
           and self.is_nonneg(dim)
         ):
-          # Canonicalize ``x[k:]`` length to ``max(dim - k, 0)``, matching ``x[:-k]``.
+          # Canonicalize `x[k:]` length to `max(dim - k, 0)`, matching `x[:-k]`.
           k_off = int(start.args[0].value)
           length = dim if k_off == 0 else imax(iadd(dim, Const(-k_off, I)), ZERO)
         else:
@@ -1456,7 +1456,7 @@ class ArrayMixin:
     return shape, mapping
 
   def _ellipsis_separates_advanced(self, index) -> bool:
-    """True when an explicit ``...`` sits between two advanced-index items."""
+    """True when an explicit `...` sits between two advanced-index items."""
     raw = list(index) if isinstance(index, tuple) else [index]
     ell_pos = next((i for i, it in enumerate(raw) if it is Ellipsis), None)
     if ell_pos is None:
@@ -1510,7 +1510,7 @@ class ArrayMixin:
       out = self.remap(arr, shape, mapping)
     if had_0d_int_array:
       # Indexing with a 0-d integer ndarray is advanced indexing in NumPy and
-      # always returns a copy rather than a view aliasing ``arr``.
+      # always returns a copy rather than a view aliasing `arr`.
       self.consume(out)
       return self.delayed(
         out.elt,
@@ -1569,8 +1569,8 @@ class ArrayMixin:
     self.store_array(dest, value)
 
   def safe_inplace(self, dest: ArrayVal, src: ArrayVal) -> bool:
-    """True if evaluating ``src`` element by element while writing ``dest``
-    is safe: every array it reads either cannot alias ``dest`` or is the
+    """True if evaluating `src` element by element while writing `dest`
+    is safe: every array it reads either cannot alias `dest` or is the
     very same view."""
     droots = self.get_roots(dest)
     if not self.may_alias(self.get_roots(src), droots):
@@ -1616,8 +1616,8 @@ class ArrayMixin:
     return value
 
   def _safe_complex_rhs(self, re_dest: ArrayVal, im_dest: ArrayVal, src: ArrayVal) -> bool:
-    """True if evaluating ``src`` element-by-element while writing both
-    ``re_dest`` and ``im_dest`` in one fused loop is free of cross-index
+    """True if evaluating `src` element-by-element while writing both
+    `re_dest` and `im_dest` in one fused loop is free of cross-index
     aliasing."""
     rroots = self.get_roots(re_dest)
     iroots = self.get_roots(im_dest)
@@ -1641,7 +1641,7 @@ class ArrayMixin:
     return True
 
   def store_array(self, dest: ArrayVal, value) -> None:
-    """``dest[...] = value`` with NumPy broadcasting and overlap semantics."""
+    """`dest[...] = value` with NumPy broadcasting and overlap semantics."""
     self.store_array_plain(dest, value)
 
   def store_array_plain(self, dest: ArrayVal, value) -> None:
@@ -1661,7 +1661,7 @@ class ArrayMixin:
     self.record_store(dest)
 
   def store_complex_array(self, re_dest: ArrayVal, im_dest: ArrayVal, re_val, im_val) -> None:
-    """Store ``(re_val, im_val)`` into ``(re_dest, im_dest)`` atomically.
+    """Store `(re_val, im_val)` into `(re_dest, im_dest)` atomically.
 
     Evaluates both real and imaginary elements before writing either component
     (in a single fused loop when aliasing permits, or after materializing any
@@ -1718,7 +1718,7 @@ class ArrayMixin:
     self.record_store(im_dest)
 
   def setitem_complex(self, re_arr: ArrayVal, im_arr: ArrayVal, index, re_val, im_val) -> None:
-    """Indexed assignment ``z[index] = (re_val, im_val)`` reading both parts
+    """Indexed assignment `z[index] = (re_val, im_val)` reading both parts
     before mutating either component."""
     if re_arr.readonly or im_arr.readonly:
       raise self.error(StaticValueError, "assignment destination is read-only")
@@ -1798,7 +1798,7 @@ class ArrayMixin:
     self._emit_gather_check_loop(rec)
 
   def _flush_gather_checks_for(self, arr: ArrayVal) -> None:
-    """Flush any pending gather bounds checks whose index arrays may alias ``arr``."""
+    """Flush any pending gather bounds checks whose index arrays may alias `arr`."""
     pending = getattr(self, "_pending_gather_checks", None)
     if not pending:
       return
@@ -1831,7 +1831,7 @@ class ArrayMixin:
         rec.satisfied_blocks.add(cur_blk_id)
 
   def _flush_gather_checks_list(self, recs: list[_GatherCheck], blk: list) -> None:
-    """Flush any still-unsatisfied gather checks in ``recs`` into ``blk``."""
+    """Flush any still-unsatisfied gather checks in `recs` into `blk`."""
     blk_id = id(blk)
     unsatisfied = [
       rec for rec in recs if not (rec.satisfied and not rec.guard_dims) and blk_id not in rec.satisfied_blocks
@@ -1852,7 +1852,7 @@ class ArrayMixin:
         blk.append(trailing)
 
   def _flush_gather_checks_in_block(self, blk: list) -> None:
-    """Flush pending gather checks created in ``blk`` before ``blk`` exits."""
+    """Flush pending gather checks created in `blk` before `blk` exits."""
     pending = getattr(self, "_pending_gather_checks", None)
     if not pending:
       return
@@ -1863,8 +1863,8 @@ class ArrayMixin:
     self._flush_gather_checks_list(mine, blk)
 
   def _flush_gather_checks_on_exit(self, *, min_loop_stack_depth: int = 0) -> None:
-    """Flush unsatisfied checks visible from ``self.block`` before an early
-    ``return`` / ``break`` / ``continue`` without retiring outer-block checks
+    """Flush unsatisfied checks visible from `self.block` before an early
+    `return` / `break` / `continue` without retiring outer-block checks
     needed by sibling control-flow paths."""
     pending = getattr(self, "_pending_gather_checks", None)
     if not pending:
@@ -1910,8 +1910,8 @@ class ArrayMixin:
   def _fancy_plan(self, arr: ArrayVal, items: list, for_store: bool = False, ellipsis_separated: bool = False):
     """Plan integer-array / boolean-mask indexing.
 
-    Returns ``(result_shape, src_index, base)`` where ``src_index(idx)`` maps
-    a result index to a full index into the view ``base``.
+    Returns `(result_shape, src_index, base)` where `src_index(idx)` maps
+    a result index to a full index into the view `base`.
     """
     # boolean masks -> integer index arrays
     expanded: list = []
@@ -2105,7 +2105,7 @@ class ArrayMixin:
 
   def nonzero1d(self, mask: ArrayVal) -> ArrayVal:
     """Positions of the true elements of a 1-d boolean array (int64 array):
-    an :class:`~parakeet.syntax.ir.IndexFilter`."""
+    an `IndexFilter`."""
     mask = self.as_concrete(mask) if mask.cost > CHEAP_COST else mask
     self.consume(mask)
     n = self.tmp(mask.shape[0], "n")

@@ -3,17 +3,17 @@
 Provides reusable, operator-agnostic building blocks shared across SSA
 simplification, rematerialization, autodiff, and future SSA optimization passes:
 
-* :func:`count_ssa_uses` and :func:`collect_ssa_defs`: use-def chains over
-  :class:`~parakeet.ssa.ir.Function`.
-* :func:`collect_external_tensor_reads`: distinct external tensor inputs read
+* `count_ssa_uses` and `collect_ssa_defs`: use-def chains over
+  `Function`.
+* `collect_external_tensor_reads`: distinct external tensor inputs read
   by an SSA statement.
-* :func:`clone_ssa_block` and :func:`clone_ssa_stmt`: general alpha-renaming
+* `clone_ssa_block` and `clone_ssa_stmt`: general alpha-renaming
   SSA cloner supporting all 5 core SSA ops, views/mutations, and structured
   control flow.
-* :func:`ssa_expr_cost`, :func:`ssa_block_cost`, :func:`ssa_map_cost`, and
-  :func:`ssa_map_is_pure`: purity and compute-cost estimation.
-* :func:`is_expanding_map`: general symbolic/concrete size-and-rank expansion
-  detector for pure :class:`~parakeet.ssa.ir.Map` operators.
+* `ssa_expr_cost`, `ssa_block_cost`, `ssa_map_cost`, and
+  `ssa_map_is_pure`: purity and compute-cost estimation.
+* `is_expanding_map`: general symbolic/concrete size-and-rank expansion
+  detector for pure `Map` operators.
 """
 
 from __future__ import annotations
@@ -41,7 +41,7 @@ from .ir import (
 
 
 def count_ssa_uses(fn: ssa.Function) -> dict[int, int]:
-  """Count total occurrences of every ``ssa.Val`` uid across ``fn.body`` and ``fn.results``."""
+  """Count total occurrences of every `ssa.Val` uid across `fn.body` and `fn.results`."""
   counts: dict[int, int] = {}
 
   def _add_expr(e: ir.Expr) -> None:
@@ -67,7 +67,7 @@ def count_ssa_uses(fn: ssa.Function) -> dict[int, int]:
 
 
 def collect_ssa_defs(fn: ssa.Function) -> dict[int, ssa.Stmt]:
-  """Map every defined ``ssa.Val.uid`` in ``fn.body`` to its defining ``ssa.Stmt``."""
+  """Map every defined `ssa.Val.uid` in `fn.body` to its defining `ssa.Stmt`."""
   defs: dict[int, ssa.Stmt] = {}
   for s in walk_ssa_stmts(fn.body):
     for v in ssa_stmt_defs(s):
@@ -76,7 +76,7 @@ def collect_ssa_defs(fn: ssa.Function) -> dict[int, ssa.Stmt]:
 
 
 def collect_external_tensor_reads(stmt: ssa.Stmt) -> list[ssa.Val]:
-  """Collect distinct external tensor ``ssa.Val``s read inside ``stmt`` in encounter order."""
+  """Collect distinct external tensor `ssa.Val`s read inside `stmt` in encounter order."""
   local_defs: set[int] = set()
   for sub in walk_ssa_stmts([stmt]):
     for d in ssa_stmt_defs(sub):
@@ -118,7 +118,7 @@ def _clone_ir_combine_block(
   sm: dict[int, ir.Expr],
   suffix: str,
 ) -> list[ir.Stmt]:
-  """Clone scalar IR statements inside a ``Fold.combine`` block with fresh local ``ir.Var``s."""
+  """Clone scalar IR statements inside a `Fold.combine` block with fresh local `ir.Var`s."""
   out: list[ir.Stmt] = []
   for st in stmts:
     if isinstance(st, ir.Assign):
@@ -224,7 +224,7 @@ def clone_ssa_stmt(
   *,
   suffix: str = "",
 ) -> ssa.Stmt:
-  """Clone a single SSA statement with fresh SSA/Var binders, recording its outputs in ``ssa_map``."""
+  """Clone a single SSA statement with fresh SSA/Var binders, recording its outputs in `ssa_map`."""
   vm = var_map if var_map is not None else {}
   sm = ssa_map if ssa_map is not None else {}
 
@@ -727,7 +727,7 @@ def clone_ssa_stmt(
 
 
 def _subst_legacy_ir_stmt(s: ir.Stmt, vm: dict[int, ir.Expr], sm: dict[int, ir.Expr]) -> ir.Stmt:
-  """Substitute outer ``vm``/``sm`` into an opaque ``ssa.LegacyStmt`` (e.g. inside ``CustomAD.primal_body``)."""
+  """Substitute outer `vm`/`sm` into an opaque `ssa.LegacyStmt` (e.g. inside `CustomAD.primal_body`)."""
 
   def se(e: ir.Expr) -> ir.Expr:
     return subst_ssa_expr(e, vm, sm)
@@ -946,8 +946,8 @@ def clone_ssa_block(
 ) -> list[ssa.Stmt]:
   """Clone an SSA statement block with fresh SSA/Var binders.
 
-  Populates ``ssa_map`` (if provided) with ``{orig_val.uid: fresh_val}`` for
-  statements defined directly in ``block``, while keeping nested loop/operator
+  Populates `ssa_map` (if provided) with `{orig_val.uid: fresh_val}` for
+  statements defined directly in `block`, while keeping nested loop/operator
   binders scoped to their own inner blocks.
   """
   vm = var_map if var_map is not None else {}
@@ -961,7 +961,7 @@ def clone_ssa_block(
 
 
 def ssa_expr_cost(e: ir.Expr) -> int:
-  """Approximate scalar compute cost of an SSA expression (aligned with middle-end ``expr_cost``)."""
+  """Approximate scalar compute cost of an SSA expression (aligned with middle-end `expr_cost`)."""
   cost = 0
   for node in walk_ssa_expr(e):
     if isinstance(node, (TensorGet, ir.Load)):
@@ -974,7 +974,7 @@ def ssa_expr_cost(e: ir.Expr) -> int:
 
 
 def ssa_block_cost(stmts: list[ssa.Stmt]) -> int:
-  """Approximate compute cost of a straight-line SSA block; returns ``LOOP_COST`` for control flow or inner ops."""
+  """Approximate compute cost of a straight-line SSA block; returns `LOOP_COST` for control flow or inner ops."""
   total = 0
   for s in stmts:
     if isinstance(s, ssa.Const):
@@ -989,7 +989,7 @@ def ssa_block_cost(stmts: list[ssa.Stmt]) -> int:
 
 
 def ssa_map_cost(m: ssa.Map) -> int:
-  """Approximate per-element compute cost of an ``ssa.Map``."""
+  """Approximate per-element compute cost of an `ssa.Map`."""
   bc = ssa_block_cost(m.body)
   if bc >= LOOP_COST:
     return LOOP_COST
@@ -1037,7 +1037,7 @@ def _stmts_are_pure_ssa(stmts: list[ssa.Stmt]) -> bool:
 
 
 def ssa_map_is_pure(m: ssa.Map) -> bool:
-  """Return True iff ``m`` is an unordered, side-effect-free, check-free pure value-level ``ssa.Map``."""
+  """Return True iff `m` is an unordered, side-effect-free, check-free pure value-level `ssa.Map`."""
   if m.ordered:
     return False
   if not all(_expr_is_pure_ssa(d) for d in m.shape):
@@ -1091,7 +1091,7 @@ def _multiset_le(small: Counter[tuple], big: Counter[tuple]) -> bool:
 
 
 def _has_indirect_gather(m: ssa.Map) -> bool:
-  """Return True if ``m`` performs an indirect data-dependent gather ``table[idx[...]]``."""
+  """Return True if `m` performs an indirect data-dependent gather `table[idx[...]]`."""
   local_tget_vals: set[int] = set()
   for sub in walk_ssa_stmts([m]):
     if isinstance(sub, ssa.Const):
@@ -1148,19 +1148,19 @@ def is_expanding_map(
   const_defs: dict[tuple, ir.Expr] | None = None,
   dim_equivs: dict[tuple, tuple] | None = None,
 ) -> bool:
-  """Return True iff pure ``ssa.Map`` ``m`` produces a strictly expanding tensor relative to its inputs.
+  """Return True iff pure `ssa.Map` `m` produces a strictly expanding tensor relative to its inputs.
 
   Uses general symbolic dimension-factor multiset dominance (and optional
-  ``dim_samples`` when available) with zero operator-specific heuristics:
+  `dim_samples` when available) with zero operator-specific heuristics:
 
-  * Requires ``m`` to be pure (:func:`ssa_map_is_pure`) with no indirect gather.
-  * For concrete constant shapes: requires ``>= 2`` non-unit dimensions and
-    ``numel(output) > sum(numel(inp) for inp in inputs)``.
-  * For symbolic shapes: requires ``>= 2`` non-unit symbolic dimension factors
+  * Requires `m` to be pure (`ssa_map_is_pure`) with no indirect gather.
+  * For concrete constant shapes: requires `>= 2` non-unit dimensions and
+    `numel(output) > sum(numel(inp) for inp in inputs)`.
+  * For symbolic shapes: requires `>= 2` non-unit symbolic dimension factors
     where no single input tensor covers the output's canonical axis multiset
-    (e.g. ``(M, N)`` from ``(M, D)`` + ``(N, D)`` or ``(B, H, T, T)`` from
-    ``(B, H, T, D)``). When ``dim_samples`` resolves both output and input sizes,
-    additionally requires ``sample_numel(output) > sum(sample_numel(inp))``.
+    (e.g. `(M, N)` from `(M, D)` + `(N, D)` or `(B, H, T, T)` from
+    `(B, H, T, D)`). When `dim_samples` resolves both output and input sizes,
+    additionally requires `sample_numel(output) > sum(sample_numel(inp))`.
   """
   if not ssa_map_is_pure(m) or not m.results or _has_indirect_gather(m):
     return False

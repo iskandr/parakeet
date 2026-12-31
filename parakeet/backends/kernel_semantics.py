@@ -4,17 +4,17 @@ Provides a single source of truth for:
 
 * **C/CUDA scalar expression parsing and constant evaluation** with exact ISO C
   operator precedence, left-associative comparisons, usual arithmetic conversions,
-  signedness, and short-circuiting (used by :mod:`kernel_verify`,
-  :mod:`kernel_emit_ptx`, and :mod:`kernel_emit_cuda`).
+  signedness, and short-circuiting (used by `kernel_verify`,
+  `kernel_emit_ptx`, and `kernel_emit_cuda`).
 * **32-bit unsigned task-tape counter analysis** distinguishing known constants,
   bounded affine functions of active persistent CTAs, and unproven symbolic values,
   with representable-range and wraparound checks.
-* **Canonical counted-loop analysis** (:class:`ForLoopPlan`) unifying ascending,
+* **Canonical counted-loop analysis** (`ForLoopPlan`) unifying ascending,
   descending, inclusive/exclusive, zero-step, dynamic-step, and compound-step
   semantics across verification and code generation.
-* **Collective participation and uniformity analysis** (:class:`ScopeGuardPlan`)
+* **Collective participation and uniformity analysis** (`ScopeGuardPlan`)
   deriving barrier uniformity directly from the exact emitted participation guard.
-* **Complete synchronization scope resolution** (:class:`SyncOpPlan`) pairing
+* **Complete synchronization scope resolution** (`SyncOpPlan`) pairing
   counter/barrier declarations, memory order, target capabilities, and scoped
   PTX/CUDA instructions so visibility is never silently narrowed.
 """
@@ -125,7 +125,7 @@ class CIntLit(CExpr):
 
 @dataclass(frozen=True)
 class CBoolLit(CExpr):
-  """Boolean literal (``true`` or ``false``)."""
+  """Boolean literal (`true` or `false`)."""
 
   value: bool
 
@@ -139,7 +139,7 @@ class CIdent(CExpr):
 
 @dataclass(frozen=True)
 class CAttr(CExpr):
-  """Member access (e.g. ``threadIdx.x``, ``blockIdx.x``, ``gridDim.x``)."""
+  """Member access (e.g. `threadIdx.x`, `blockIdx.x`, `gridDim.x`)."""
 
   obj: str
   attr: str
@@ -147,7 +147,7 @@ class CAttr(CExpr):
 
 @dataclass(frozen=True)
 class CCast(CExpr):
-  """Explicit C scalar cast (e.g. ``(unsigned int)x``, ``(long long)blockIdx.x``)."""
+  """Explicit C scalar cast (e.g. `(unsigned int)x`, `(long long)blockIdx.x`)."""
 
   target_type: Literal["bool", "int32", "uint32", "int64", "uint64"]
   operand: CExpr
@@ -155,7 +155,7 @@ class CCast(CExpr):
 
 @dataclass(frozen=True)
 class CUnary(CExpr):
-  """Unary prefix operator (``+``, ``-``, ``~``, ``!``)."""
+  """Unary prefix operator (`+`, `-`, `~`, `!`)."""
 
   op: Literal["+", "-", "~", "!"]
   operand: CExpr
@@ -172,7 +172,7 @@ class CBinary(CExpr):
 
 @dataclass(frozen=True)
 class CTernary(CExpr):
-  """C conditional ternary operator ``cond ? then_expr : else_expr``."""
+  """C conditional ternary operator `cond ? then_expr : else_expr`."""
 
   cond: CExpr
   then_expr: CExpr
@@ -570,9 +570,9 @@ def eval_const_cexpr(
   node: CExpr,
   env: dict[str, TypedConst] | None = None,
 ) -> TypedConst | None:
-  """Evaluate ``node`` as a typed C constant, or return ``None`` if non-constant.
+  """Evaluate `node` as a typed C constant, or return `None` if non-constant.
 
-  Raises :class:`CExprError` on undefined constant operations (division/modulo by
+  Raises `CExprError` on undefined constant operations (division/modulo by
   zero or out-of-range shift counts).
   """
   if isinstance(node, CBoolLit):
@@ -809,7 +809,7 @@ def eval_const_int(
   *,
   env: dict[str, TypedConst] | None = None,
 ) -> int | None:
-  """Evaluate ``expr`` to its exact C-typed constant integer value, or ``None`` if non-constant."""
+  """Evaluate `expr` to its exact C-typed constant integer value, or `None` if non-constant."""
   if expr is None:
     return None
   if isinstance(expr, bool):
@@ -833,7 +833,7 @@ def eval_const_truthiness(
   *,
   env: dict[str, TypedConst] | None = None,
 ) -> bool | None:
-  """Return ``True``/``False`` when ``expr`` is statically constant under C precedence, else ``None``."""
+  """Return `True`/`False` when `expr` is statically constant under C precedence, else `None`."""
   val = eval_const_int(expr, env=env)
   return None if val is None else (val != 0)
 
@@ -864,7 +864,7 @@ def _eval_cta_affine(
   cta_vars: frozenset[str],
   env: dict[str, TypedConst],
 ) -> tuple[int, int] | None:
-  """Try to represent ``node`` as an exact affine form ``(coeff, offset)`` meaning ``coeff * N + offset``."""
+  """Try to represent `node` as an exact affine form `(coeff, offset)` meaning `coeff * N + offset`."""
   tc = eval_const_cexpr(node, env)
   if tc is not None:
     if tc.wrapped:
@@ -910,7 +910,7 @@ def analyze_counter_expr(
   const_env: dict[str, TypedConst] | None = None,
   cta_vars: frozenset[str] = frozenset({"parakeet_n_ctas"}),
 ) -> CounterExprSummary:
-  """Normalize and range-check a ``PageCounterBarrier`` increment or threshold expression."""
+  """Normalize and range-check a `PageCounterBarrier` increment or threshold expression."""
   env = const_env or {}
   if isinstance(expr, bool):
     v = int(expr)
@@ -977,7 +977,7 @@ def analyze_counter_expr(
 
 
 def extract_cta_clamp_bound(expr: str) -> int | None:
-  """Recognize ``(gridDim.x <= K ? gridDim.x : K)`` and return ``K`` if valid, else ``None``."""
+  """Recognize `(gridDim.x <= K ? gridDim.x : K)` and return `K` if valid, else `None`."""
   try:
     node = parse_c_expr(expr)
   except CExprError:
@@ -1071,7 +1071,7 @@ def analyze_for_loop(
   *,
   const_env: dict[str, TypedConst] | None = None,
 ) -> ForLoopPlan:
-  """Normalize induction bounds, direction, zero-step guard, and exact trip counts for ``st``."""
+  """Normalize induction bounds, direction, zero-step guard, and exact trip counts for `st`."""
   vname = st.var.name if isinstance(st.var, ir.Var) else str(st.var)
   start_c = eval_const_int(st.start, env=const_env)
   stop_c = eval_const_int(st.stop, env=const_env)
@@ -1200,7 +1200,7 @@ def classify_expr_uniformity(
   cta_uniform_names: frozenset[str] = frozenset(),
   const_env: dict[str, TypedConst] | None = None,
 ) -> UniformityLevel:
-  """Classify whether ``expr`` evaluates identically across the whole grid, each CTA, or varies by thread."""
+  """Classify whether `expr` evaluates identically across the whole grid, each CTA, or varies by thread."""
   if expr is None or isinstance(expr, (bool, int)):
     return "all_grid"
   if eval_const_int(expr, env=const_env) is not None:
@@ -1230,7 +1230,7 @@ def classify_expr_uniformity(
 
 
 def expr_explicitly_mentions_thread_id(expr: int | str | ir.Expr | None) -> bool:
-  """Return True when ``expr`` explicitly references an intra-CTA thread, lane, or warp ID."""
+  """Return True when `expr` explicitly references an intra-CTA thread, lane, or warp ID."""
   if expr is None or isinstance(expr, (bool, int)):
     return False
   if isinstance(expr, str):
@@ -1262,7 +1262,7 @@ def expr_explicitly_mentions_thread_id(expr: int | str | ir.Expr | None) -> bool
 
 @dataclass(frozen=True)
 class ScopeGuardPlan:
-  """Actual emitted participation predicate and uniformity summary for a :class:`ScopeGuard`."""
+  """Actual emitted participation predicate and uniformity summary for a `ScopeGuard`."""
 
   mode: Literal["explicit_pred", "lane_id", "elected_leader", "cta_thread_id"]
   scope: IssueScope
@@ -1376,7 +1376,7 @@ def resolve_page_counter_sync(
   cluster_size: int = 1,
   resident_ctas: int = 1,
 ) -> SyncOpPlan:
-  """Resolve and validate memory scope, ordering, target capability, and emitted ops for ``pb``."""
+  """Resolve and validate memory scope, ordering, target capability, and emitted ops for `pb`."""
   errs: list[tuple[str, str]] = []
   scope = pb.scope
   legal_scopes = ("cluster", "gpu", "sys")
@@ -1472,7 +1472,7 @@ def resolve_epoch_barrier_sync(
   eb: EpochBarrier,
   arg: EpochBarrierArg | None,
 ) -> SyncOpPlan:
-  """Resolve and validate memory scope and emitted synchronization ops for an :class:`EpochBarrier`."""
+  """Resolve and validate memory scope and emitted synchronization ops for an `EpochBarrier`."""
   errs: list[tuple[str, str]] = []
   scope = eb.scope
   if scope not in ("gpu", "sys"):

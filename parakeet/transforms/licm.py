@@ -1,22 +1,22 @@
-"""Loop-Invariant Code Motion (LICM) and expression CSE for lowered ``ForRange`` loops.
+"""Loop-Invariant Code Motion (LICM) and expression CSE for lowered `ForRange` loops.
 
-Hoists loop-invariant floating-point computations (e.g. ``sqrt``, ``rsqrt``,
-``div``, ``exp``, ``log``, ``tanh``) and proven read-only, non-aliasing,
-in-bounds buffer loads out of positive-stride ``ForRange`` loops, deduplicating
+Hoists loop-invariant floating-point computations (e.g. `sqrt`, `rsqrt`,
+`div`, `exp`, `log`, `tanh`) and proven read-only, non-aliasing,
+in-bounds buffer loads out of positive-stride `ForRange` loops, deduplicating
 identical hoisted subexpressions within each loop preheader.
 
 Soundness invariants:
 1. Only buffers never written in the loop and proven disjoint from every buffer
-   written in the loop (either no writes in the loop, local ``Alloc`` buffers,
-   or ``ArrayParam(disjoint=True)``) are eligible for load hoisting.
-2. Loads are never speculated past ``If`` / ``Check`` / ``select`` unless an
-   identical ``Load`` (or a ``Load`` at the exact same index into a buffer with
-   an identical ``Alloc.count``) already executes unconditionally on iteration 0.
-3. Whenever any hoisted expression contains a ``Load``, the hoisted preheader
-   and ``ForRange`` are guarded by ``if start < stop:`` so zero-trip loops
+   written in the loop (either no writes in the loop, local `Alloc` buffers,
+   or `ArrayParam(disjoint=True)`) are eligible for load hoisting.
+2. Loads are never speculated past `If` / `Check` / `select` unless an
+   identical `Load` (or a `Load` at the exact same index into a buffer with
+   an identical `Alloc.count`) already executes unconditionally on iteration 0.
+3. Whenever any hoisted expression contains a `Load`, the hoisted preheader
+   and `ForRange` are guarded by `if start < stop:` so zero-trip loops
    perform zero speculative memory reads.
-4. Trapping operations (integer ``floordiv``/``mod``, float-to-int casts,
-   ``RtCall``) are never speculated.
+4. Trapping operations (integer `floordiv`/`mod`, float-to-int casts,
+   `RtCall`) are never speculated.
 """
 
 from __future__ import annotations
@@ -146,7 +146,7 @@ def _expr_var_uids(e: Expr) -> set[int]:
 
 
 def _collect_loop_mutations(stmts: list) -> tuple[set[int], set[int], bool]:
-  """Return ``(mutated_var_uids, written_buf_uids, has_opaque_call)`` for ``stmts``."""
+  """Return `(mutated_var_uids, written_buf_uids, has_opaque_call)` for `stmts`."""
   mut_vars: set[int] = set()
   written_bufs: set[int] = set()
   has_opaque_call = False
@@ -184,7 +184,7 @@ def _collect_loop_mutations(stmts: list) -> tuple[set[int], set[int], bool]:
 
 
 def _collect_uncond_loads(e: Expr, out: set[tuple[int, tuple]], *, fast_math: bool = False) -> None:
-  """Collect ``(buf_uid, ekey(index))`` for loads guaranteed to execute unconditionally when ``e`` evaluates."""
+  """Collect `(buf_uid, ekey(index))` for loads guaranteed to execute unconditionally when `e` evaluates."""
   if isinstance(e, Load):
     _collect_uncond_loads(e.index, out, fast_math=fast_math)
     out.add((e.buf.uid, _ekey(e.index, fast_math=fast_math)))
@@ -201,7 +201,7 @@ def _collect_uncond_loads(e: Expr, out: set[tuple[int, tuple]], *, fast_math: bo
 
 
 def _collect_loop_uncond_loads(body: list, *, fast_math: bool = False) -> set[tuple[int, tuple]]:
-  """Collect loads that execute unconditionally on iteration 0 before any ``Check``/``If``/branch."""
+  """Collect loads that execute unconditionally on iteration 0 before any `Check`/`If`/branch."""
   out: set[tuple[int, tuple]] = set()
   for s in body:
     if isinstance(s, Assign):
@@ -263,10 +263,10 @@ def _is_hoistable_expr(
   conditional: bool,
   fast_math: bool = False,
 ) -> tuple[bool, bool, bool]:
-  """Return ``(is_hoistable, has_worthwhile_op, has_load)`` for ``e``.
+  """Return `(is_hoistable, has_worthwhile_op, has_load)` for `e`.
 
-  ``has_worthwhile_op`` is True when ``e`` contains an expensive float op
-  (``div``/``sqrt``/``exp``/``log``/``tanh``/...) or a loop-invariant ``Load``.
+  `has_worthwhile_op` is True when `e` contains an expensive float op
+  (`div`/`sqrt`/`exp`/`log`/`tanh`/...) or a loop-invariant `Load`.
   """
   if isinstance(e, Const):
     return True, False, False
@@ -617,7 +617,7 @@ def _walk_and_hoist_loop(
 
 
 def _count_loop_var_defs(stmts: list) -> dict[int, int]:
-  """Count total definitions of every variable anywhere inside ``stmts``."""
+  """Count total definitions of every variable anywhere inside `stmts`."""
   counts: dict[int, int] = {}
   for s in ir.walk_stmts(stmts):
     for v in ir.stmt_defs(s):
@@ -635,12 +635,12 @@ def _hoist_prefix_invariants(
   *,
   fast_math: bool = False,
 ) -> tuple[list, set[int], bool]:
-  """Hoist a leading prefix of loop-invariant ``Assign`` and ``Check`` statements
-  out of ``loop.body``.
+  """Hoist a leading prefix of loop-invariant `Assign` and `Check` statements
+  out of `loop.body`.
 
   Every hoisted statement precedes all side effects (stores / branches) in
-  ``loop.body`` and executes unconditionally on iteration 0, so moving the
-  prefix into an ``if start < stop:`` preheader preserves exact exception and
+  `loop.body` and executes unconditionally on iteration 0, so moving the
+  prefix into an `if start < stop:` preheader preserves exact exception and
   memory-safety semantics while removing redundant per-iteration bounds checks
   and index loads from inner SIMD loops.
   """
@@ -734,8 +734,8 @@ def _hoist_for_range(
   is_gpu: bool = False,
   fast_math: bool = False,
 ) -> list:
-  """Attempt to hoist loop-invariant subexpressions out of ``loop``.
-  Returns a replacement statement list (either ``[loop]`` or guarded preheader + ``loop``)."""
+  """Attempt to hoist loop-invariant subexpressions out of `loop`.
+  Returns a replacement statement list (either `[loop]` or guarded preheader + `loop`)."""
   # First recurse into nested blocks inside loop.body
   loop.body[:] = _hoist_block(loop.body, binfo, alloc_counts, mutable_vars, is_gpu=is_gpu, fast_math=fast_math)
 
@@ -1013,8 +1013,8 @@ def _count_expensive_subexprs(
 
 
 def _cse_straight_line_block(stmts: list, *, fast_math: bool = False) -> list:
-  """Local straight-line CSE for expensive floating-point ops (``sqrt``, ``exp``,
-  ``log``, ``div``, ...) within each basic block."""
+  """Local straight-line CSE for expensive floating-point ops (`sqrt`, `exp`,
+  `log`, `div`, ...) within each basic block."""
   out: list = []
   # key -> (var, used_var_uids, has_load)
   avail: dict[tuple, tuple[Var, set[int], bool]] = {}
@@ -1110,7 +1110,7 @@ def _cse_straight_line_block(stmts: list, *, fast_math: bool = False) -> list:
 
 def hoist_for_range_invariants(fn: ir.Function, target=None, *, fast_math: bool = False) -> None:
   """Hoist loop-invariant float computations, safe read-only loads, and leading
-  invariant Assign/Check prefixes out of ``ForRange`` loops, plus straight-line
+  invariant Assign/Check prefixes out of `ForRange` loops, plus straight-line
   CSE for duplicate expensive floating-point operations."""
   is_gpu = bool(target is not None and getattr(target, "is_gpu", False))
   binfo = BufferInfo.analyze(fn)

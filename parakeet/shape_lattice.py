@@ -1,16 +1,16 @@
 """Finite shape-bucket and power-of-2 divisibility abstract domain.
 
-Models non-negative integer dimensions with ``DimInfo(lo, hi, align)``:
+Models non-negative integer dimensions with `DimInfo(lo, hi, align)`:
 
-* exact small constants ``0, 1, 2, 3, 4, 8, 16, 32, 64``,
-* power-of-2 intervals ``[5, 7], [9, 15], [17, 31], [33, 63], [65, 127], [128, +inf)``, and
-* largest known power-of-2 divisor ``align`` in ``{0, 1, 2, 4, 8, 16, 32, 64, 128}``
-  (where ``0`` denotes exact zero).
+* exact small constants `0, 1, 2, 3, 4, 8, 16, 32, 64`,
+* power-of-2 intervals `[5, 7], [9, 15], [17, 31], [33, 63], [65, 127], [128, +inf)`, and
+* largest known power-of-2 divisor `align` in `{0, 1, 2, 4, 8, 16, 32, 64, 128}`
+  (where `0` denotes exact zero).
 
-All large aligned dimensions (``128, 256, 512, 1024, 4096, ...``) collapse to a
-single bucket ``DimInfo(128, None, 128)``, preventing recompilation churn while
+All large aligned dimensions (`128, 256, 512, 1024, 4096, ...`) collapse to a
+single bucket `DimInfo(128, None, 128)`, preventing recompilation churn while
 still letting middle-end passes and GPU codegen prove tile-size selection,
-divisibility (interior ``f^k`` vs straggler ``f`` tiles), and 16-byte vector
+divisibility (interior `f^k` vs straggler `f` tiles), and 16-byte vector
 alignment soundly.
 """
 
@@ -23,7 +23,7 @@ MAX_ALIGN = 128
 
 
 def pow2_align(n: int) -> int:
-  """Largest power of 2 dividing ``n`` (capped at :data:`MAX_ALIGN`), or ``0`` if ``n == 0``."""
+  """Largest power of 2 dividing `n` (capped at `MAX_ALIGN`), or `0` if `n == 0`."""
   if n == 0:
     return 0
   v = abs(n)
@@ -62,7 +62,7 @@ class DimInfo:
     return self.lo == 0 and self.hi is None and self.align == 1
 
   def divisible_by(self, k: int) -> bool:
-    """True if every concrete value in this abstract domain is divisible by ``k``."""
+    """True if every concrete value in this abstract domain is divisible by `k`."""
     if k <= 0:
       return False
     if k == 1:
@@ -74,7 +74,7 @@ class DimInfo:
     return (self.align % k) == 0
 
   def matches(self, value: int) -> bool:
-    """True if concrete runtime dimension ``value`` satisfies all facts in ``self``."""
+    """True if concrete runtime dimension `value` satisfies all facts in `self`."""
     if value < self.lo:
       return False
     if self.hi is not None and value > self.hi:
@@ -171,7 +171,7 @@ TOP = DimInfo(0, None, 1)
 
 
 def classify_dim(n: int) -> DimInfo:
-  """Map a concrete array dimension ``n`` to its finite abstract bucket."""
+  """Map a concrete array dimension `n` to its finite abstract bucket."""
   if n < 0:
     return TOP
   if n <= 4 or n in (8, 16, 32, 64):
@@ -191,7 +191,7 @@ def classify_dim(n: int) -> DimInfo:
 
 
 def describe_dim(info: DimInfo) -> str:
-  """Compact human-readable description of a :class:`DimInfo`."""
+  """Compact human-readable description of a `DimInfo`."""
   if info.hi == info.lo:
     return str(info.lo)
   rng = f">={info.lo}" if info.hi is None else f"{info.lo}..{info.hi}"

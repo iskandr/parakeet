@@ -62,10 +62,10 @@ def wavefront(
 ):
   """2D / banded anti-diagonal wavefront dynamic programming (O(M) memory, zero M x N table).
 
-  ``step_fn(top, left, diag, i, j) -> next_state`` computes cell ``(i, j)`` from its
-  three causal predecessors.  State may be a scalar or a ``NamedTuple`` / frozen
-  ``@dataclass`` / tuple of scalars (e.g. 3-state Gotoh affine-gap alignment).
-  When ``track_max=True``, returns ``(final_state, max_val, best_i, best_j)``.
+  `step_fn(top, left, diag, i, j) -> next_state` computes cell `(i, j)` from its
+  three causal predecessors.  State may be a scalar or a `NamedTuple` / frozen
+  `@dataclass` / tuple of scalars (e.g. 3-state Gotoh affine-gap alignment).
+  When `track_max=True`, returns `(final_state, max_val, best_i, best_j)`.
   """
   sh = el.shape_tuple(shape, "wavefront shape")
   if offsets is not None:
@@ -231,12 +231,12 @@ def _stencil(el, step, shape, boundary, offsets, normal):
 def batched_wavefront(
   el, step_fn, m_lens, n_lens, init_top, init_left, *, init_corner=None, band=None, track_max=False
 ):
-  """GPU- and multicore-friendly batched 2D anti-diagonal DP over ``B`` variable-length pairs.
+  """GPU- and multicore-friendly batched 2D anti-diagonal DP over `B` variable-length pairs.
 
-  Allocates a single contiguous ``(B, 3, max_m)`` ring buffer before the parallel
-  batch loop so all ``B`` alignments run concurrently on CPU, CUDA, and Apple Metal
+  Allocates a single contiguous `(B, 3, max_m)` ring buffer before the parallel
+  batch loop so all `B` alignments run concurrently on CPU, CUDA, and Apple Metal
   GPUs with zero per-thread allocation.
-  ``step_fn(b, top, left, diag, i, j) -> next_state``.
+  `step_fn(b, top, left, diag, i, j) -> next_state`.
   """
   ms = el.as_concrete(el.as_array(m_lens, "m_lens"))
   ns = el.as_concrete(el.as_array(n_lens, "n_lens"))
@@ -432,7 +432,7 @@ def _emit_soft_row_step(
   cur_off: Expr,
   tot_var: Var | None,
 ) -> None:
-  """Compute row ``i`` of soft-SW / soft-NW from ``prev_buf`` into ``cur_buf``."""
+  """Compute row `i` of soft-SW / soft-NW from `prev_buf` into `cur_buf`."""
   jlo = ZERO if band is None else el.tmp(imax(ZERO, isub(i, band)), "jlo")
   jhi = N if band is None else el.tmp(imin(N, iadd(iadd(i, band), ONE)), "jhi")
   zero_f = Const(0.0, elt)
@@ -490,7 +490,7 @@ def soft_align(el, scores, gap_penalty, *, temperature=1.0, band=None, local=Tru
   """Differentiable smooth log-semiring alignment (Soft-Smith-Waterman / Soft-Needleman-Wunsch).
 
   Uses O(N) rolling row memory in forward inference and **Law 2 checkpointed
-  rematerialization** (O(sqrt(M) * N) memory, zero M x N tape) under ``pk.grad``.
+  rematerialization** (O(sqrt(M) * N) memory, zero M x N tape) under `pk.grad`.
   """
   sc = el.as_concrete(el.as_array(scores, "scores"))
   if sc.rank != 2 or sc.elt.kind != "f":

@@ -1,8 +1,8 @@
-"""Compiled byte / ASCII parsing helpers over ``uint8`` arrays and ``RaggedArray[uint8]``.
+"""Compiled byte / ASCII parsing helpers over `uint8` arrays and `RaggedArray[uint8]`.
 
-Provides zero-``PyObject`` delimiter splitting (``split_bytes`` -> ``RaggedArray[uint8]``)
-and compiled ASCII integer / floating-point parsers (``parse_int64``, ``parse_float32``,
-``parse_float64``) that work both inside ``@parakeet.jit`` (parallel multicore / GPU)
+Provides zero-`PyObject` delimiter splitting (`split_bytes` -> `RaggedArray[uint8]`)
+and compiled ASCII integer / floating-point parsers (`parse_int64`, `parse_float32`,
+`parse_float64`) that work both inside `@parakeet.jit` (parallel multicore / GPU)
 and directly from ordinary Python.
 """
 
@@ -34,7 +34,7 @@ def _as_sep_byte(el, sep) -> Expr:
 
 
 def _split_bytes_impl(el, buf, sep=10, skip_empty=False):
-  """Split a 1-D ``uint8`` buffer on byte delimiter ``sep`` into a ``RaggedArray[uint8]``."""
+  """Split a 1-D `uint8` buffer on byte delimiter `sep` into a `RaggedArray[uint8]`."""
   from . import numpy_lib as npl
 
   arr = el.as_array(buf, "split_bytes() buffer")
@@ -98,7 +98,7 @@ def _emit_while(el, cond: Expr, body: list, scope: Scope) -> None:
 
 
 def _emit_parse_int64_slice(el, values: ArrayVal, start: Expr, stop: Expr) -> Expr:
-  """Emit an unboxed ASCII signed int64 parser over ``values[start:stop]``."""
+  """Emit an unboxed ASCII signed int64 parser over `values[start:stop]`."""
   pos = Var("p", I)
   acc = Var("acc", Int64)
   neg = Var("neg", ops.Bool)
@@ -154,7 +154,7 @@ def _emit_parse_int64_slice(el, values: ArrayVal, start: Expr, stop: Expr) -> Ex
 
 
 def _emit_parse_float_slice(el, values: ArrayVal, start: Expr, stop: Expr, out_elt) -> Expr:
-  """Emit an unboxed ASCII float parser (``[+-]digits[.digits][eE[+-]digits]``)."""
+  """Emit an unboxed ASCII float parser (`[+-]digits[.digits][eE[+-]digits]`)."""
   pos = Var("p", I)
   val = Var("fval", Float64)
   neg = Var("neg", ops.Bool)
@@ -412,17 +412,17 @@ def _py_parse_float64(x):
 
 
 split_bytes = LibFunction("split_bytes", _split_bytes_impl, _py_split_bytes)
-"""Split a 1-D ``uint8`` byte buffer on delimiter ``sep`` into a zero-``PyObject`` :class:`~parakeet.RaggedArray` of byte rows."""
+"""Split a 1-D `uint8` byte buffer on delimiter `sep` into a zero-`PyObject` `RaggedArray` of byte rows."""
 parse_int64 = LibFunction("parse_int64", _parse_int64_impl, _py_parse_int64)
-"""Parse ASCII signed base-10 integer tokens (1-D ``uint8`` slice or ``RaggedArray[uint8]``) into ``int64``."""
+"""Parse ASCII signed base-10 integer tokens (1-D `uint8` slice or `RaggedArray[uint8]`) into `int64`."""
 parse_float32 = LibFunction(
   "parse_float32", lambda el, x: _parse_float_impl(el, x, Float32, "parse_float32"), _py_parse_float32
 )
-"""Parse ASCII decimal/scientific floating-point tokens (1-D ``uint8`` slice or ``RaggedArray[uint8]``) into ``float32``."""
+"""Parse ASCII decimal/scientific floating-point tokens (1-D `uint8` slice or `RaggedArray[uint8]`) into `float32`."""
 parse_float64 = LibFunction(
   "parse_float64", lambda el, x: _parse_float_impl(el, x, Float64, "parse_float64"), _py_parse_float64
 )
-"""Parse ASCII decimal/scientific floating-point tokens (1-D ``uint8`` slice or ``RaggedArray[uint8]``) into ``float64``."""
+"""Parse ASCII decimal/scientific floating-point tokens (1-D `uint8` slice or `RaggedArray[uint8]`) into `float64`."""
 
 register(split_bytes, name="split_bytes")(_split_bytes_impl)
 register(parse_int64, name="parse_int64")(_parse_int64_impl)

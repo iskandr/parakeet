@@ -10,22 +10,22 @@ Abstract domain
 A finite, non-recursive, meta-level abstract domain mirroring Parakeet's value
 universe:
 
-* :class:`PrimarySummary` — a scalar or array leaf with per-axis decomposition
-  into ``pointwise_axes`` (lifted batch/broadcast axes) and ``core_axes``
+* `PrimarySummary` — a scalar or array leaf with per-axis decomposition
+  into `pointwise_axes` (lifted batch/broadcast axes) and `core_axes`
   (coupled contraction/scan/stencil/indirect axes), input dependencies,
   operator kinds, exactness, and numerical stability facts.
-* :class:`StaticSummary` — compile-time static metadata (``None``, column
-  names, dtypes, ``RangeAxis``).
-* :class:`TupleSummary` and :class:`RecordSummary` — finite containers carrying
-  child summaries plus relational :class:`CoupledGroupLaw`s, shared
+* `StaticSummary` — compile-time static metadata (`None`, column
+  names, dtypes, `RangeAxis`).
+* `TupleSummary` and `RecordSummary` — finite containers carrying
+  child summaries plus relational `CoupledGroupLaw`s, shared
   intermediates, and structural invariants (aligned row axes, nullable masks,
   ragged/CSR segmentation).
 
 Container transparency
 ----------------------
 All combiner proofs run on the flattened leaf graph after peeling off
-``pointwise_axes``, then project back onto the container structure. Loose
-variables, tuples, dataclasses, ``MaskedArray``s, and ``DataFrame`` columns
+`pointwise_axes`, then project back onto the container structure. Loose
+variables, tuples, dataclasses, `MaskedArray`s, and `DataFrame` columns
 yield identical inferred laws.
 """
 
@@ -179,7 +179,7 @@ class PrimitiveAxiom:
 
 @dataclass(frozen=True)
 class PrimitiveOpSpec:
-  """Authoritative primitive axiom descriptor parameterized by ``(ScalarType, fast_math)``."""
+  """Authoritative primitive axiom descriptor parameterized by `(ScalarType, fast_math)`."""
 
   op: str
   arity: int
@@ -849,7 +849,7 @@ def lookup_primitive_axiom(
   *,
   fast_math: bool = False,
 ) -> PrimitiveAxiom | None:
-  """Look up the authoritative type-parameterized algebraic axiom for primitive ``op``."""
+  """Look up the authoritative type-parameterized algebraic axiom for primitive `op`."""
   if op is None:
     return None
   spec = PRIMITIVE_AXIOMS.get(op)
@@ -864,7 +864,7 @@ def is_associative_primitive(
   *,
   fast_math: bool = False,
 ) -> bool:
-  """Return True iff scalar IR primitive ``op`` is proven associative for ``dtype`` by :data:`PRIMITIVE_AXIOMS`."""
+  """Return True iff scalar IR primitive `op` is proven associative for `dtype` by `PRIMITIVE_AXIOMS`."""
   if op not in ops.ALL_OPS:
     return False
   ax = lookup_primitive_axiom(op, dtype, fast_math=fast_math)
@@ -877,7 +877,7 @@ def is_commutative_primitive(
   *,
   fast_math: bool = False,
 ) -> bool:
-  """Return True iff scalar IR primitive ``op`` is proven commutative for ``dtype`` by :data:`PRIMITIVE_AXIOMS`."""
+  """Return True iff scalar IR primitive `op` is proven commutative for `dtype` by `PRIMITIVE_AXIOMS`."""
   if op not in ops.ALL_OPS:
     return False
   ax = lookup_primitive_axiom(op, dtype, fast_math=fast_math)
@@ -886,7 +886,7 @@ def is_commutative_primitive(
 
 @dataclass(frozen=True)
 class FoldAlgebraicSummary:
-  """Complete qualified algebraic summary for an :class:`~parakeet.syntax.ir.Fold`."""
+  """Complete qualified algebraic summary for an `Fold`."""
 
   associative: PropertyProof
   commutative: PropertyProof
@@ -1184,7 +1184,7 @@ class CoupledGroupLaw:
 
 @dataclass(frozen=True)
 class SemiringLaw:
-  """Certified commutative distributive semiring ``(add_op, mul_op)``."""
+  """Certified commutative distributive semiring `(add_op, mul_op)`."""
 
   add_op: str
   mul_op: str
@@ -1201,7 +1201,7 @@ class SemiringLaw:
 
 @dataclass(frozen=True)
 class BinaryOpSpec:
-  """Self-contained pure binary IR payload ``expr(lhs_var, rhs_var)`` with optional local scalar stmts."""
+  """Self-contained pure binary IR payload `expr(lhs_var, rhs_var)` with optional local scalar stmts."""
 
   expr: ir.Expr
   lhs_var: ir.Var
@@ -1221,7 +1221,7 @@ class BinaryOpSpec:
     elt: ScalarType,
     out_stmts: list[ir.Stmt] | None = None,
   ) -> ir.Expr:
-    """Instantiate this binary payload on operands ``(a, b)``."""
+    """Instantiate this binary payload on operands `(a, b)`."""
     if self.prim_op is not None and not self.body_stmts:
       return ops.prim(self.prim_op, (a, b), elt)
     lhs_sub: ir.Expr = a
@@ -1254,7 +1254,7 @@ class BinaryOpSpec:
 
 @dataclass(frozen=True)
 class HomomorphismLaw:
-  """Certified algebraic homomorphism ``f(a ⊕_in b) == f(a) ⊕_out f(b)``."""
+  """Certified algebraic homomorphism `f(a ⊕_in b) == f(a) ⊕_out f(b)`."""
 
   in_op: str
   out_op: str
@@ -1306,7 +1306,7 @@ ValueSummary = PrimarySummary | StaticSummary | TupleSummary | RecordSummary
 
 @dataclass(frozen=True)
 class FunctionAlgebraicSummary:
-  """Top-level algebraic summary returned by :func:`inspect_algebraic_properties`."""
+  """Top-level algebraic summary returned by `inspect_algebraic_properties`."""
 
   name: str
   inputs: TupleSummary
@@ -1444,7 +1444,7 @@ class _SymVar:
 
 @dataclass(frozen=True)
 class _ExpAtom:
-  """``exp(exponent)`` where ``exponent`` is a canonical ``_Poly`` with zero constant term."""
+  """`exp(exponent)` where `exponent` is a canonical `_Poly` with zero constant term."""
 
   exponent: tuple[tuple[tuple[tuple[Any, int], ...], Fraction], ...]
   base: str = "e"  # "e" or "2"
@@ -1475,7 +1475,7 @@ def _norm_monomial(pairs: dict[Any, int]) -> tuple[tuple[Any, int], ...]:
 
 
 class _Poly:
-  """Exact multivariate polynomial over ``Fraction`` with ``exp(u)*exp(v) -> exp(u+v)``."""
+  """Exact multivariate polynomial over `Fraction` with `exp(u)*exp(v) -> exp(u+v)`."""
 
   __slots__ = ("terms", "_hash")
 
@@ -1577,7 +1577,7 @@ def _mul_monomials(
   m1: tuple[tuple[Any, int], ...],
   m2: tuple[tuple[Any, int], ...],
 ) -> tuple[tuple[Any, int], ...]:
-  """Multiply two monomials, combining ``exp(u)^p * exp(v)^q -> exp(p*u + q*v)``."""
+  """Multiply two monomials, combining `exp(u)^p * exp(v)^q -> exp(p*u + q*v)`."""
   if not m1:
     return m2
   if not m2:
@@ -1607,7 +1607,7 @@ def _make_exp_poly(ep: _Poly, base: str = "e") -> _Poly:
 
 @dataclass(frozen=True)
 class _Rat:
-  """Exact rational expression ``num / den`` over :class:`_Poly`."""
+  """Exact rational expression `num / den` over `_Poly`."""
 
   num: _Poly
   den: _Poly = _POLY_ONE
@@ -1682,7 +1682,7 @@ def _rat_equal(a: _Rat, b: _Rat) -> bool:
 
 @dataclass(frozen=True)
 class _LogRat:
-  """Canonical log-domain value ``log_base(arg)`` where ``arg`` is a :class:`_Rat`."""
+  """Canonical log-domain value `log_base(arg)` where `arg` is a `_Rat`."""
 
   arg: _Rat
   base: str = "e"
@@ -1690,7 +1690,7 @@ class _LogRat:
 
 @dataclass(frozen=True)
 class _MaxSet:
-  """Associative, commutative, idempotent ``max`` over a canonical frozenset of terms."""
+  """Associative, commutative, idempotent `max` over a canonical frozenset of terms."""
 
   terms: frozenset[Any]
 
@@ -1714,7 +1714,7 @@ class _MaxSet:
 
 @dataclass(frozen=True)
 class _MinSet:
-  """Associative, commutative, idempotent ``min`` over a canonical frozenset of terms."""
+  """Associative, commutative, idempotent `min` over a canonical frozenset of terms."""
 
   terms: frozenset[Any]
 
@@ -1772,7 +1772,7 @@ def _sym_sentinel(tag: int) -> _SymInf | _SymNaN:
 
 @dataclass(frozen=True)
 class _Piecewise:
-  """Conditional expression ``select(cond, then_val, else_val)``."""
+  """Conditional expression `select(cond, then_val, else_val)`."""
 
   cond: _BoolExpr
   then_val: Any
@@ -1878,13 +1878,13 @@ def _lift_unary(fn, x: Any, depth: int = 0) -> Any:
 
 
 def _simplify_under_guard(e: Any, guard: _BoolExpr) -> Any:
-  """Simplify ``MaxSet`` / ``MinSet`` inside ``e`` when ``guard`` is a direct comparison ``x cmp y``."""
+  """Simplify `MaxSet` / `MinSet` inside `e` when `guard` is a direct comparison `x cmp y`."""
   if guard.op not in ("lt", "le", "gt", "ge"):
     return e
   lhs, rhs = guard.args
 
   def _matches_log_ratio(t0: Any, t1: Any) -> tuple[Any, Any] | None:
-    """Detect guard ``exp(t0) / exp(t1) >= 1`` (equivalently ``t0 >= t1``) for LogRat terms."""
+    """Detect guard `exp(t0) / exp(t1) >= 1` (equivalently `t0 >= t1`) for LogRat terms."""
     if not (isinstance(lhs, _Rat) and isinstance(rhs, _Rat) and _rat_equal(rhs, _RAT_ONE)):
       return None
     try:
@@ -1959,7 +1959,7 @@ def _lift_binary(fn, a: Any, b: Any, depth: int = 0) -> Any:
 
 
 def _try_as_bool_expr(c: Any) -> _BoolExpr | None:
-  """Fold ``c`` into a ``_BoolExpr`` when it is a boolean or piecewise-boolean expression."""
+  """Fold `c` into a `_BoolExpr` when it is a boolean or piecewise-boolean expression."""
   if isinstance(c, _BoolExpr):
     return c
   if isinstance(c, _Piecewise):
@@ -1974,7 +1974,7 @@ def _try_as_bool_expr(c: Any) -> _BoolExpr | None:
 
 
 def _as_bool_expr(c: Any) -> _BoolExpr:
-  """Fold a ``_Piecewise`` of booleans into a single ``_BoolExpr``."""
+  """Fold a `_Piecewise` of booleans into a single `_BoolExpr`."""
   b = _try_as_bool_expr(c)
   if b is not None:
     return b
@@ -1982,7 +1982,7 @@ def _as_bool_expr(c: Any) -> _BoolExpr:
 
 
 def _poly_eval_var_zero(poly: _Poly, var: _SymVar) -> _Poly | None:
-  """Evaluate ``poly`` at ``var = 0`` when ``var`` appears only as a direct polynomial variable."""
+  """Evaluate `poly` at `var = 0` when `var` appears only as a direct polynomial variable."""
   terms: dict[tuple[tuple[Any, int], ...], Fraction] = {}
   vset = {var.name}
   for mono, coeff in poly.terms.items():
@@ -2308,7 +2308,7 @@ def _extract_order_var_names(x: Any) -> set[str]:
 
 
 def _weak_orderings(names: list[str]) -> list[dict[str, int]]:
-  """Generate all total weak orderings (rank maps) over ``names`` (<= 4 items)."""
+  """Generate all total weak orderings (rank maps) over `names` (<= 4 items)."""
   n = len(names)
   if n == 0:
     return [{}]
@@ -2358,7 +2358,7 @@ def _eval_order_rank(x: Any, ranks: dict[str, int]) -> int | None:
 
 
 def _is_strictly_positive_poly(poly: _Poly, positive_vars: frozenset[str]) -> bool:
-  """Return True iff ``poly`` is guaranteed strictly > 0 whenever every var in ``positive_vars`` is > 0."""
+  """Return True iff `poly` is guaranteed strictly > 0 whenever every var in `positive_vars` is > 0."""
   if not poly.terms or not positive_vars:
     return False
   for mono, coeff in poly.terms.items():
@@ -2389,7 +2389,7 @@ def _excludes_signed_min(
   var_signs: dict[int, str],
   buf_signs: dict[int, str] | None,
 ) -> bool:
-  """Return True only when signed integer ``arg`` is proven strictly greater than ``INT_MIN`` for ``dst_tp``."""
+  """Return True only when signed integer `arg` is proven strictly greater than `INT_MIN` for `dst_tp`."""
   s = infer_expr_sign(arg, var_signs, buf_signs)
   if s in ("pos", "nonneg"):
     return True
@@ -2411,8 +2411,8 @@ def infer_expr_sign(
   var_signs: dict[int, str],
   buf_signs: dict[int, str] | None = None,
 ) -> str | None:
-  """Soundly infer whether pure scalar IR expression ``e`` is strictly positive (``"pos"``)
-  or nonnegative (``"nonneg"``), or ``None`` if unconstrained / possibly negative."""
+  """Soundly infer whether pure scalar IR expression `e` is strictly positive (`"pos"`)
+  or nonnegative (`"nonneg"`), or `None` if unconstrained / possibly negative."""
   if isinstance(e, ir.Const):
     if e.type is Bool or isinstance(e.value, bool):
       return None
@@ -2519,7 +2519,7 @@ def _collect_block_signs(
   var_signs: dict[int, str],
   buf_signs: dict[int, str],
 ) -> None:
-  """Sound forward abstract interpretation of ``"pos"`` / ``"nonneg"`` facts over IR statements."""
+  """Sound forward abstract interpretation of `"pos"` / `"nonneg"` facts over IR statements."""
   for st in stmts:
     if isinstance(st, ir.Assign):
       if isinstance(st.var.type, ir.BufType):
@@ -2563,9 +2563,9 @@ def _collect_block_signs(
 def _collect_outer_buf_signs(outer_stmts: Sequence[ir.Stmt]) -> tuple[dict[int, str], dict[int, str]]:
   """Infer proven scalar & freshly-allocated buffer sign facts from enclosing IR statements.
 
-  Only assigns a sign to a buffer ``buf`` that is freshly allocated in ``outer_stmts``,
-  written solely by ``ir.Store`` statements inside pure ``ir.IndexMap`` producer(s), and
-  never mutated elsewhere (e.g. ``map=lambda v: WelfordState(1.0, v, 0.0)`` feeding ``par.scan``).
+  Only assigns a sign to a buffer `buf` that is freshly allocated in `outer_stmts`,
+  written solely by `ir.Store` statements inside pure `ir.IndexMap` producer(s), and
+  never mutated elsewhere (e.g. `map=lambda v: WelfordState(1.0, v, 0.0)` feeding `par.scan`).
   """
   if not outer_stmts:
     return {}, {}
@@ -2669,11 +2669,11 @@ def infer_fold_sign_fields(
   init_exprs: Sequence[ir.Expr | None] = (),
   outer_stmts: Sequence[ir.Stmt] = (),
 ) -> tuple[frozenset[int], frozenset[int]]:
-  """Soundly infer ``(positive_fields, nonneg_fields)`` for a fold/scan from its producer IR.
+  """Soundly infer `(positive_fields, nonneg_fields)` for a fold/scan from its producer IR.
 
-  A field ``i`` is placed in ``positive_fields`` only when every element produced by
-  ``body_stmts`` (and any non-None ``init_exprs[i]``) is proven strictly ``> 0``; it is
-  placed in ``nonneg_fields`` when proven ``>= 0``. Unconstrained inputs (such as arbitrary
+  A field `i` is placed in `positive_fields` only when every element produced by
+  `body_stmts` (and any non-None `init_exprs[i]`) is proven strictly `> 0`; it is
+  placed in `nonneg_fields` when proven `>= 0`. Unconstrained inputs (such as arbitrary
   function array parameters) yield empty sets.
   """
   outer_vs, buf_signs = _collect_outer_buf_signs(outer_stmts)
@@ -2860,12 +2860,12 @@ def _sym_equiv_all_worlds(
   *,
   positive_vars: frozenset[str] = frozenset(),
 ) -> tuple[bool, bool]:
-  """Check exact equivalence of ``lhs_list`` and ``rhs_list`` across all guard worlds.
+  """Check exact equivalence of `lhs_list` and `rhs_list` across all guard worlds.
 
   Partitions comparison variables into independent connected components so
-  lexicographic and sentinel-guarded multi-key comparators (e.g. ``(value, index)``
+  lexicographic and sentinel-guarded multi-key comparators (e.g. `(value, index)`
   tie-breaking or top-k) are verified cleanly without cross-component blowup.
-  Returns ``(proven, used_nonzero_guard)``.
+  Returns `(proven, used_nonzero_guard)`.
   """
   if all(_sym_equal(a, b) for a, b in zip(lhs_list, rhs_list, strict=True)):
     return True, False
@@ -2977,7 +2977,7 @@ def _is_lossless_sym_cast(src: ScalarType, dst: ScalarType) -> bool:
 
 
 def _cast_concrete(v: Any, tp: ScalarType) -> Any:
-  """Cast a concrete Python scalar to the exact semantics of ``tp`` (including narrowing/wrapping)."""
+  """Cast a concrete Python scalar to the exact semantics of `tp` (including narrowing/wrapping)."""
   if tp is Bool or tp.kind == "b":
     return bool(v)
   if tp.kind == "f":
@@ -3022,14 +3022,14 @@ def _dtype_float_limits(tp: ScalarType) -> tuple[float, float, float, int]:
 
 
 def _clamp_to_float_dtype(val: float, tp: ScalarType, *, toward: int = 0, ulp_pad: int = 0) -> float:
-  """Soundly clamp/round a float64 bound ``val`` into ``tp``.
+  """Soundly clamp/round a float64 bound `val` into `tp`.
 
-  ``toward == -1`` rounds conservatively downward (for interval lower bounds);
-  ``toward == +1`` rounds conservatively upward (for interval upper bounds);
-  ``toward == 0`` clamps overflow/underflow to nearest representable value.
-  Subnormal magnitudes (``0 < |val| < min_normal``) conservatively allow
-  underflow/FTZ flush to ``0.0`` on the toward-zero side and widen to
-  ``±min_normal`` on the away-from-zero side.
+  `toward == -1` rounds conservatively downward (for interval lower bounds);
+  `toward == +1` rounds conservatively upward (for interval upper bounds);
+  `toward == 0` clamps overflow/underflow to nearest representable value.
+  Subnormal magnitudes (`0 < |val| < min_normal`) conservatively allow
+  underflow/FTZ flush to `0.0` on the toward-zero side and widen to
+  `±min_normal` on the away-from-zero side.
   """
   if math.isnan(val) or val == 0.0 or tp.kind != "f":
     return val
@@ -3113,7 +3113,7 @@ def _safe_log1p_bound(val: float, tp: ScalarType, *, toward: int) -> float:
 
 @dataclass(frozen=True, slots=True)
 class FloatRange:
-  """Sound IEEE-754 interval + NaN abstract domain over ``[-inf, +inf]``."""
+  """Sound IEEE-754 interval + NaN abstract domain over `[-inf, +inf]`."""
 
   lo: float
   hi: float
@@ -3323,7 +3323,7 @@ def _is_nonpos_under_guard(e: Any, guard: _BoolExpr) -> bool:
 
 
 def _is_nonpos_sym(v: Any) -> bool:
-  """Return True when symbolic value ``v`` is mathematically guaranteed ``<= 0``."""
+  """Return True when symbolic value `v` is mathematically guaranteed `<= 0`."""
   if v is _NEG_INF:
     return True
   if isinstance(v, _Rat) and v.is_poly():
@@ -3387,12 +3387,12 @@ def _collect_inf_sentinel_fields(
   *,
   _stats: dict[str, int] | None = None,
 ) -> dict[int, set[int]]:
-  """Return ``{field_idx: set_of_sentinel_tags}`` for float input fields tested against
-  ``+/-inf``, ``isinf``/``isfinite``/``isnan``, or float comparisons (``lt``/``le``/``gt``/``ge``/``eq``/``ne``).
+  """Return `{field_idx: set_of_sentinel_tags}` for float input fields tested against
+  `+/-inf`, `isinf`/`isfinite`/`isnan`, or float comparisons (`lt`/`le`/`gt`/`ge`/`eq`/`ne`).
 
-  Sentinel tags are ``-1`` (``-inf``), ``+1`` (``+inf``), and ``0`` (``NaN``).
+  Sentinel tags are `-1` (`-inf`), `+1` (`+inf`), and `0` (`NaN`).
   Uses a single memoized worklist so reconvergent assignment DAGs are traversed in
-  ``O((|defs| + |exprs|) * |tags|)`` total time rather than exponential time."""
+  `O((|defs| + |exprs|) * |tags|)` total time rather than exponential time."""
   input_field: dict[int, int] = {}
   for idx, (lv, rv) in enumerate(zip(left_vars, right_vars, strict=True)):
     if lv.type.kind == "f":
@@ -4286,7 +4286,7 @@ def _preprobe_combiner(
 ) -> tuple[dict[str, Any] | None, bool, bool]:
   """Run fast concrete checks on a combiner.
 
-  Returns ``(counterexample_or_None, maybe_commutative, maybe_idempotent)``.
+  Returns `(counterexample_or_None, maybe_commutative, maybe_idempotent)`.
   """
   types = [v.type for v in left_vars]
   triples = _sample_state_triples(
@@ -4375,7 +4375,7 @@ def _field_dependencies(
   right_vars: list[ir.Var],
   out_exprs: list[ir.Expr],
 ) -> list[set[int]]:
-  """For each output field ``i``, return the set of state field indices it depends on."""
+  """For each output field `i`, return the set of state field indices it depends on."""
   var_to_field: dict[int, set[int]] = {}
   for idx, (lv, rv) in enumerate(zip(left_vars, right_vars, strict=True)):
     var_to_field[lv.uid] = {idx}
@@ -4437,7 +4437,7 @@ def _classify_single_primitive(
   rv: ir.Var,
   out_expr: ir.Expr,
 ) -> tuple[str | None, Exactness]:
-  """Fast path for a single associative primitive ``op(a, b)`` (inlining local Assigns)."""
+  """Fast path for a single associative primitive `op(a, b)` (inlining local Assigns)."""
   defs: dict[int, ir.Expr] = {}
   for s in block:
     if isinstance(s, ir.Assign):
@@ -4483,12 +4483,12 @@ def _prim_identity(op: str, tp: ScalarType) -> Any:
 
 
 def _fraction_to_dtype(val: Fraction, tp: ScalarType) -> Any | None:
-  """Convert an exact ``Fraction`` to a valid Python scalar in ``tp``, or ``None`` if unrepresentable.
+  """Convert an exact `Fraction` to a valid Python scalar in `tp`, or `None` if unrepresentable.
 
-  For fixed-width integer dtypes (``i`` / ``u``), solves modulo ``2**bits`` whenever the reduced
-  denominator ``q`` is odd (coprime to ``2**bits``) and maps to the exact unsigned ``[0, 2**bits)``
-  or signed ``[-2**(bits-1), 2**(bits-1))`` range. For floating-point dtypes, rounds to the exact
-  target float format (``float16`` / ``bfloat16`` / ``float32`` / ``float64``).
+  For fixed-width integer dtypes (`i` / `u`), solves modulo `2**bits` whenever the reduced
+  denominator `q` is odd (coprime to `2**bits`) and maps to the exact unsigned `[0, 2**bits)`
+  or signed `[-2**(bits-1), 2**(bits-1))` range. For floating-point dtypes, rounds to the exact
+  target float format (`float16` / `bfloat16` / `float32` / `float64`).
   """
   if tp is Bool or tp.kind == "b":
     return None
@@ -4521,9 +4521,9 @@ def _fraction_to_dtype(val: Fraction, tp: ScalarType) -> Any | None:
 
 
 def _block_is_modular_int_ring(block: list[ir.Stmt], out_exprs: list[ir.Expr], target_bits: int) -> bool:
-  """Return True iff ``block`` + ``out_exprs`` uses solely modular-safe integer ring operations
-  (``add``, ``sub``, ``mul``, ``neg``, ``pos``, and non-narrowing integer casts) so the ring
-  homomorphism ``Z_(2) -> Z / 2**target_bits Z`` preserves exact polynomial identities."""
+  """Return True iff `block` + `out_exprs` uses solely modular-safe integer ring operations
+  (`add`, `sub`, `mul`, `neg`, `pos`, and non-narrowing integer casts) so the ring
+  homomorphism `Z_(2) -> Z / 2**target_bits Z` preserves exact polynomial identities."""
   ring_ops = frozenset({"add", "sub", "mul", "neg", "pos"})
 
   def _expr_ok(e: ir.Expr) -> bool:
@@ -4618,7 +4618,7 @@ def _default_scalar_for_type(tp: ScalarType) -> Any:
 
 
 def _sym_mentions_vars(obj: Any, var_names: set[str]) -> bool:
-  """Return True if symbolic object ``obj`` mentions any ``_SymVar`` in ``var_names``."""
+  """Return True if symbolic object `obj` mentions any `_SymVar` in `var_names`."""
   if isinstance(obj, _SymVar):
     return obj.name in var_names
   if isinstance(obj, _ExpAtom):
@@ -4655,10 +4655,10 @@ def _extract_rat_poly_eqs_for_field(
   x_name: str,
   e_var_to_idx: dict[str, int],
 ) -> list[_PolyEq] | None:
-  """Extract polynomial equations in unknowns ``e`` from ``res(e, x) == x_name``.
+  """Extract polynomial equations in unknowns `e` from `res(e, x) == x_name`.
 
-  Returns ``None`` if ``res`` is not a pure ``_Rat`` or embeds unknowns inside
-  non-polynomial atoms (such as ``exp(e)`` or opaque ops).
+  Returns `None` if `res` is not a pure `_Rat` or embeds unknowns inside
+  non-polynomial atoms (such as `exp(e)` or opaque ops).
   """
   if not isinstance(res, _Rat):
     return None
@@ -4714,9 +4714,9 @@ def _subst_poly_eq(eq: _PolyEq, solved: dict[int, Fraction]) -> _PolyEq:
 
 
 def _solve_linear_rref(linear_eqs: list[_PolyEq]) -> tuple[bool, dict[int, Fraction]]:
-  """Exact Gauss-Jordan RREF over ``Fraction`` for a system of linear equations ``sum a_j e_j + c = 0``.
+  """Exact Gauss-Jordan RREF over `Fraction` for a system of linear equations `sum a_j e_j + c = 0`.
 
-  Returns ``(consistent, uniquely_determined_vars)``.
+  Returns `(consistent, uniquely_determined_vars)`.
   """
   var_set: set[int] = set()
   for eq in linear_eqs:
@@ -4793,7 +4793,7 @@ def _solve_poly_eq_system(
   *,
   max_branches: int = 8,
 ) -> list[dict[int, Fraction]]:
-  """Solve a polynomial system over ``Fraction`` via fixed-point linear RREF + univariate branching."""
+  """Solve a polynomial system over `Fraction` via fixed-point linear RREF + univariate branching."""
   solutions: list[dict[int, Fraction]] = []
 
   def _search(cur_eqs: list[_PolyEq], solved: dict[int, Fraction], depth: int) -> None:
@@ -4883,7 +4883,7 @@ def _verify_identity_candidate(
   positive_fields: frozenset[int] = frozenset(),
   nonneg_fields: frozenset[int] = frozenset(),
 ) -> tuple[Any, ...] | None:
-  """Verify ``F(e, x) == x == F(x, e)`` both concretely in the exact target dtypes and symbolically."""
+  """Verify `F(e, x) == x == F(x, e)` both concretely in the exact target dtypes and symbolically."""
   types = [v.type for v in left_vars]
   try:
     cast_cand = tuple(_cast_concrete(c, tp) for c, tp in zip(cand, types, strict=True))
@@ -5030,9 +5030,9 @@ def _synthesize_identity(
   positive_fields: frozenset[int] = frozenset(),
   nonneg_fields: frozenset[int] = frozenset(),
 ) -> tuple[Any, ...] | None:
-  """Attempt to synthesize a two-sided identity element ``e`` with ``F(e, x) == x == F(x, e)``.
+  """Attempt to synthesize a two-sided identity element `e` with `F(e, x) == x == F(x, e)`.
 
-  Derives candidates algebraically by solving ``F(e, x) - x == 0`` and ``F(x, e) - x == 0``
+  Derives candidates algebraically by solving `F(e, x) - x == 0` and `F(x, e) - x == 0`
   symbolically over exact rationals (supporting arbitrary affine/polynomial/rational combiners
   and arbitrarily many coupled leaves), with control-field-first substitution for guarded/masked
   combiners and a bounded fallback search for non-polynomial/bitwise combiners.
@@ -5048,7 +5048,7 @@ def _synthesize_identity(
   test_xs = _sample_state_triples(types, include_signed=False)[:3]
 
   def _try_solve_with_known(known: dict[int, Any], known_fracs: dict[int, Fraction]) -> tuple[Any, ...] | None:
-    """Given already-determined field values ``known``, solve remaining fields symbolically."""
+    """Given already-determined field values `known`, solve remaining fields symbolically."""
     sym_x = [
       _BoolExpr("var", (f"x_{i}",)) if tp is Bool else _Rat(_Poly.atom(_SymVar(f"x_{i}"))) for i, tp in enumerate(types)
     ]
@@ -5423,7 +5423,7 @@ def combiner_canonical_key(
 
   Keyed strictly by canonicalized combiner statements, operand/output structure,
   and scalar dtypes — independent of variable UIDs or names — so structurally
-  identical ``Fold`` combiners across passes, blocks, and model layers hit the
+  identical `Fold` combiners across passes, blocks, and model layers hit the
   same cache entry in O(1).
   """
   vmap: dict[int, tuple] = {}
@@ -5442,7 +5442,7 @@ def combiner_canonical_key(
 
 
 def fold_canonical_key(fold: ir.Fold) -> tuple:
-  """Canonical structural cache key for an ``ir.Fold`` (including its carries)."""
+  """Canonical structural cache key for an `ir.Fold` (including its carries)."""
   left_vars = [fold.a, *(c.a for c in fold.carries)]
   right_vars = [fold.b, *(c.b for c in fold.carries)]
   out_exprs = [fold.combined, *(c.combined for c in fold.carries)]
@@ -5486,7 +5486,7 @@ def _eval_select_table_at(
   defs: dict[int, ir.Expr],
   depth: int = 32,
 ) -> ir.Expr | int | bool | None:
-  """Evaluate a pure select/comparison tree ``expr`` at integer ``ptr_uid = val``."""
+  """Evaluate a pure select/comparison tree `expr` at integer `ptr_uid = val`."""
   if depth <= 0:
     return None
   if isinstance(expr, ir.Const):
@@ -5542,10 +5542,10 @@ def _prove_sorted_merge_monoid(
   """Prove associativity of a K-slot 2-way sorted-merge monoid (e.g. top-k / bottom-k).
 
   Verifies structurally from the IR that the combiner merges two K-element sorted
-  tuples across ``n_channels in (1, 2)`` channels (values, or values + witnesses)
-  by advancing pointers ``(pa, pb)`` with ``pa + pb == t`` using the exact same
-  pure total-order comparator ``P`` at every step ``0 .. K-1``, AND verifies via
-  :func:`_sym_equiv_all_worlds` that the 1-slot combiner ``select(P(a, b), a, b)``
+  tuples across `n_channels in (1, 2)` channels (values, or values + witnesses)
+  by advancing pointers `(pa, pb)` with `pa + pb == t` using the exact same
+  pure total-order comparator `P` at every step `0 .. K-1`, AND verifies via
+  `_sym_equiv_all_worlds` that the 1-slot combiner `select(P(a, b), a, b)`
   is symbolically associative.
   """
   n_fields = len(g_left)
@@ -5596,7 +5596,7 @@ def _prove_sorted_merge_monoid(
     return isinstance(cur, ir.Const) and not isinstance(cur.value, bool) and cur.value == target
 
   def _matches_pa_step(ptr_expr: ir.Expr, prev_pa_uid: int | None, prev_take: ir.Expr) -> int | None:
-    """Verify ``ptr_expr`` is a Var equal to ``select(prev_take, prev_pa + 1, prev_pa)`` (or 1/0 at t=1)."""
+    """Verify `ptr_expr` is a Var equal to `select(prev_take, prev_pa + 1, prev_pa)` (or 1/0 at t=1)."""
     if not isinstance(ptr_expr, ir.Var) or ptr_expr.uid not in defs:
       return None
     rhs = defs[ptr_expr.uid]
@@ -5623,7 +5623,7 @@ def _prove_sorted_merge_monoid(
     return None
 
   def _matches_pb_expr(ptr_expr: ir.Expr, pa_uid: int, step_t: int) -> int | None:
-    """Verify ``ptr_expr`` is a Var equal to ``step_t - pa``."""
+    """Verify `ptr_expr` is a Var equal to `step_t - pa`."""
     if not isinstance(ptr_expr, ir.Var) or ptr_expr.uid not in defs:
       return None
     rhs = defs[ptr_expr.uid]
@@ -5639,7 +5639,7 @@ def _prove_sorted_merge_monoid(
     return None
 
   def _find_table_ptr(ex: ir.Expr, slots: list[ir.Var]) -> ir.Var | None:
-    """Find the unique local pointer Var ``p`` such that ``ex(p=idx) == slots[idx]`` for all ``0 <= idx < len(slots)``."""
+    """Find the unique local pointer Var `p` such that `ex(p=idx) == slots[idx]` for all `0 <= idx < len(slots)`."""
     slot_uids = {v.uid for v in slots}
     cands: list[ir.Var] = []
     seen_u: set[int] = set()
@@ -5809,11 +5809,11 @@ def is_associative_fold(
   fold: ir.Fold,
   body: Sequence[ir.Stmt] = (),
 ) -> tuple[bool, tuple[CoupledGroupLaw, ...]]:
-  """Prove associativity of ``fold`` strictly via :func:`analyze_combiner_ir`.
+  """Prove associativity of `fold` strictly via `analyze_combiner_ir`.
 
   Routes 100% of folds (primitive scalar folds, carried multi-field folds,
   sorted-merge top-k monoids, and arbitrary user-defined combiners) through
-  :func:`analyze_combiner_ir` with inferred producer sign domains — never
+  `analyze_combiner_ir` with inferred producer sign domains — never
   consulting a hardcoded operator-name allowlist.
   """
   fields = (fold, *fold.carries)
@@ -5845,7 +5845,7 @@ def is_associative_fold(
 
 def _eval_ir_expr_ieee(e: ir.Expr, env: dict[int, Any]) -> Any:
   """Evaluate a scalar IR expression with faithful IEEE-754 / fixed-width integer semantics
-  (preserving ``+inf``, ``-inf``, ``nan``, ``-0.0``, and integer wraparound)."""
+  (preserving `+inf`, `-inf`, `nan`, `-0.0`, and integer wraparound)."""
   if isinstance(e, ir.Var):
     return _cast_concrete(env[e.uid], e.type)
   if isinstance(e, ir.Const):
@@ -5992,7 +5992,7 @@ def _ieee_scalar_equal(a: Any, b: Any, *, check_signed_zero: bool = False) -> bo
 
 
 def _absorbing_probes_for_type(tp: ScalarType) -> tuple[list[Any], list[tuple[str, Any]]]:
-  """Return ``(core_probes, special_edge_probes)`` for verifying absorbing candidates."""
+  """Return `(core_probes, special_edge_probes)` for verifying absorbing candidates."""
   tp = tp.strong
   if tp.kind == "b":
     return [False, True], []
@@ -6024,7 +6024,7 @@ def _verify_absorbing_candidate(
   positive_fields: frozenset[int] = frozenset(),
   nonneg_fields: frozenset[int] = frozenset(),
 ) -> ElementProof | None:
-  """Verify ``F(cand, x) == cand`` and ``F(x, cand) == cand`` symbolically and concretely."""
+  """Verify `F(cand, x) == cand` and `F(x, cand) == cand` symbolically and concretely."""
   k = len(left_vars)
   types = [v.type.strong for v in left_vars]
   all_finite = all(not (isinstance(v, float) and not math.isfinite(v)) for v in cand)
@@ -6165,12 +6165,12 @@ def infer_combiner_absorbing(
   positive_fields: frozenset[int] = frozenset(),
   nonneg_fields: frozenset[int] = frozenset(),
 ) -> ElementProof | None:
-  """Infer a proven two-sided absorbing element ``z`` with ``F(z, x) == z == F(x, z)``.
+  """Infer a proven two-sided absorbing element `z` with `F(z, x) == z == F(x, z)`.
 
-  Uses :data:`PRIMITIVE_AXIOMS` directly for single primitive combiners (so IEEE float ``mul``
-  correctly reports ``None`` while integer ``mul`` reports ``0 (exact)``), and solves
-  symbolically + verifies rigorously for arbitrary user-defined combiners (e.g. ``-1`` for
-  ``a + b + a * b``, ``+inf`` for ``logaddexp``).
+  Uses `PRIMITIVE_AXIOMS` directly for single primitive combiners (so IEEE float `mul`
+  correctly reports `None` while integer `mul` reports `0 (exact)`), and solves
+  symbolically + verifies rigorously for arbitrary user-defined combiners (e.g. `-1` for
+  `a + b + a * b`, `+inf` for `logaddexp`).
   """
   k = len(left_vars)
   if k == 0:
@@ -6293,7 +6293,7 @@ def _qualify_combiner_summary(
   positive_fields: frozenset[int] = frozenset(),
   nonneg_fields: frozenset[int] = frozenset(),
 ) -> FoldAlgebraicSummary:
-  """Upgrade raw :class:`CoupledGroupLaw` results into a qualified :class:`FoldAlgebraicSummary`."""
+  """Upgrade raw `CoupledGroupLaw` results into a qualified `FoldAlgebraicSummary`."""
   k = len(left_vars)
   is_multi = k > 1
 
@@ -6457,10 +6457,10 @@ def analyze_fold_properties(
   *,
   fast_math: bool = False,
 ) -> FoldAlgebraicSummary:
-  """Compositional algebraic property analysis for any :class:`~parakeet.syntax.ir.Fold`.
+  """Compositional algebraic property analysis for any `Fold`.
 
   Derives associativity, commutativity, idempotence, identity, absorbing element,
-  exactness, and caveats strictly from :data:`PRIMITIVE_AXIOMS` and general IR analysis.
+  exactness, and caveats strictly from `PRIMITIVE_AXIOMS` and general IR analysis.
   """
   combine, left_vars, right_vars, out_exprs = _fold_combiner_parts(fold)
   fields = (fold, *fold.carries)
@@ -6495,13 +6495,13 @@ def analyze_fold_properties(
 
 
 def is_commutative_fold(fold: ir.Fold, body: Sequence[ir.Stmt] = ()) -> bool:
-  """Return True iff ``fold`` is proven associative and commutative by general IR analysis."""
+  """Return True iff `fold` is proven associative and commutative by general IR analysis."""
   ok, laws = is_associative_fold(fold, body)
   return ok and all(law.commutative for law in laws)
 
 
 def is_idempotent_fold(fold: ir.Fold, body: Sequence[ir.Stmt] = ()) -> bool:
-  """Return True iff ``fold`` is proven associative and idempotent by general IR analysis."""
+  """Return True iff `fold` is proven associative and idempotent by general IR analysis."""
   ok, laws = is_associative_fold(fold, body)
   return ok and all(law.idempotent for law in laws)
 
@@ -6512,7 +6512,7 @@ def infer_fold_identity(
   *,
   fast_math: bool = False,
 ) -> ElementProof | None:
-  """Infer a qualified two-sided identity element for ``fold``."""
+  """Infer a qualified two-sided identity element for `fold`."""
   return analyze_fold_properties(fold, body, fast_math=fast_math).identity
 
 
@@ -6522,7 +6522,7 @@ def infer_fold_absorbing(
   *,
   fast_math: bool = False,
 ) -> ElementProof | None:
-  """Infer a qualified two-sided absorbing element for ``fold``."""
+  """Infer a qualified two-sided absorbing element for `fold`."""
   return analyze_fold_properties(fold, body, fast_math=fast_math).absorbing
 
 
@@ -6562,7 +6562,7 @@ def _compose_mono(outer: str, inner: str) -> str:
 
 
 def _const_numeric_sign(expr: ir.Expr, var_signs: dict[int, str], body_defs: dict[int, ir.Expr]) -> str | None:
-  """Return ``"zero" | "pos" | "nonneg" | "neg" | "nonpos" | None`` for a scalar expression."""
+  """Return `"zero" | "pos" | "nonneg" | "neg" | "nonpos" | None` for a scalar expression."""
   cur = expr
   seen: set[int] = set()
   while isinstance(cur, ir.Var) and cur.uid in body_defs and cur.uid not in seen:
@@ -6598,18 +6598,18 @@ def infer_expr_monotonicity(
   body_defs: dict[int, ir.Expr] | None = None,
   const_var_uids: Iterable[int] | None = None,
 ) -> PropertyProof:
-  """Compositionally infer monotonicity of pure scalar IR ``expr`` with respect to ``var_uid``.
+  """Compositionally infer monotonicity of pure scalar IR `expr` with respect to `var_uid`.
 
-  Returns a :class:`PropertyProof` whose ``detail`` is one of
-  ``"constant"``, ``"nondecreasing"``, ``"nonincreasing"``, or ``"unknown"``
-  (with ``holds=True`` whenever proven constant/nondecreasing/nonincreasing),
-  explicitly tracking ``nan-propagation``, ``modular-wraparound``,
-  ``signed-int-min-overflow``, and ``domain-restriction`` caveats.
+  Returns a `PropertyProof` whose `detail` is one of
+  `"constant"`, `"nondecreasing"`, `"nonincreasing"`, or `"unknown"`
+  (with `holds=True` whenever proven constant/nondecreasing/nonincreasing),
+  explicitly tracking `nan-propagation`, `modular-wraparound`,
+  `signed-int-min-overflow`, and `domain-restriction` caveats.
 
-  An unresolved :class:`~parakeet.syntax.ir.Var` whose ``uid != var_uid`` is
-  only treated as ``"constant"`` with respect to ``var_uid`` when explicitly
-  certified invariant via ``const_var_uids`` (e.g. a distinct function
-  parameter). Any other unresolved local variable yields ``"unknown"``.
+  An unresolved `Var` whose `uid != var_uid` is
+  only treated as `"constant"` with respect to `var_uid` when explicitly
+  certified invariant via `const_var_uids` (e.g. a distinct function
+  parameter). Any other unresolved local variable yields `"unknown"`.
   """
   vsigns = dict(var_signs or {})
   defs = dict(body_defs or {})
@@ -6791,7 +6791,7 @@ def infer_expr_sign_proof(
   body_defs: dict[int, ir.Expr] | None = None,
   fast_math: bool = False,
 ) -> PropertyProof:
-  """Infer a qualified sign property proof (``"positive" | "nonneg" | "negative" | "nonpos" | "unknown"``)."""
+  """Infer a qualified sign property proof (`"positive" | "nonneg" | "negative" | "nonpos" | "unknown"`)."""
   vsigns = dict(var_signs or {})
   defs = dict(body_defs or {})
 
@@ -6839,7 +6839,7 @@ def analyze_combiner_ir(
   law_cache: dict[object, tuple[CoupledGroupLaw, ...]] | None = None,
   use_cache: bool = True,
 ) -> tuple[CoupledGroupLaw, ...]:
-  """Analyze a binary combiner ``(left_vars, right_vars) -> out_exprs`` in IR.
+  """Analyze a binary combiner `(left_vars, right_vars) -> out_exprs` in IR.
 
   Partitions the state into independent coupled field groups and proves
   associativity, commutativity, idempotency, identity, and exactness per group.
@@ -6847,8 +6847,8 @@ def analyze_combiner_ir(
   passes and layers are resolved in O(1).
 
   Callers with a sound proof from the producer / map body that specific state fields
-  are strictly positive (``> 0``) or nonnegative (``>= 0``) may pass ``positive_fields``
-  and/or ``nonneg_fields``. Without proven input-domain facts, all fields are analyzed
+  are strictly positive (`> 0`) or nonnegative (`>= 0`) may pass `positive_fields`
+  and/or `nonneg_fields`. Without proven input-domain facts, all fields are analyzed
   over their full unconstrained signed/zero domain.
   """
   k = len(left_vars)
@@ -7477,8 +7477,8 @@ def _abstract_invariant_exprs(
   x_var: ir.Var,
   body_stmts: list[ir.Stmt],
 ) -> tuple[list[ir.Stmt], ir.Expr, list[ir.Var]] | None:
-  """Live-slice ``body_stmts`` for ``f_expr`` and abstract loop-invariant loads/free vars
-  into fresh symbolic parameter ``ir.Var``s. Returns ``None`` if impure or data-dependent."""
+  """Live-slice `body_stmts` for `f_expr` and abstract loop-invariant loads/free vars
+  into fresh symbolic parameter `ir.Var`s. Returns `None` if impure or data-dependent."""
   live = _live_slice_block(body_stmts, [f_expr])
   pure, _ = _block_is_pure_scalar(live)
   if not pure or not is_pure_expr(f_expr):
@@ -7676,14 +7676,14 @@ def infer_homomorphism_ir(
   elt_out: ScalarType,
   body_stmts: list[ir.Stmt] | tuple[ir.Stmt, ...] = (),
 ) -> HomomorphismLaw | None:
-  """Symbolically prove whether ``f(a ⊕_in b) == f(a) ⊕_out f(b)`` for any pure ``f``
-  and any two proven associative folds ``fold_in`` and ``fold_out`` (primitive or custom).
+  """Symbolically prove whether `f(a ⊕_in b) == f(a) ⊕_out f(b)` for any pure `f`
+  and any two proven associative folds `fold_in` and `fold_out` (primitive or custom).
 
-  Extra loop-invariant variables/loads referenced by ``f_expr`` are modeled as
-  free symbolic parameters so distributivity laws such as ``f(y; x) = x * y``,
-  ``f(y; x, c) = x + y + c``, or ``f(y; x) = max(x, y)`` are proved uniformly
-  alongside cross-monoid homomorphisms like ``exp: (+) -> (*)``, ``neg: (min) -> (max)``,
-  ``not: (or) -> (and)``, and ``1 / y: (*) -> (*)``.
+  Extra loop-invariant variables/loads referenced by `f_expr` are modeled as
+  free symbolic parameters so distributivity laws such as `f(y; x) = x * y`,
+  `f(y; x, c) = x + y + c`, or `f(y; x) = max(x, y)` are proved uniformly
+  alongside cross-monoid homomorphisms like `exp: (+) -> (*)`, `neg: (min) -> (max)`,
+  `not: (or) -> (and)`, and `1 / y: (*) -> (*)`.
   """
   if fold_in.carries or fold_out.carries:
     return None
@@ -7716,7 +7716,7 @@ _FLOAT_MAX_EXP: dict[str, int] = {
 
 
 def _cast_float_in_dtype(val: float, ty: ScalarType | None) -> float | None:
-  """Round/evaluate ``val`` in the IR floating-point dtype ``ty`` (None if unavailable)."""
+  """Round/evaluate `val` in the IR floating-point dtype `ty` (None if unavailable)."""
   if ty is None or ty.kind != "f" or ty.name == "float64":
     return float(val)
   if ty.name == "float32":
@@ -7757,7 +7757,7 @@ def _ext_from_const(val: Any, ty: ScalarType | None = None) -> tuple[str, Any]:
 
 
 def _ext_const_binop(op: str, va: Any, vb: Any, ty: ScalarType | None) -> tuple[str, Any]:
-  """Evaluate a constant binary op in ``ty`` so float overflow yields ``±inf`` accurately."""
+  """Evaluate a constant binary op in `ty` so float overflow yields `±inf` accurately."""
   if ty is not None and ty.kind == "f":
     try:
       with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
@@ -7892,9 +7892,9 @@ def _eval_expr_ext_real(expr: ir.Expr, env: dict[int, tuple[str, Any]]) -> tuple
   """Sound symbolic extended-real abstract interpreter (zero sampling).
 
   Free runtime parameters are modeled as arbitrary finite values of their IR dtype
-  (``("finite", None)``); intermediate operations that can overflow to ``±inf`` in the
-  IR dtype (or otherwise produce non-provable values) yield ``("top", None)`` so
-  ``preserves_identity = True`` is never falsely proven (#849, #888).
+  (`("finite", None)`); intermediate operations that can overflow to `±inf` in the
+  IR dtype (or otherwise produce non-provable values) yield `("top", None)` so
+  `preserves_identity = True` is never falsely proven (#849, #888).
   """
   if isinstance(expr, ir.Const):
     return _ext_from_const(expr.value, expr.type)
@@ -8011,7 +8011,7 @@ def _prove_nonfinite_identity_preservation(
   e_in: Any,
   e_out: Any,
 ) -> bool:
-  """Symbolically verify ``f(e_in) == e_out`` when either identity is non-finite.
+  """Symbolically verify `f(e_in) == e_out` when either identity is non-finite.
 
   Never uses finite sampling to prove identity preservation: free parameters are
   modeled abstractly as arbitrary finite values, and closed expressions (no free
@@ -8268,7 +8268,7 @@ def infer_binary_op_laws_ir(
   elt: ScalarType,
   body_stmts: list[ir.Stmt] | tuple[ir.Stmt, ...] = (),
 ) -> tuple[bool, bool, Any | None]:
-  """Symbolically prove ``(associative, commutative, identity)`` for a binary IR payload."""
+  """Symbolically prove `(associative, commutative, identity)` for a binary IR payload."""
   if (
     not body_stmts
     and isinstance(combine_expr, ir.Prim)
@@ -8313,7 +8313,7 @@ def infer_binary_op_laws_ir(
 
 
 def binary_ops_equivalent_ir(op1: BinaryOpSpec, op2: BinaryOpSpec, elt: ScalarType) -> bool:
-  """Symbolically prove whether two ``BinaryOpSpec`` payloads define the same binary operation."""
+  """Symbolically prove whether two `BinaryOpSpec` payloads define the same binary operation."""
   if op1.prim_op is not None and op2.prim_op is not None and not op1.body_stmts and not op2.body_stmts:
     return op1.prim_op == op2.prim_op
   try:
@@ -8332,7 +8332,7 @@ def binary_ops_equivalent_ir(op1: BinaryOpSpec, op2: BinaryOpSpec, elt: ScalarTy
 
 
 def _peel_single_invariant_wrapper(e: ir.Expr, coord_uids: set[int]) -> ir.Expr | None:
-  """If ``e`` is a pure op applying an invariant-only wrapper around one coordinate-dependent child, return that child."""
+  """If `e` is a pure op applying an invariant-only wrapper around one coordinate-dependent child, return that child."""
   if isinstance(e, ir.Cast):
     return e.arg
   if isinstance(e, ir.Prim):
@@ -8357,15 +8357,15 @@ def extract_binary_combine_candidates_ir(
   forbid_in_combine: set[int] | None = None,
   axes_by_var: dict[int, int] | None = None,
 ) -> list[tuple[ir.Expr, ir.Expr, BinaryOpSpec]]:
-  """Extract candidate ``(a_expr, b_expr, BinaryOpSpec)`` binary factor decompositions of ``value_expr``.
+  """Extract candidate `(a_expr, b_expr, BinaryOpSpec)` binary factor decompositions of `value_expr`.
 
   Supports two modes:
-  1. **Coordinate-pair split** (``lhs_coord``, ``rhs_coord`` given, e.g. ``reassociate.py``):
-     finds the unique ``lhs_coord``-only and ``rhs_coord``-only factor leaves (first maximal,
-     then peeling invariant wrappers / falling back to base ``Load``s).
-  2. **Axis-frontier split** (``axes_by_var`` given, e.g. ``index_network.py`` / ``algebraic_graph.py``):
+  1. **Coordinate-pair split** (`lhs_coord`, `rhs_coord` given, e.g. `reassociate.py`):
+     finds the unique `lhs_coord`-only and `rhs_coord`-only factor leaves (first maximal,
+     then peeling invariant wrappers / falling back to base `Load`s).
+  2. **Axis-frontier split** (`axes_by_var` given, e.g. `index_network.py` / `algebraic_graph.py`):
      finds strict-subset-of-axes frontier leaves (and peels invariant wrappers or falls back to
-     distinct ``Load`` leaves).
+     distinct `Load` leaves).
   """
   if not is_pure_expr(value_expr) or value_expr.type is not elt:
     return []
@@ -8541,9 +8541,9 @@ def infer_reduction_semiring_ir(
 ) -> SemiringLaw | None:
   """Infer the distributive semiring of a reduction body from its complete value expression.
 
-  Passes the full binary ``combine_expr`` (never just the root primitive op name) to
-  ``infer_semiring_ir``, supporting both standard primitive semirings and custom polynomial
-  or mixed-operator payloads like ``(a + b + 1, x * y + x + y)``.
+  Passes the full binary `combine_expr` (never just the root primitive op name) to
+  `infer_semiring_ir`, supporting both standard primitive semirings and custom polynomial
+  or mixed-operator payloads like `(a + b + 1, x * y + x + y)`.
   """
   if fold.carries:
     return None
@@ -8590,7 +8590,7 @@ def infer_general_distributivity_ir(
   body_stmts: list[ir.Stmt] | tuple[ir.Stmt, ...] = (),
 ) -> SemiringLaw | None:
   """Symbolically prove left and right distributivity of an arbitrary pure binary expression
-  ``combine_expr(lhs_var, rhs_var)`` over any proven commutative monoid ``fold``."""
+  `combine_expr(lhs_var, rhs_var)` over any proven commutative monoid `fold`."""
   if fold.carries:
     return None
   add_laws = analyze_combiner_ir(fold.combine, [fold.a], [fold.b], [fold.combined])
@@ -8650,11 +8650,11 @@ def infer_semiring_ir(
   rhs_var: ir.Var | None = None,
   body_stmts: list[ir.Stmt] | tuple[ir.Stmt, ...] = (),
 ) -> SemiringLaw | None:
-  """Infer whether ``(fold, combine_op)`` or ``(fold, combine_expr)`` forms a commutative
+  """Infer whether `(fold, combine_op)` or `(fold, combine_expr)` forms a commutative
   distributive semiring.
 
-  Accepts either a primitive ``combine_op`` name OR an arbitrary pure binary IR expression
-  ``combine_expr`` with ``(lhs_var, rhs_var)`` (zero hardcoded operator limitations).
+  Accepts either a primitive `combine_op` name OR an arbitrary pure binary IR expression
+  `combine_expr` with `(lhs_var, rhs_var)` (zero hardcoded operator limitations).
   """
   if fold.carries:
     return None
@@ -8792,7 +8792,7 @@ def _match_matrix_ops_in_function(
   fn: ir.Function,
   param_paths: dict[int, str],
 ) -> dict[int, _MatTerm]:
-  """Recognize batched matmul / matvec / matrix-add patterns in ``fn.body`` for container-transparent matrix laws."""
+  """Recognize batched matmul / matvec / matrix-add patterns in `fn.body` for container-transparent matrix laws."""
   facts = IndexFacts()
   out: dict[int, _MatTerm] = {}
   # Track buffer -> input param name or recognized _MatTerm
@@ -8802,7 +8802,7 @@ def _match_matrix_ops_in_function(
       buf_origin[p.buf.uid] = param_paths[p.buf.uid]
 
   def _load_source(expr: ir.Expr, map_idx: tuple[ir.Var, ...], red_idx: tuple[ir.Var, ...]):
-    """Return ``(buf_uid, index_vars)`` if ``expr`` is a strided affine load from a known buffer."""
+    """Return `(buf_uid, index_vars)` if `expr` is a strided affine load from a known buffer."""
     if not isinstance(expr, ir.Load) or not isinstance(expr.buf, ir.Var):
       return None
     if expr.buf.uid not in buf_origin:
@@ -8960,7 +8960,7 @@ def _prove_matrix_combiner_law(
   out_terms: list[_MatTerm | None],
   dtypes: list[str],
 ) -> tuple[CoupledGroupLaw, ...] | None:
-  """Prove associativity of batched matrix/affine combiners (e.g. ``(A2 @ A1, A2 @ b1 + b2)`` or ``A @ B``)."""
+  """Prove associativity of batched matrix/affine combiners (e.g. `(A2 @ A1, A2 @ b1 + b2)` or `A @ B`)."""
   if not all(t is not None for t in out_terms):
     return None
   # Case 1: Single matrix multiplication (A @ B or B @ A)
@@ -9028,7 +9028,7 @@ def _key_to_input_leaves(
   arg_keys: tuple,
   params: list,
 ) -> tuple[TupleSummary, list[tuple[str, Any, int]]]:
-  """Build input ``ValueSummary`` mirroring ``arg_keys`` and map each runtime leaf to its IR param index."""
+  """Build input `ValueSummary` mirroring `arg_keys` and map each runtime leaf to its IR param index."""
   p_idx = [0]
   flat_leaves: list[tuple[str, Any, int]] = []  # (path, param_obj, param_index)
 
@@ -9308,10 +9308,10 @@ def _extract_combiner_from_function(
   output_paths: list[str],
   mat_terms: dict[int, _MatTerm],
 ) -> tuple[CoupledGroupLaw, ...] | None:
-  """Detect combiner shape (``2*k`` matching inputs -> ``k`` outputs) and prove its algebraic laws.
+  """Detect combiner shape (`2*k` matching inputs -> `k` outputs) and prove its algebraic laws.
 
-  Container-transparent: works identically whether the ``2*k`` inputs arrived as
-  two records ``(s1, s2)``, two tuples ``((a1, b1), (a2, b2))``, or ``2*k`` loose
+  Container-transparent: works identically whether the `2*k` inputs arrived as
+  two records `(s1, s2)`, two tuples `((a1, b1), (a2, b2))`, or `2*k` loose
   scalar/array variables!
   """
   k = len(fn.results)
@@ -9565,7 +9565,7 @@ def summarize_function_ir(
   arg_keys: tuple,
   result_spec: tuple,
 ) -> FunctionAlgebraicSummary:
-  """Build a complete :class:`FunctionAlgebraicSummary` from elaborated operator IR."""
+  """Build a complete `FunctionAlgebraicSummary` from elaborated operator IR."""
   inputs_summary, input_leaves = _key_to_input_leaves(names, arg_keys, fn.params)
   (
     uid_to_in,
@@ -9719,7 +9719,7 @@ _inspect_lock = threading.RLock()
 
 
 def _unwrap_callable(fn: Any, n_args: int) -> pytypes.FunctionType:
-  """Normalize plain Python functions, lambdas, ``@par.jit`` wrappers, or ufuncs into a FunctionType."""
+  """Normalize plain Python functions, lambdas, `@par.jit` wrappers, or ufuncs into a FunctionType."""
   if hasattr(fn, "__parakeet_fn__"):
     fn = fn.__parakeet_fn__
   if isinstance(fn, pytypes.FunctionType):
@@ -9745,7 +9745,7 @@ def _unwrap_callable(fn: Any, n_args: int) -> pytypes.FunctionType:
 
 
 def _elaborate_no_jit(fn: pytypes.FunctionType, args: tuple, kwargs: dict):
-  """Elaborate ``fn`` on example arguments to typed operator IR without compiling native code."""
+  """Elaborate `fn` on example arguments to typed operator IR without compiling native code."""
   from ..backends.device import DeviceArray
   from ..frontend import signature as sig
   from ..frontend.elab import Elaborator, ElabState, Options, Restart
@@ -9802,10 +9802,10 @@ def _elaborate_no_jit(fn: pytypes.FunctionType, args: tuple, kwargs: dict):
 def inspect_algebraic_properties(fn: Any, *example_args: Any, **example_kwargs: Any) -> FunctionAlgebraicSummary:
   """Infer algebraic properties and structural summaries for any Python function without JIT compilation.
 
-  Works on plain Python functions, lambdas, ``@par.jit`` callables, NumPy /
+  Works on plain Python functions, lambdas, `@par.jit` callables, NumPy /
   Parakeet ufuncs, and functions taking or returning scalars, NumPy arrays,
-  tuples, dataclasses, ``MaskedArray``s, ``RaggedArray``s, ``arrow.Table``s,
-  or ``DataFrame``s.
+  tuples, dataclasses, `MaskedArray`s, `RaggedArray`s, `arrow.Table`s,
+  or `DataFrame`s.
   """
   py_fn = _unwrap_callable(fn, len(example_args))
   elaborated, names, arg_keys = _elaborate_no_jit(py_fn, example_args, example_kwargs)
@@ -9847,9 +9847,9 @@ def _result_exprs(r: Any) -> Iterator[ir.Expr]:
 
 
 def has_impure_rtcall(fn: ir.Function) -> bool:
-  """Return ``True`` if ``fn`` or any nested subfunction contains an impure :class:`~parakeet.syntax.ir.RtCall`.
+  """Return `True` if `fn` or any nested subfunction contains an impure `RtCall`.
 
-  Purity is determined solely from the IR node's ``expr.pure`` attribute (never
+  Purity is determined solely from the IR node's `expr.pure` attribute (never
   a hardcoded allowlist or blocklist of runtime call names).
   """
   visited: set[int] = set()
@@ -9890,10 +9890,10 @@ def _subst_scalar_expr(
   *,
   max_nodes: int = 256,
 ) -> ir.Expr | None:
-  """Substitute reaching definitions from ``env`` into scalar ``expr``.
+  """Substitute reaching definitions from `env` into scalar `expr`.
 
-  Returns ``None`` if ``expr`` references an unresolved/invalidated variable,
-  loads from memory, invokes an impure ``RtCall``, or exceeds ``max_nodes``.
+  Returns `None` if `expr` references an unresolved/invalidated variable,
+  loads from memory, invokes an impure `RtCall`, or exceeds `max_nodes`.
   """
   budget = [max_nodes]
 
@@ -9956,7 +9956,7 @@ def _resolve_scalar_reaching_defs(
 ) -> tuple[list[ir.Var], dict[int, ir.Expr | None]]:
   """Forward control-flow-sound reaching-definition analysis for scalar IR blocks.
 
-  Assigns each entry parameter a fresh immutable symbolic ``ir.Var`` so
+  Assigns each entry parameter a fresh immutable symbolic `ir.Var` so
   reassignments to parameter variables (in straight-line code, branches, or
   loops) are never confused with the original entry value.
   """
@@ -10005,11 +10005,11 @@ def _resolve_scalar_reaching_defs(
 
 
 def collect_operator_folds(fn: ir.Function) -> tuple[tuple[str, Any, tuple[ir.Stmt, ...]], ...]:
-  """Collect lightweight immutable references to data-parallel operator folds in ``fn``.
+  """Collect lightweight immutable references to data-parallel operator folds in `fn`.
 
-  Runs in O(statements) with zero algebraic analysis so ``pipeline.py`` can snapshot
+  Runs in O(statements) with zero algebraic analysis so `pipeline.py` can snapshot
   pre-lowering operators at essentially zero compile-time cost for lazy
-  :attr:`~parakeet.Specialization.algebraic_signature` inspection.
+  `algebraic_signature` inspection.
   """
   records: list[tuple[str, Any, tuple[ir.Stmt, ...]]] = []
 
@@ -10225,7 +10225,7 @@ def _probe_unary_homomorphisms(
   *,
   fast_math: bool = False,
 ) -> tuple[HomomorphismLaw, ...]:
-  """Probe standard monoid homomorphisms ``f(a ⊕_in b) == f(a) ⊕_out f(b)`` for a unary scalar IR function."""
+  """Probe standard monoid homomorphisms `f(a ⊕_in b) == f(a) ⊕_out f(b)` for a unary scalar IR function."""
   elt_in = x_var.type.strong
   elt_out = f_expr.type.strong
   pairs: list[tuple[str, str]] = []
@@ -10286,7 +10286,7 @@ def _check_nonassoc_commutativity(
   *,
   fast_math: bool = False,
 ) -> PropertyProof:
-  """Check commutativity ``F(a, b) == F(b, a)`` even when associativity failed."""
+  """Check commutativity `F(a, b) == F(b, a)` even when associativity failed."""
   types = [v.type.strong for v in left_vars]
   has_float = any(t.kind == "f" for t in types)
   try:
@@ -10318,7 +10318,7 @@ def analyze_function_algebraic_signature(
   op_folds: Sequence[tuple[str, Any, Sequence[ir.Stmt]]] | None = None,
   display_name: str | None = None,
 ) -> AlgebraicSignature:
-  """Compute a post-specialization :class:`AlgebraicSignature` for an IR :class:`~parakeet.syntax.ir.Function`.
+  """Compute a post-specialization `AlgebraicSignature` for an IR `Function`.
 
   Automatically classifies and analyzes:
 
@@ -10329,8 +10329,8 @@ def analyze_function_algebraic_signature(
   * **Unary / general scalar functions**: purity, sign, compositional monotonicity, and
     monoid homomorphisms/linearity.
   * **Array / operator-bearing functions**: purity, input mutation, exception capability, and
-    per-operator :class:`OperatorAlgebraicProfile` entries for every ``IndexReduce``,
-    ``IndexScan``, ``IndexScatter``, and ``IndexWavefront`` in the function.
+    per-operator `OperatorAlgebraicProfile` entries for every `IndexReduce`,
+    `IndexScan`, `IndexScatter`, and `IndexWavefront` in the function.
   """
   name = display_name or fn.name
   arg_t = tuple(arg_types) if arg_types is not None else tuple(_format_ir_param_type(p) for p in fn.params)

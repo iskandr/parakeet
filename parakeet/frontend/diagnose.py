@@ -3,7 +3,7 @@
 Start with everything off, then switch things on one after another and see
 where the answer changes: fusion of array expressions (done by the frontend
 as it elaborates), each pass of the middle end in the order it runs
-(:mod:`parakeet.transforms.pipeline`), the C compiler's optimizer, and
+(`parakeet.transforms.pipeline`), the C compiler's optimizer, and
 finally the parallel runtime.
 """
 
@@ -44,11 +44,11 @@ def _run(fn, inputs, settings: dict):
 
 
 def find_broken_transform(fn, inputs, expected=None, print_transforms: bool = True, print_functions: bool = True):
-  """Name of the first optimization that makes ``fn(*inputs)`` differ from
-  ``expected`` (by default: what the function returns when run by Python).
+  """Name of the first optimization that makes `fn(*inputs)` differ from
+  `expected` (by default: what the function returns when run by Python).
 
-  Returns ``None`` if the compiled function is right with everything on, and
-  ``"frontend"`` if it is already wrong with every optimization off."""
+  Returns `None` if the compiled function is right with everything on, and
+  `"frontend"` if it is already wrong with every optimization off."""
   fn = getattr(fn, "__parakeet_fn__", fn)
   inputs = list(inputs)
   if expected is None:

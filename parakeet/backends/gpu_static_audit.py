@@ -1,25 +1,25 @@
 """Zero-runtime-cost static audits for CUDA C++, inline PTX, Hopper/Blackwell ISA, and C runtime ABI.
 
-Runs inside ``tools/self_check.py --static-only`` on every CI runner (Ubuntu, macOS,
+Runs inside `tools/self_check.py --static-only` on every CI runner (Ubuntu, macOS,
 Windows) without requiring an NVIDIA GPU or CUDA toolkit.  Catches defect classes that
-``PARAKEET_CUDA_SIMULATE=1`` cannot observe because ``#if __CUDA_ARCH__ >= 900/1000``
+`PARAKEET_CUDA_SIMULATE=1` cannot observe because `#if __CUDA_ARCH__ >= 900/1000`
 inline-PTX blocks are stripped by host C++ compilation:
 
-1. ``audit_cuda_prelude_trim``: verifies ``_trim_cuda_prelude`` discovers every
-   macro-decorated device helper (``PARAKEET_INLINE``, ``PARAKEET_LINALG_FN``,
-   ``__device__``, ``static``) and never hardcodes brittle section indices.
-2. ``audit_cuda_rt_abi``: parses ``typedef struct { ... } parakeet_cu_kdesc;`` in
-   ``parakeet/backends/cuda_rt.py`` and checks exact field-name, ordering, and
-   array-count parity against ``ParakeetCuKDesc._fields_``.
-3. ``audit_inline_ptx_and_blackwell``: scans all ``parakeet/backends/*.py`` sources for:
-   - ``cp.async.mbarrier.arrive`` missing ``.noinc`` alongside ``mbarrier.init``/``arrive``
+1. `audit_cuda_prelude_trim`: verifies `_trim_cuda_prelude` discovers every
+   macro-decorated device helper (`PARAKEET_INLINE`, `PARAKEET_LINALG_FN`,
+   `__device__`, `static`) and never hardcodes brittle section indices.
+2. `audit_cuda_rt_abi`: parses `typedef struct { ... } parakeet_cu_kdesc;` in
+   `parakeet/backends/cuda_rt.py` and checks exact field-name, ordering, and
+   array-count parity against `ParakeetCuKDesc._fields_`.
+3. `audit_inline_ptx_and_blackwell`: scans all `parakeet/backends/*.py` sources for:
+   - `cp.async.mbarrier.arrive` missing `.noinc` alongside `mbarrier.init`/`arrive`
      (guaranteed SM90/SM100 deadlock),
-   - ``stmatrix.sync.aligned`` using ``.shared.b16`` instead of PTX ISA ``.shared::cta.b16``,
-   - unaligned ``extern __shared__`` raw scalar/byte buffers lacking ``__align__(16)``,
-   - predicated inline-PTX write-only output operands (``"=r"`` only written under ``@p``),
-   - Hopper ``wgmma.mma_async`` unguarded against ``__CUDA_ARCH__ >= 1000`` or Blackwell
-     ``tcgen05.`` unguarded against ``__CUDA_ARCH__ >= 1200``,
-   - cross-major CUBIN fallbacks in ``CuPyDriver._nvrtc_arch_candidates``.
+   - `stmatrix.sync.aligned` using `.shared.b16` instead of PTX ISA `.shared::cta.b16`,
+   - unaligned `extern __shared__` raw scalar/byte buffers lacking `__align__(16)`,
+   - predicated inline-PTX write-only output operands (`"=r"` only written under `@p`),
+   - Hopper `wgmma.mma_async` unguarded against `__CUDA_ARCH__ >= 1000` or Blackwell
+     `tcgen05.` unguarded against `__CUDA_ARCH__ >= 1200`,
+   - cross-major CUBIN fallbacks in `CuPyDriver._nvrtc_arch_candidates`.
 """
 
 from __future__ import annotations
@@ -51,7 +51,7 @@ def _strip_c_comments(text: str) -> str:
 
 
 def _extract_c_struct_fields(c_src: str, struct_typedef_name: str) -> list[tuple[str, int]]:
-  """Extract ``(field_name, ndim)`` pairs in declaration order from a C ``typedef struct { ... } name;``."""
+  """Extract `(field_name, ndim)` pairs in declaration order from a C `typedef struct { ... } name;`."""
   pat = re.compile(r"typedef\s+struct\s*\{([^{}]*)\}\s*" + re.escape(struct_typedef_name) + r"\s*;", re.S)
   m = pat.search(c_src)
   if m is None:
@@ -89,7 +89,7 @@ def _ctypes_array_ndim(tp) -> int:
 
 
 def audit_cuda_prelude_trim() -> list[str]:
-  """Verify ``_trim_cuda_prelude`` discovers all helpers and has no hardcoded section indices."""
+  """Verify `_trim_cuda_prelude` discovers all helpers and has no hardcoded section indices."""
   from . import cuda as cuda_mod
 
   errors: list[str] = []
@@ -141,7 +141,7 @@ def audit_cuda_prelude_trim() -> list[str]:
 
 
 def audit_cuda_rt_abi() -> list[str]:
-  """Verify C ``parakeet_cu_kdesc`` & ``parakeet_tma_op_desc`` match Python ctypes structs exactly."""
+  """Verify C `parakeet_cu_kdesc` & `parakeet_tma_op_desc` match Python ctypes structs exactly."""
   from . import cuda_rt
 
   errors: list[str] = []
@@ -177,7 +177,7 @@ def audit_cuda_rt_abi() -> list[str]:
 
 
 def _check_predicated_asm_outputs(text: str, rel: str) -> list[str]:
-  """Detect write-only ``"=r"``/``"=..."`` asm outputs written solely under ``@p``/``@!p`` predicates."""
+  """Detect write-only `"=r"`/`"=..."` asm outputs written solely under `@p`/`@!p` predicates."""
   errors: list[str] = []
   for m in _RE_ASM_BLOCK.finditer(text):
     block = m.group(1)
@@ -241,7 +241,7 @@ def _check_predicated_asm_outputs(text: str, rel: str) -> list[str]:
 
 
 def _extract_python_string_literals(src: str) -> list[tuple[int, str]]:
-  """Return source-ordered ``(lineno, string_value)`` for every non-docstring string / f-string in a Python file."""
+  """Return source-ordered `(lineno, string_value)` for every non-docstring string / f-string in a Python file."""
   try:
     tree = ast.parse(src)
   except SyntaxError:
@@ -276,7 +276,7 @@ def _extract_python_string_literals(src: str) -> list[tuple[int, str]]:
 
 
 def _check_cuda_arch_guard_window(text: str, instr_pat: str, forbid_ge: int, label: str, rel: str) -> list[str]:
-  """Check that ``instr_pat`` inside CUDA C++ text is guarded so ``__CUDA_ARCH__ >= forbid_ge`` is excluded."""
+  """Check that `instr_pat` inside CUDA C++ text is guarded so `__CUDA_ARCH__ >= forbid_ge` is excluded."""
   errors: list[str] = []
   if not re.search(instr_pat, text):
     return errors
@@ -318,7 +318,7 @@ def _check_cuda_arch_guard_window(text: str, instr_pat: str, forbid_ge: int, lab
 
 
 def audit_inline_ptx_and_blackwell(root_dir: Path | None = None) -> list[str]:
-  """Scan ``parakeet/backends/*.py`` for Hopper/Blackwell inline-PTX and SMEM/NVRTC defects."""
+  """Scan `parakeet/backends/*.py` for Hopper/Blackwell inline-PTX and SMEM/NVRTC defects."""
   from . import cuda as cuda_mod
   from . import ptx as ptx_mod
 
@@ -456,7 +456,7 @@ def audit_megakernel_barriers() -> list[str]:
 
 
 def audit_kernel_ir_verifier() -> list[str]:
-  """Sanity-check that ``kernel_verify.check_kernel_ir`` rejects core defect classes statically."""
+  """Sanity-check that `kernel_verify.check_kernel_ir` rejects core defect classes statically."""
   from ..ndtypes import Float16, Int64
   from ..target import TargetProfile
   from .kernel_ir import (

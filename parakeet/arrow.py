@@ -1,22 +1,22 @@
 """Zero-dependency Apache Arrow C Data / PyCapsule Interface and columnar primitives.
 
-Implements the official Apache Arrow C Data Interface (``ArrowSchema``,
-``ArrowArray``, ``ArrowArrayStream``) and PyCapsule Interface
-(``__arrow_c_array__``, ``__arrow_c_stream__``) using Python's standard
-:mod:`ctypes` and :mod:`numpy`, with **zero** required dependency on ``pyarrow``
-or ``pandas``.
+Implements the official Apache Arrow C Data Interface (`ArrowSchema`,
+`ArrowArray`, `ArrowArrayStream`) and PyCapsule Interface
+(`__arrow_c_array__`, `__arrow_c_stream__`) using Python's standard
+`ctypes` and `numpy`, with **zero** required dependency on `pyarrow`
+or `pandas`.
 
 Every Arrow column maps directly onto Parakeet's existing compile-time data
 structures with zero copy whenever layouts match:
 
-* Fixed-width primitives (``bool``, ``int8..64``, ``uint8..64``, ``float32``,
-  ``float64``) -> :class:`numpy.ndarray` view (or :class:`MaskedArray` when
+* Fixed-width primitives (`bool`, `int8..64`, `uint8..64`, `float32`,
+  `float64`) -> `numpy.ndarray` view (or `MaskedArray` when
   nulls are present).
-* Variable-length binary / UTF-8 / list arrays (``z``, ``Z``, ``u``, ``U``,
-  ``+l``, ``+L``) -> :class:`~parakeet.RaggedArray` (or :class:`MaskedArray`
-  wrapping a ``RaggedArray``).
-* ``StructArray`` (``+s``) / ``RecordBatch`` / ``Table`` / ``ArrowArrayStream``
-  -> :class:`Table`, a compile-time record of named columns that dissolves into
+* Variable-length binary / UTF-8 / list arrays (`z`, `Z`, `u`, `U`,
+  `+l`, `+L`) -> `RaggedArray` (or `MaskedArray`
+  wrapping a `RaggedArray`).
+* `StructArray` (`+s`) / `RecordBatch` / `Table` / `ArrowArrayStream`
+  -> `Table`, a compile-time record of named columns that dissolves into
   flat array leaves during elaboration with no library-specific IR.
 """
 
@@ -297,7 +297,7 @@ UNSUPPORTED_ARROW_FORMATS: tuple[str, ...] = (
 
 
 def pack_validity_bitmap(valid: np.ndarray) -> np.ndarray:
-  """Pack a 1D boolean validity array (``True`` = valid) into an Arrow LSB bitmap."""
+  """Pack a 1D boolean validity array (`True` = valid) into an Arrow LSB bitmap."""
   v = np.ascontiguousarray(valid, dtype=np.bool_)
   if v.ndim != 1:
     raise ValueError(f"validity mask must be 1D, got shape {v.shape}")
@@ -305,7 +305,7 @@ def pack_validity_bitmap(valid: np.ndarray) -> np.ndarray:
 
 
 def unpack_validity_bitmap(bitmap_bytes: np.ndarray, length: int, offset: int = 0) -> np.ndarray:
-  """Unpack an Arrow LSB-packed ``uint8`` bitmap slice ``[offset : offset + length]`` to ``bool``."""
+  """Unpack an Arrow LSB-packed `uint8` bitmap slice `[offset : offset + length]` to `bool`."""
   if length == 0:
     return np.empty(0, dtype=np.bool_)
   byte_off = offset // 8
@@ -326,16 +326,16 @@ def unpack_validity_bitmap(bitmap_bytes: np.ndarray, length: int, offset: int = 
 
 @dataclass(frozen=True)
 class MaskedArray:
-  """Immutable nullable array (``data`` + boolean ``valid`` mask, ``True`` = valid).
+  """Immutable nullable array (`data` + boolean `valid` mask, `True` = valid).
 
   Generalizes Arrow validity bitmaps, NumPy masked arrays, and pandas nullable
-  columns into one 2-field compile-time record. Inside ``@par.jit``, every
+  columns into one 2-field compile-time record. Inside `@par.jit`, every
   operation lowers directly onto Parakeet's core primitives:
 
-  * Elementwise arithmetic & comparisons -> ``IndexMap`` (propagating ``valid``)
-  * ``sum`` / ``mean`` / ``min`` / ``max`` / ``count`` -> ``IndexReduce(where=valid)``
-  * ``dropna`` / boolean indexing -> ``IndexFilter``
-  * ``fillna`` -> ``np.where(valid, data, fill)`` (``IndexMap``)
+  * Elementwise arithmetic & comparisons -> `IndexMap` (propagating `valid`)
+  * `sum` / `mean` / `min` / `max` / `count` -> `IndexReduce(where=valid)`
+  * `dropna` / boolean indexing -> `IndexFilter`
+  * `fillna` -> `np.where(valid, data, fill)` (`IndexMap`)
   """
 
   __parakeet_record__ = True
@@ -577,9 +577,9 @@ class MaskedArray:
 class Table:
   """Immutable columnar table represented as a compile-time record of named columns.
 
-  Columns may be dense :class:`numpy.ndarray`s, :class:`MaskedArray`s, or
-  :class:`~parakeet.RaggedArray`s sharing the same leading row count. Inside
-  ``@par.jit``, ``Table`` dissolves completely into its column leaves with zero
+  Columns may be dense `numpy.ndarray`s, `MaskedArray`s, or
+  `RaggedArray`s sharing the same leading row count. Inside
+  `@par.jit`, `Table` dissolves completely into its column leaves with zero
   Python object overhead.
   """
 
@@ -660,7 +660,7 @@ class Table:
 
 
 class _ArrowOwner:
-  """Owns an imported ``ArrowArray`` (and ``ArrowSchema``) until all views die."""
+  """Owns an imported `ArrowArray` (and `ArrowSchema`) until all views die."""
 
   __slots__ = ("_array", "_schema")
 
@@ -678,7 +678,7 @@ class _ArrowOwner:
 
 
 class _RawBufferView:
-  """Zero-copy NumPy ``__array_interface__`` view backed by an Arrow buffer."""
+  """Zero-copy NumPy `__array_interface__` view backed by an Arrow buffer."""
 
   __slots__ = ("__array_interface__", "_owner")
 
@@ -756,7 +756,7 @@ def _dictionary_schema(sch):
 
 
 def _empty_from_schema(sch: ArrowSchema) -> Any:
-  """Construct an empty Parakeet value matching an ``ArrowSchema`` (e.g. for 0-batch streams)."""
+  """Construct an empty Parakeet value matching an `ArrowSchema` (e.g. for 0-batch streams)."""
   fmt = sch.format or b""
   if sch.dictionary:
     index_schema, value_format = _dictionary_schema(sch)
@@ -1044,12 +1044,12 @@ def _concat_columns(cols: list[Any]) -> Any:
 
 
 def is_arrow_c_array(obj: Any) -> bool:
-  """Return True if ``obj`` implements the Arrow PyCapsule array protocol."""
+  """Return True if `obj` implements the Arrow PyCapsule array protocol."""
   return hasattr(obj, "__arrow_c_array__")
 
 
 def is_arrow_c_stream(obj: Any) -> bool:
-  """Return True if ``obj`` implements the Arrow PyCapsule stream protocol."""
+  """Return True if `obj` implements the Arrow PyCapsule stream protocol."""
   return hasattr(obj, "__arrow_c_stream__")
 
 
@@ -1107,10 +1107,10 @@ def _import_stream_capsule(stream_cap: Any) -> np.ndarray | RaggedArray | Masked
 def from_arrow(obj: Any) -> np.ndarray | RaggedArray | MaskedArray | Table:
   """Import any Arrow C Data / PyCapsule object zero-copy into Parakeet.
 
-  Accepts any object implementing ``__arrow_c_array__`` or
-  ``__arrow_c_stream__`` (PyArrow ``Array``/``RecordBatch``/``Table``,
-  pandas 3+ ``Series``/``DataFrame``, Polars, DuckDB, nanoarrow, a raw
-  ``(schema_capsule, array_capsule)`` pair, or a raw ``arrow_array_stream``
+  Accepts any object implementing `__arrow_c_array__` or
+  `__arrow_c_stream__` (PyArrow `Array`/`RecordBatch`/`Table`,
+  pandas 3+ `Series`/`DataFrame`, Polars, DuckDB, nanoarrow, a raw
+  `(schema_capsule, array_capsule)` pair, or a raw `arrow_array_stream`
   capsule).
   """
   if isinstance(obj, (np.ndarray, RaggedArray, MaskedArray, Table)):
@@ -1189,7 +1189,7 @@ def _dictionary_format(sch, obj):
 
 
 def _build_export_schema(obj: Any, *, name: bytes = b"", nullable: bool = False) -> ArrowSchema:
-  """Populate an ``ArrowSchema`` alone (zero buffer work, e.g. for stream ``get_schema``)."""
+  """Populate an `ArrowSchema` alone (zero buffer work, e.g. for stream `get_schema`)."""
   sch = ArrowSchema()
 
   if isinstance(obj, EncodedArray):
@@ -1268,7 +1268,7 @@ def _build_export_schema(obj: Any, *, name: bytes = b"", nullable: bool = False)
 
 
 def _build_export_pair(obj: Any, *, name: bytes = b"", nullable: bool = False) -> tuple[ArrowSchema, ArrowArray]:
-  """Populate an ``(ArrowSchema, ArrowArray)`` pair with token-managed lifetime."""
+  """Populate an `(ArrowSchema, ArrowArray)` pair with token-managed lifetime."""
   sch = ArrowSchema()
   arr = ArrowArray()
 
@@ -1425,8 +1425,8 @@ def _build_export_pair(obj: Any, *, name: bytes = b"", nullable: bool = False) -
 
 
 def to_arrow(obj: Any, *, requested_schema=None) -> tuple[Any, Any]:
-  """Export a NumPy array, :class:`RaggedArray`, :class:`MaskedArray`, or
-  :class:`Table` as an ``(arrow_schema, arrow_array)`` PyCapsule pair."""
+  """Export a NumPy array, `RaggedArray`, `MaskedArray`, or
+  `Table` as an `(arrow_schema, arrow_array)` PyCapsule pair."""
   if requested_schema is not None:
     raise NotImplementedError("requested_schema conversion is not yet supported")
   sch, arr = _build_export_pair(obj)
@@ -1447,7 +1447,7 @@ def _assert_schema_matches(
   batch_idx: int,
   path: str = "",
 ) -> None:
-  """Recursively verify that ``actual`` matches ``expected`` in names, order, formats, flags, children, and dicts."""
+  """Recursively verify that `actual` matches `expected` in names, order, formats, flags, children, and dicts."""
   exp_fmt = bytes(expected.format) if expected.format else b""
   act_fmt = bytes(actual.format) if actual.format else b""
   field_desc = path or "<root>"
@@ -1504,7 +1504,7 @@ def _assert_schema_matches(
 
 
 def _export_table_stream(tables: Sequence[Table]) -> Any:
-  """Consolidated Arrow C stream exporter shared by :func:`to_arrow_stream` and :func:`to_arrow_stream_batches`."""
+  """Consolidated Arrow C stream exporter shared by `to_arrow_stream` and `to_arrow_stream_batches`."""
   if not tables:
     raise ValueError("Arrow table stream export requires at least one Table")
   table_list = list(tables)
@@ -1576,7 +1576,7 @@ def _export_table_stream(tables: Sequence[Table]) -> Any:
 
 
 def to_arrow_stream(table: Table, *, requested_schema=None) -> Any:
-  """Export a :class:`Table` as a single-batch ``arrow_array_stream`` PyCapsule."""
+  """Export a `Table` as a single-batch `arrow_array_stream` PyCapsule."""
   if requested_schema is not None:
     raise NotImplementedError("requested_schema conversion is not yet supported")
   if not isinstance(table, Table):
@@ -1591,9 +1591,9 @@ def to_arrow_stream(table: Table, *, requested_schema=None) -> Any:
 
 @dataclass(frozen=True)
 class PackedValidityColumn:
-  """Zero-unpack 1-bit-per-row Arrow validity column (8x smaller than ``bool[N]`` over PCIe).
+  """Zero-unpack 1-bit-per-row Arrow validity column (8x smaller than `bool[N]` over PCIe).
 
-  Compatible with :class:`~parakeet.backends.kernel_ir.PackedNullUnpack` for
+  Compatible with `PackedNullUnpack` for
   on-the-fly register unpacking inside CUDA/PTX/Metal kernels.
   """
 
@@ -1610,11 +1610,11 @@ class PackedValidityColumn:
     return int(self.bitmap.nbytes)
 
   def unpack_valid(self) -> np.ndarray:
-    """Unpack the 1-bit LSB validity bitmap into a ``bool[length]`` mask."""
+    """Unpack the 1-bit LSB validity bitmap into a `bool[length]` mask."""
     return unpack_validity_bitmap(self.bitmap, self.length, offset=self.bit_offset)
 
   def to_masked_array(self) -> MaskedArray:
-    """Materialize as a standard :class:`MaskedArray`."""
+    """Materialize as a standard `MaskedArray`."""
     return MaskedArray(self.data, self.unpack_valid())
 
 
@@ -1643,7 +1643,7 @@ class DictionaryRemapper:
     return np.asarray(self._values, dtype=dt)
 
   def remap_chunk(self, col: EncodedArray) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
-    """Remap ``col.codes`` into unified global dictionary IDs; returns ``(global_codes, valid, remap_table)``."""
+    """Remap `col.codes` into unified global dictionary IDs; returns `(global_codes, valid, remap_table)`."""
     if isinstance(col.domain, RaggedArray):
       is_ragged = True
       dom_dtype = None
@@ -1738,7 +1738,7 @@ class StreamFieldSchema:
   """Immutable logical column description shared by validation, planning, execution, and empty results.
 
   Axis 0 is the sole variable row dimension for dense columns; trailing dimensions,
-  nullability (``MaskedArray`` data + validity leaves), ragged element/offset types,
+  nullability (`MaskedArray` data + validity leaves), ragged element/offset types,
   and dictionary metadata are preserved uniformly across all batches (#833, #838, #840, #847).
   """
 
@@ -1766,7 +1766,7 @@ class StreamFieldSchema:
     return None
 
   def leaf_specs(self, *, column_name: str | None = None) -> list[tuple[str, str]]:
-    """Return ordered ``(logical_column_name, leaf_role)`` descriptors matching compiler ArrayParam leaves."""
+    """Return ordered `(logical_column_name, leaf_role)` descriptors matching compiler ArrayParam leaves."""
     cname = column_name if column_name is not None else self.name
     if self.kind == "dense":
       if self.nullable:
@@ -1793,7 +1793,7 @@ class StreamFieldSchema:
     raise TypeError(f"Column {cname!r} has unsupported or unknown streaming schema")
 
   def make_array(self, n_rows: int, *, for_empty_materialize: bool = False) -> Any:
-    """Construct a representative (``n_rows > 0``) or empty (``n_rows == 0``) Parakeet column."""
+    """Construct a representative (`n_rows > 0`) or empty (`n_rows == 0`) Parakeet column."""
     if self.kind == "dense":
       if self.dtype is None:
         raise TypeError(f"Dense column {self.name!r} has no NumPy dtype")
@@ -1902,7 +1902,7 @@ class StreamFieldSchema:
 
   @classmethod
   def from_value(cls, name: str, val: Any, *, nullable_hint: bool = False) -> StreamFieldSchema:
-    """Infer an immutable :class:`StreamFieldSchema` from an in-memory Parakeet column value."""
+    """Infer an immutable `StreamFieldSchema` from an in-memory Parakeet column value."""
     is_masked = isinstance(val, (MaskedArray, PackedValidityColumn))
     nullable = bool(nullable_hint or is_masked)
     inner = val.data if is_masked else val
@@ -1970,7 +1970,7 @@ class StreamFieldSchema:
 
   @classmethod
   def from_c_schema(cls, sch: ArrowSchema, *, name_override: str | None = None) -> StreamFieldSchema:
-    """Build an owned :class:`StreamFieldSchema` from a live C ``ArrowSchema`` descriptor (#840)."""
+    """Build an owned `StreamFieldSchema` from a live C `ArrowSchema` descriptor (#840)."""
     fmt = bytes(sch.format) if sch.format else b""
     raw_name = sch.name.decode("utf-8") if sch.name is not None else ""
     cname = name_override if name_override is not None else (raw_name if raw_name else "value")
@@ -2060,7 +2060,7 @@ class StreamFieldSchema:
     )
 
   def check_compatible(self, other: StreamFieldSchema, *, batch_idx: int, path: str = "") -> StreamFieldSchema:
-    """Validate that ``other`` matches ``self`` (varying only axis 0) and return merged logical field."""
+    """Validate that `other` matches `self` (varying only axis 0) and return merged logical field."""
     fdesc = path or self.name
     if self.kind != other.kind:
       raise ValueError(
@@ -2139,7 +2139,7 @@ class StreamFieldSchema:
 
 
 def _compute_live_column_stats(cval: Any) -> tuple[int | float | None, int | float | None, bool]:
-  """Compute exact live ``(min_val, max_val, has_nan)`` from a caller-owned in-memory column (#832)."""
+  """Compute exact live `(min_val, max_val, has_nan)` from a caller-owned in-memory column (#832)."""
   if isinstance(cval, PackedValidityColumn):
     arr = cval.data
     valid: np.ndarray | None = cval.unpack_valid()
@@ -2166,14 +2166,14 @@ def _compute_live_column_stats(cval: Any) -> tuple[int | float | None, int | flo
 
 @dataclass(frozen=True)
 class _StreamBatchWithOffset:
-  """Internal wrapper pairing a yielded ``Table`` with its exact original global row offset."""
+  """Internal wrapper pairing a yielded `Table` with its exact original global row offset."""
 
   table: Table
   global_row_offset: int
 
 
 class _ArrowStreamScanView:
-  """Query-owned immutable scan view over an :class:`ArrowStreamSource` (#821).
+  """Query-owned immutable scan view over an `ArrowStreamSource` (#821).
 
   Holds the frozen column projection, conservative row-group predicates, and
   dictionary remappers for one query invocation without mutating the underlying
@@ -2235,7 +2235,7 @@ class _ArrowStreamScanView:
 
 
 def _table_to_packed_nulls(tbl: Table) -> Table:
-  """Convert any :class:`MaskedArray` columns in ``tbl`` to :class:`PackedValidityColumn`."""
+  """Convert any `MaskedArray` columns in `tbl` to `PackedValidityColumn`."""
   cols: dict[str, Any] = {}
   for name, col in tbl.columns.items():
     if isinstance(col, MaskedArray) and isinstance(col.data, np.ndarray):
@@ -2247,7 +2247,7 @@ def _table_to_packed_nulls(tbl: Table) -> Table:
 
 
 def to_arrow_stream_batches(tables: Sequence[Table]) -> Any:
-  """Export a sequence of :class:`Table` batches as a multi-batch ``arrow_array_stream`` PyCapsule."""
+  """Export a sequence of `Table` batches as a multi-batch `arrow_array_stream` PyCapsule."""
   if not tables:
     raise ValueError("to_arrow_stream_batches() requires at least one Table")
   return _export_table_stream(tables)
@@ -2256,11 +2256,11 @@ def to_arrow_stream_batches(tables: Sequence[Table]) -> Any:
 class ArrowStreamSource:
   """Schema-first, lazy, pull-based Arrow / Parquet streaming source (#765).
 
-  Reads ``ArrowSchema`` once up front so Parakeet specializes streaming kernels
+  Reads `ArrowSchema` once up front so Parakeet specializes streaming kernels
   before pulling any batch, prefetches chunks on a background CPU I/O thread
-  (``prefetch=2..4``), tracks ``global_row_offset``, supports ``LiveFields``
+  (`prefetch=2..4`), tracks `global_row_offset`, supports `LiveFields`
   column pushdown, conservative row-group min/max pruning, packed 1-bit Arrow
-  validity bitmaps, cross-chunk dictionary remapping, and optional ``rewind()``.
+  validity bitmaps, cross-chunk dictionary remapping, and optional `rewind()`.
   """
 
   def __init__(
@@ -2362,14 +2362,14 @@ class ArrowStreamSource:
     return self.dtypes
 
   def select_columns(self, columns: Sequence[str]) -> ArrowStreamSource:
-    """Push ``LiveFields`` column projection down so dead columns are never read."""
+    """Push `LiveFields` column projection down so dead columns are never read."""
     known = set(self._all_columns)
     filtered = tuple(c for c in columns if c in known)
     self._selected_columns = filtered if filtered else self._all_columns
     return self
 
   def set_row_group_predicates(self, predicates: Sequence[Any]) -> ArrowStreamSource:
-    """Attach conservative min/max :class:`PredicateClause` filters for row-group skipping."""
+    """Attach conservative min/max `PredicateClause` filters for row-group skipping."""
     self._predicates = tuple(predicates)
     return self
 
@@ -2559,7 +2559,7 @@ class ArrowStreamSource:
     return _concat_columns(batches)
 
   def materialize(self) -> Table:
-    """Explicitly materialize all remaining batches into one contiguous :class:`Table`."""
+    """Explicitly materialize all remaining batches into one contiguous `Table`."""
     return self._materialize_with_scan(self._selected_columns, self._predicates, self.dict_remappers)
 
   @classmethod
@@ -2573,7 +2573,7 @@ class ArrowStreamSource:
     row_group_stats: Sequence[RowGroupStats] | None = None,
     read_log: list[tuple[int, tuple[str, ...]]] | None = None,
   ) -> ArrowStreamSource:
-    """Build a lazy :class:`ArrowStreamSource` over variable-size :class:`Table` row groups."""
+    """Build a lazy `ArrowStreamSource` over variable-size `Table` row groups."""
     if not tables:
       raise ValueError("from_tables() requires at least one Table")
     table_list = list(tables)
@@ -2662,7 +2662,7 @@ class ArrowStreamSource:
 
 
 def _release_stream_and_schema(stream: ArrowArrayStream | None, sch: ArrowSchema | None) -> None:
-  """Release an imported ``(ArrowArrayStream, ArrowSchema)`` pair idempotently."""
+  """Release an imported `(ArrowArrayStream, ArrowSchema)` pair idempotently."""
   if sch is not None and sch.release:
     sch.release(ctypes.byref(sch))
   if stream is not None and stream.release:
@@ -2670,7 +2670,7 @@ def _release_stream_and_schema(stream: ArrowArrayStream | None, sch: ArrowSchema
 
 
 class _ArrowStreamOwner:
-  """Owns an opened ``(ArrowArrayStream, ArrowSchema)`` pair with deterministic close and GC finalizer."""
+  """Owns an opened `(ArrowArrayStream, ArrowSchema)` pair with deterministic close and GC finalizer."""
 
   __slots__ = ("_lock", "_stream", "_schema", "_finalizer", "__weakref__")
 
@@ -2681,7 +2681,7 @@ class _ArrowStreamOwner:
     self._finalizer = weakref.finalize(self, _release_stream_and_schema, stream, schema)
 
   def take(self) -> tuple[ArrowArrayStream, ArrowSchema] | None:
-    """Transfer ownership of ``(stream, schema)`` exactly once; returns ``None`` if already taken/closed."""
+    """Transfer ownership of `(stream, schema)` exactly once; returns `None` if already taken/closed."""
     with self._lock:
       if self._stream is None and self._schema is None:
         return None
@@ -2693,7 +2693,7 @@ class _ArrowStreamOwner:
       return stream, schema
 
   def close(self) -> None:
-    """Deterministically release the owned ``(stream, schema)`` if not yet taken or closed."""
+    """Deterministically release the owned `(stream, schema)` if not yet taken or closed."""
     pair = self.take()
     if pair is not None:
       _release_stream_and_schema(pair[0], pair[1])
@@ -2726,12 +2726,12 @@ def from_arrow_stream(
   packed_nulls: bool = False,
   rewind_factory: Callable[[], Any] | None = None,
 ) -> ArrowStreamSource | np.ndarray | RaggedArray | MaskedArray | Table:
-  """Import an ``arrow_array_stream`` PyCapsule or stream-capable object lazily or eagerly (#765).
+  """Import an `arrow_array_stream` PyCapsule or stream-capable object lazily or eagerly (#765).
 
-  When ``lazy=True`` (default), inspects ``ArrowSchema`` up front and returns a
-  pull-based :class:`ArrowStreamSource` without calling ``_concat_columns``.
-  Non-struct streams (e.g. ``pyarrow.ChunkedArray``) are exposed as explicit
-  single-column :class:`Table` batches using the schema's name or ``"value"``.
+  When `lazy=True` (default), inspects `ArrowSchema` up front and returns a
+  pull-based `ArrowStreamSource` without calling `_concat_columns`.
+  Non-struct streams (e.g. `pyarrow.ChunkedArray`) are exposed as explicit
+  single-column `Table` batches using the schema's name or `"value"`.
   """
   if not lazy:
     return from_arrow(obj)

@@ -1,17 +1,19 @@
 """Parakeet: a runtime compiler for numerical Python.
 
-Decorate an array-oriented function with :func:`jit` and Parakeet compiles a
-type-specialised native version the first time it is called::
+Decorate an array-oriented function with `jit` and Parakeet compiles a
+type-specialised native version the first time it is called:
 
-    import numpy as np
-    import parakeet as par
+```python
+import numpy as np
+import parakeet as par
 
-    @par.jit
-    def scaled_tanh(x, alpha=0.5, beta=0.3):
-        return np.tanh(x * alpha) + beta
+@par.jit
+def scaled_tanh(x, alpha=0.5, beta=0.3):
+    return np.tanh(x * alpha) + beta
+```
 
 Array expressions are fused into single loops and run on every core (or on a
-GPU with ``backend="metal"`` / ``backend="cuda"``).
+GPU with `backend="metal"` / `backend="cuda"`).
 """
 
 from __future__ import annotations
@@ -262,19 +264,19 @@ from .tree import tree_array_leaves, tree_leaves, tree_map, tree_map_arrays
 from .vocab import Alphabet, Vocab
 
 pmap1 = jit(_pmap1)
-"""Compiled parallel 1-argument map helper (legacy alias around :func:`map`)."""
+"""Compiled parallel 1-argument map helper (legacy alias around `map`)."""
 pmap2 = jit(_pmap2)
 """Compiled parallel 2-argument map helper over equal-length arrays."""
 pmap2_trim = jit(_pmap2_trim)
 """Compiled parallel 2-argument map helper truncating to the shorter input length."""
 scatter = scatter_reduce
-"""Alias for :func:`scatter_reduce`: accumulate values into an output array (or tuple/record of arrays) by index."""
+"""Alias for `scatter_reduce`: accumulate values into an output array (or tuple/record of arrays) by index."""
 iscan = scan
-"""Alias for :func:`scan`: running associative prefix fold along an axis."""
+"""Alias for `scan`: running associative prefix fold along an axis."""
 iscatter = scatter_reduce
-"""Alias for :func:`scatter_reduce`: accumulate values into an output array (or tuple/record of arrays) by index."""
+"""Alias for `scatter_reduce`: accumulate values into an output array (or tuple/record of arrays) by index."""
 ifilter_reduce = filter_reduce
-"""Alias for :func:`filter_reduce`: fused guarded reduction over elements matching a predicate."""
+"""Alias for `filter_reduce`: fused guarded reduction over elements matching a predicate."""
 
 # Element-wise primitives usable as first-class functions, e.g. reduce(add, x)
 from .prims import (  # noqa: E402
@@ -351,11 +353,11 @@ def __getattr__(name: str):
 
 
 def clear_cache(include_core: bool = False) -> int:
-  """Remove compiled user modules from ``PARAKEET_CACHE_DIR/user/`` (and legacy flat files).
+  """Remove compiled user modules from `PARAKEET_CACHE_DIR/user/` (and legacy flat files).
 
-  Preserves ``PARAKEET_CACHE_DIR/core/`` (runtime libraries, precompiled
-  headers, support objects, core GPU binaries, and Tier-1 ``@core_op``
-  binaries) unless ``include_core=True``.
+  Preserves `PARAKEET_CACHE_DIR/core/` (runtime libraries, precompiled
+  headers, support objects, core GPU binaries, and Tier-1 `@core_op`
+  binaries) unless `include_core=True`.
   """
   from .backends import toolchain
 
@@ -363,10 +365,10 @@ def clear_cache(include_core: bool = False) -> int:
 
 
 def inspect_cache_entry(path) -> dict:
-  """Inspect a Parakeet binary cache entry (``.idx``, ``.spec``, or compiled
-  ``.so``/``.dylib``/``.dll`` with embedded ``parakeet_spec_meta``).
+  """Inspect a Parakeet binary cache entry (`.idx`, `.spec`, or compiled
+  `.so`/`.dylib`/`.dll` with embedded `parakeet_spec_meta`).
 
-  Returns a dictionary with the ``PRK1`` envelope header, CRC32 validation
+  Returns a dictionary with the `PRK1` envelope header, CRC32 validation
   status, and decoded specialization metadata.
   """
   from .backends.spec_cache import inspect_cache_entry as _inspect

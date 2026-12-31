@@ -4,25 +4,25 @@ Provides exact, bijective 2D threadblock traversal schedules and persistent
 work-distribution schedulers for tiled GPU kernels (CUDA C++, Metal Shading
 Language, and direct PTX) without assuming any specific operator or payload:
 
-* :func:`choose_l2_swizzle_group`: analytically picks the boustrophedon (snake)
-  strip width ``G in {1, 2, 4, 8}`` from :class:`~parakeet.target.TargetProfile`
+* `choose_l2_swizzle_group`: analytically picks the boustrophedon (snake)
+  strip width `G in {1, 2, 4, 8}` from `TargetProfile`
   L2 capacity, compute-unit concurrency, and per-CTA working-set footprint.
-* :func:`snake_swizzle_py`, :func:`emit_c_snake_tile_coords`, and
-  :func:`emit_ptx_snake_tile_coords`: cluster-safe boustrophedon (snake) strip
+* `snake_swizzle_py`, `emit_c_snake_tile_coords`, and
+  `emit_ptx_snake_tile_coords`: cluster-safe boustrophedon (snake) strip
   bijection across arbitrary rectangular grids including partial edge strips.
-* :func:`make_gilbert_tile_order`, :func:`pack_gilbert_lut`, and
-  :class:`GilbertLutCache`: Generalized Hilbert (Gilbert) Manhattan-adjacent
+* `make_gilbert_tile_order`, `pack_gilbert_lut`, and
+  `GilbertLutCache`: Generalized Hilbert (Gilbert) Manhattan-adjacent
   Hamiltonian path generator over arbitrary rectangular cluster grids, packed
-  into ``int32`` lookup tables ``(cm << 16) | cn`` with a host-side device
+  into `int32` lookup tables `(cm << 16) | cn` with a host-side device
   buffer cache so warm launches never re-upload.
-* :class:`TileSchedulerSpec`, :func:`choose_tile_scheduler`,
-  :func:`emit_c_static_persistent_loop_begin` / :func:`emit_c_static_persistent_loop_end`,
-  :func:`emit_c_dynamic_atomic_loop_begin` / :func:`emit_c_dynamic_atomic_loop_end`,
-  and :func:`emit_c_clc_persistent_scaffold`: static persistent, dynamic atomic
+* `TileSchedulerSpec`, `choose_tile_scheduler`,
+  `emit_c_static_persistent_loop_begin` / `emit_c_static_persistent_loop_end`,
+  `emit_c_dynamic_atomic_loop_begin` / `emit_c_dynamic_atomic_loop_end`,
+  and `emit_c_clc_persistent_scaffold`: static persistent, dynamic atomic
   work-stealing, and SM100 Cluster Launch Control (CLC) persistent CTA schedulers.
-* :func:`compute_ctas_per_sm_py` and :func:`select_tiled_variant_py`: occupancy-
-  and L2-aware multi-tile variant selector matching ``parakeet_select_tiled_variant``
-  in ``cuda_rt.py``.
+* `compute_ctas_per_sm_py` and `select_tiled_variant_py`: occupancy-
+  and L2-aware multi-tile variant selector matching `parakeet_select_tiled_variant`
+  in `cuda_rt.py`.
 """
 
 from __future__ import annotations
@@ -47,10 +47,10 @@ def choose_l2_swizzle_group(
   elem_bytes: int,
   k_hint: int | None = None,
 ) -> int:
-  """Analytically choose the boustrophedon (snake) strip width ``G in {1, 2, 4, 8}``.
+  """Analytically choose the boustrophedon (snake) strip width `G in {1, 2, 4, 8}`.
 
   Balances L2 working-set capacity against concurrent compute-unit wave geometry
-  so concurrent CTAs form a roughly square footprint in ``(M, N)`` tile space
+  so concurrent CTAs form a roughly square footprint in `(M, N)` tile space
   and maximize reuse of both row-side and column-side operands in L2 cache.
   """
   if bm <= 0 or bn <= 0 or elem_bytes <= 0:
@@ -123,10 +123,10 @@ def snake_swizzle_py(
 ) -> tuple[int, int]:
   """Exact Python reference bijection for cluster-safe boustrophedon (snake) swizzling.
 
-  Maps ``flat_idx in [0, grid_m * grid_n)`` bijectively onto
-  ``(blk_m, blk_n) in [0, grid_m) x [0, grid_n)``. When
-  ``(cluster_m, cluster_n) != (1, 1)``, cluster coordinates are permuted first
-  (keeping every cluster's CTAs contiguous in launch order) and ``cta_in_cluster``
+  Maps `flat_idx in [0, grid_m * grid_n)` bijectively onto
+  `(blk_m, blk_n) in [0, grid_m) x [0, grid_n)`. When
+  `(cluster_m, cluster_n) != (1, 1)`, cluster coordinates are permuted first
+  (keeping every cluster's CTAs contiguous in launch order) and `cta_in_cluster`
   coordinates are reattached afterward, handling arbitrary partial edge groups
   and non-divisible cluster dimensions cleanly.
   """
@@ -201,14 +201,14 @@ def emit_c_snake_tile_coords(
   out_m: str = "parakeet_blk_m",
   out_n: str = "parakeet_blk_n",
 ) -> None:
-  """Emit branch-free CUDA C++ / Metal integer code unraveling ``blk_expr`` into
-  ``(out_m, out_n)`` using boustrophedon (snake) strip width ``group_m``.
+  """Emit branch-free CUDA C++ / Metal integer code unraveling `blk_expr` into
+  `(out_m, out_n)` using boustrophedon (snake) strip width `group_m`.
 
-  All intermediate temporaries are scoped inside a nested C block ``{ ... }`` so
+  All intermediate temporaries are scoped inside a nested C block `{ ... }` so
   repeated emissions or outer user locals can never collide or shadow each other.
-  When ``group_m <= 1``, emits standard row-major unraveling. Assumes
-  ``0 <= blk_expr < nb_m_expr * nb_n_expr`` with ``nb_m_expr >= 1`` and
-  ``nb_n_expr >= 1``.
+  When `group_m <= 1`, emits standard row-major unraveling. Assumes
+  `0 <= blk_expr < nb_m_expr * nb_n_expr` with `nb_m_expr >= 1` and
+  `nb_n_expr >= 1`.
   """
   g = int(group_m)
   inner = f"{pad}  "
@@ -244,8 +244,8 @@ def emit_ptx_snake_tile_coords(
 ) -> tuple[str, str]:
   """Emit virtual-register SSA PTX 7.8 for the exact same bijective snake swizzle.
 
-  Returns ``(blk_m_r, blk_n_r)`` as ``.b64`` virtual registers matching
-  :func:`snake_swizzle_py` and :func:`emit_c_snake_tile_coords`.
+  Returns `(blk_m_r, blk_n_r)` as `.b64` virtual registers matching
+  `snake_swizzle_py` and `emit_c_snake_tile_coords`.
   """
   g = int(group_m)
   if g <= 1:
@@ -320,12 +320,12 @@ def make_gilbert_tile_order(
   cluster_n: int = 1,
 ) -> list[tuple[int, int]]:
   """Construct a bijective, Manhattan-adjacent Generalized Hilbert (Gilbert)
-  Hamiltonian path over the cluster grid ``(cluster_dim_m, cluster_dim_n)``.
+  Hamiltonian path over the cluster grid `(cluster_dim_m, cluster_dim_n)`.
 
   Handles arbitrary rectangular domains (non-power-of-2, odd, prime, tall-skinny,
   short-wide) by orienting the top-level major axis so chessboard parity always
   permits a corner-to-corner Hamiltonian traversal, and validates both bijectivity
-  and unit Manhattan adjacency (``|dm| + |dn| == 1``) on host generation.
+  and unit Manhattan adjacency (`|dm| + |dn| == 1`) on host generation.
   """
   if grid_m <= 0 or grid_n <= 0:
     raise ValueError(f"grid dimensions must be positive, got ({grid_m}, {grid_n})")
@@ -433,7 +433,7 @@ def pack_gilbert_lut(
   cluster_m: int = 1,
   cluster_n: int = 1,
 ) -> np.ndarray:
-  """Generate and pack a Gilbert cluster traversal table into ``int32`` ``(cm << 16) | cn``."""
+  """Generate and pack a Gilbert cluster traversal table into `int32` `(cm << 16) | cn`."""
   if grid_m <= 0 or grid_n <= 0:
     raise ValueError(f"grid dimensions must be positive, got ({grid_m}, {grid_n})")
   if cluster_m <= 0 or cluster_n <= 0:
@@ -447,7 +447,7 @@ def pack_gilbert_lut(
 
 
 def unpack_gilbert_entry(packed: int) -> tuple[int, int]:
-  """Unpack one ``int32`` Gilbert LUT word ``(cm << 16) | cn`` into ``(cm, cn)``."""
+  """Unpack one `int32` Gilbert LUT word `(cm << 16) | cn` into `(cm, cn)`."""
   val = int(packed)
   return (val >> 16) & 0x7FFF, val & 0xFFFF
 
@@ -462,7 +462,7 @@ def emit_c_gilbert_tile_coords(
   out_m: str = "parakeet_blk_m",
   out_n: str = "parakeet_blk_n",
 ) -> None:
-  """Emit CUDA C++ / Metal code decoding ``(out_m, out_n)`` from a packed ``int32`` Gilbert LUT."""
+  """Emit CUDA C++ / Metal code decoding `(out_m, out_n)` from a packed `int32` Gilbert LUT."""
   inner = f"{pad}  "
   lines.append(f"{pad}{idx_t} {out_m} = 0;")
   lines.append(f"{pad}{idx_t} {out_n} = 0;")
@@ -475,7 +475,7 @@ def emit_c_gilbert_tile_coords(
 
 @dataclass(frozen=True)
 class GilbertLutEntry:
-  """Cached host/device entry for a packed ``int32`` Gilbert cluster traversal LUT."""
+  """Cached host/device entry for a packed `int32` Gilbert cluster traversal LUT."""
 
   key: tuple[int, int, int, int, int]
   host: np.ndarray
@@ -488,9 +488,9 @@ class GilbertLutEntry:
 
 
 class GilbertLutCache:
-  """Thread-safe host-side LRU cache for packed ``int32`` Gilbert LUT device buffers.
+  """Thread-safe host-side LRU cache for packed `int32` Gilbert LUT device buffers.
 
-  Keyed by ``(device_id, grid_m, grid_n, cluster_m, cluster_n)`` so multi-GPU
+  Keyed by `(device_id, grid_m, grid_n, cluster_m, cluster_n)` so multi-GPU
   contexts never alias device pointers across ordinals, and kernels opting into
   Gilbert traversal upload each shape's LUT once and reuse the device table on
   all warm launches.
@@ -684,8 +684,8 @@ class GilbertLutCache:
   def clear(self, *, allow_active: bool = False, device_id: int | None = None) -> int:
     """Safely synchronize, invalidate graphs, and free cached LUT entries.
 
-    Returns ``0`` without freeing if CUDA graph capture is active, or if a
-    device call is currently active and ``allow_active`` is False.
+    Returns `0` without freeing if CUDA graph capture is active, or if a
+    device call is currently active and `allow_active` is False.
     """
     if self._is_capturing():
       return 0
@@ -756,10 +756,10 @@ VALID_SCHEDULER_OVERRIDES: tuple[str, ...] = (
 
 
 def dynamic_atomic_counter_fits_u32(num_tiles: int, launch_grid: int) -> bool:
-  """Return True iff a 32-bit unsigned ``atomicAdd(..., 1u)`` work counter cannot wrap.
+  """Return True iff a 32-bit unsigned `atomicAdd(..., 1u)` work counter cannot wrap.
 
-  Each logical tile claim (``num_tiles``) plus each CTA's final terminating claim
-  (``launch_grid``) increments the 32-bit counter; require strict headroom below ``2**32``.
+  Each logical tile claim (`num_tiles`) plus each CTA's final terminating claim
+  (`launch_grid`) increments the 32-bit counter; require strict headroom below `2**32`.
   """
   return 0 < num_tiles < (1 << 32) and 0 <= launch_grid < ((1 << 32) - num_tiles)
 
@@ -768,9 +768,9 @@ def dynamic_atomic_counter_fits_u32(num_tiles: int, launch_grid: int) -> bool:
 class TileSchedulerSpec:
   """Architecture- and workload-parameterized GPU CTA tile scheduler specification.
 
-  ``kind`` always names the active CTA loop emitted into the kernel body
-  (``"direct_grid"``, ``"static_persistent"``, or ``"dynamic_atomic_persistent"``).
-  ``clc_scaffold`` is an orthogonal flag that requests emitting the SM100
+  `kind` always names the active CTA loop emitted into the kernel body
+  (`"direct_grid"`, `"static_persistent"`, or `"dynamic_atomic_persistent"`).
+  `clc_scaffold` is an orthogonal flag that requests emitting the SM100
   Cluster Launch Control (CLC) helper scaffold in the kernel prelude without
   misrepresenting the active execution loop as hardware CLC work stealing.
   """
@@ -795,8 +795,8 @@ class TileSchedulerSpec:
 
   @property
   def persistent_mode(self) -> int:
-    """Numeric mode matching ``ParakeetCuKDesc.persistent_mode``:
-    ``0`` = direct grid, ``1`` = static persistent, ``2`` = dynamic atomic persistent."""
+    """Numeric mode matching `ParakeetCuKDesc.persistent_mode`:
+    `0` = direct grid, `1` = static persistent, `2` = dynamic atomic persistent."""
     if self.kind == "dynamic_atomic_persistent":
       return 2
     if self.kind == "static_persistent":
@@ -805,7 +805,7 @@ class TileSchedulerSpec:
 
 
 def cuda_sm_occupancy_limits(profile: TargetProfile | None) -> tuple[int, int]:
-  """Return ``(regs_per_sm, max_threads_per_sm)`` derived from ``profile`` / compute capability.
+  """Return `(regs_per_sm, max_threads_per_sm)` derived from `profile` / compute capability.
 
   Uses explicit profile attributes when available, otherwise architecture limits:
   * SM 7.5 (Turing / T4): 65536 regs/SM, 1024 threads/SM
@@ -849,21 +849,21 @@ def choose_tile_scheduler(
 ) -> TileSchedulerSpec:
   """Select a GPU CTA tile scheduler from hardware profile and workload structure.
 
-  * Selects ``"dynamic_atomic_persistent"`` for irregular / mask-pruned workloads
-    on CUDA (e.g. causal or sparse masked ``MonoidalTilePlan``).
-  * Selects ``"static_persistent"`` for multi-wave dense contractions on CUDA
-    when ``allow_persistent=True`` and not using Split-K.
-  * Sets ``clc_scaffold=True`` (while keeping ``kind`` as the actual active
-    scheduler — ``"static_persistent"`` for regular tiles or
-    ``"dynamic_atomic_persistent"`` for irregular workloads) only when
-    explicitly requested via ``scheduler_override="clc"`` / ``"clc_scaffold"``
-    (on ``profile`` or argument) or when ``allow_clc=True`` on Blackwell
-    (``compute_capability >= (10, 0)``). Active hardware CLC work stealing is
+  * Selects `"dynamic_atomic_persistent"` for irregular / mask-pruned workloads
+    on CUDA (e.g. causal or sparse masked `MonoidalTilePlan`).
+  * Selects `"static_persistent"` for multi-wave dense contractions on CUDA
+    when `allow_persistent=True` and not using Split-K.
+  * Sets `clc_scaffold=True` (while keeping `kind` as the actual active
+    scheduler — `"static_persistent"` for regular tiles or
+    `"dynamic_atomic_persistent"` for irregular workloads) only when
+    explicitly requested via `scheduler_override="clc"` / `"clc_scaffold"`
+    (on `profile` or argument) or when `allow_clc=True` on Blackwell
+    (`compute_capability >= (10, 0)`). Active hardware CLC work stealing is
     not wired into the CTA loop yet because CLC cancels tiles from a full
-    problem-sized launch grid (``gridDim = num_tiles``) rather than a
-    resident-CTA grid (``launch_grid = sm_count * ctas_per_sm``); emitting the
-    SM100 helper scaffold is therefore tracked explicitly via ``clc_scaffold``.
-  * Selects ``"direct_grid"`` for Metal, CPU, unknown/small grids, or Split-K fallback.
+    problem-sized launch grid (`gridDim = num_tiles`) rather than a
+    resident-CTA grid (`launch_grid = sm_count * ctas_per_sm`); emitting the
+    SM100 helper scaffold is therefore tracked explicitly via `clc_scaffold`.
+  * Selects `"direct_grid"` for Metal, CPU, unknown/small grids, or Split-K fallback.
   """
   eff_ctas = max(1, int(ctas_per_sm))
   eff_swiz = max(1, int(swizzle_group))
@@ -1004,10 +1004,10 @@ def emit_c_dynamic_atomic_loop_begin(
 ) -> None:
   """Emit the opening of a dynamic atomic work-stealing persistent CTA loop.
 
-  Thread 0 claims the next tile via ``atomicAdd(counter_ptr, 1u)``, broadcasts
-  the claimed tile index through ``__shared__ long long parakeet_dyn_tile``
-  using ``__syncthreads()``, and exits uniformly when ``parakeet_blk >= num_tiles``.
-  When ``active_cond_expr`` evaluates to false (or ``counter_ptr`` is null),
+  Thread 0 claims the next tile via `atomicAdd(counter_ptr, 1u)`, broadcasts
+  the claimed tile index through `__shared__ long long parakeet_dyn_tile`
+  using `__syncthreads()`, and exits uniformly when `parakeet_blk >= num_tiles`.
+  When `active_cond_expr` evaluates to false (or `counter_ptr` is null),
   seamlessly falls back to strided static persistent iteration.
   """
   lines.append(f"{pad}__shared__ {idx_t} parakeet_dyn_tile;")
@@ -1064,7 +1064,7 @@ def emit_c_dynamic_atomic_loop_end(
 
 def emit_c_clc_persistent_scaffold(clc_stages: int = 2) -> str:
   """Emit SM100 (Blackwell) Cluster Launch Control (CLC) query/decode/throttle
-  helpers gated under ``__CUDA_ARCH__ >= 1000``, with a clean fallback for SM80,
+  helpers gated under `__CUDA_ARCH__ >= 1000`, with a clean fallback for SM80,
   SM90, and the C++ CUDA simulator."""
   stages = max(1, int(clc_stages))
   return f"""
@@ -1165,7 +1165,7 @@ def compute_ctas_per_sm_py(
   max_threads_per_sm: int = 0,
   profile: TargetProfile | None = None,
 ) -> int:
-  """Compute concurrent CTAs/SM matching ``parakeet_compute_ctas_per_sm`` in ``cuda_rt.py``."""
+  """Compute concurrent CTAs/SM matching `parakeet_compute_ctas_per_sm` in `cuda_rt.py`."""
   prof_regs, prof_thr = cuda_sm_occupancy_limits(profile)
   prof_smem = int(profile.shared_mem_bytes) if (profile is not None and profile.shared_mem_bytes > 0) else 163840
   eff_smem = smem_per_sm if smem_per_sm > 0 else prof_smem
@@ -1209,12 +1209,12 @@ def select_tiled_variant_py(
   persistent_mode: int = 0,
   profile: TargetProfile | None = None,
 ) -> tuple[int, int, int, bool, int, bool]:
-  """Occupancy- and L2-aware tiled variant selector matching ``parakeet_select_tiled_variant``.
+  """Occupancy- and L2-aware tiled variant selector matching `parakeet_select_tiled_variant`.
 
-  Returns ``(best_idx, launch_grid, split_k, lockfree, ctas_per_sm, use_work_counter)``.
-  ``use_work_counter`` is True only when ``persistent_mode == 2``, ``split_k == 1``,
+  Returns `(best_idx, launch_grid, split_k, lockfree, ctas_per_sm, use_work_counter)`.
+  `use_work_counter` is True only when `persistent_mode == 2`, `split_k == 1`,
   and the logical tile count plus each CTA's terminating claim fit strictly inside
-  the 32-bit unsigned work counter (``base + launch_grid < 2**32``); otherwise
+  the 32-bit unsigned work counter (`base + launch_grid < 2**32`); otherwise
   the caller leaves the counter pointer NULL so the kernel uses its 64-bit static
   grid-strided path without risking 32-bit wraparound.
   """

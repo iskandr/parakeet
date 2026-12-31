@@ -2,15 +2,15 @@
 
 *vertical fusion* (thesis Fig. 6.1, at the operator level)::
 
-    Map -> Map       epilogue fusion (e.g. ``np.tanh(a @ b + c)`` into a tile)
+    Map -> Map       epilogue fusion (e.g. `np.tanh(a @ b + c)` into a tile)
     Map -> Filter    predicate fusion (no intermediate boolean mask array)
-    Scan -> Map      ``Map(g, Scan(f, +, e, X)) => Scan(f, +, g o e, X)``
+    Scan -> Map      `Map(g, Scan(f, +, e, X)) => Scan(f, +, g o e, X)`
     Map -> Reduce    producer map fused directly into reduction
 
 *filter fusion* (thesis Fig. 6.1)::
 
-    Filter -> Filter   ``Filter(q, Filter(p, X)) => Filter(p and q, X)``
-    Filter -> Reduce   ``Reduce(g, +, Filter(f, p, X)) => FilterReduce``
+    Filter -> Filter   `Filter(q, Filter(p, X)) => Filter(p and q, X)`
+    Filter -> Reduce   `Reduce(g, +, Filter(f, p, X)) => FilterReduce`
 
 *sibling fusion* (thesis Fig. 6.3, horizontal fusion)::
 
@@ -53,7 +53,7 @@ _FOLD_CACHE_LIMIT = 2048
 
 
 def resolved(e: Expr, defs: dict[int, Expr], budget: int = 20) -> Expr:
-  """``e`` with single-assignment integer variables replaced by their definitions
+  """`e` with single-assignment integer variables replaced by their definitions
   and trivial additive/multiplicative identities folded."""
   return IndexFacts(defs).resolve(e, budget)
 
@@ -77,7 +77,7 @@ def same_shape(a: tuple[Expr, ...], b: tuple[Expr, ...], defs: dict[int, Expr] |
 
 
 def record_check_equality(s: ir.Stmt, defs: dict[int, Expr] | IndexFacts) -> None:
-  """Record proven scalar integer equalities from ``check (a == b)``."""
+  """Record proven scalar integer equalities from `check (a == b)`."""
   if isinstance(defs, IndexFacts):
     defs.record_stmt(s)
     return
@@ -134,7 +134,7 @@ def uses(stmts: list, uids: set[int]) -> bool:
 
 
 def _stmt_used_uids(stmt: ir.Stmt) -> frozenset[int]:
-  """Exact set of ``Var.uid``s checked by :func:`uses` for a single statement."""
+  """Exact set of `Var.uid`s checked by `uses` for a single statement."""
   var_t = Var
   const_t = Const
   prim_t = ir.Prim
@@ -183,7 +183,7 @@ def pure(e: Expr) -> bool:
 
 
 def buffers_may_alias(first: set[int], second: set[int], local_allocs: set[int] | BufferInfo) -> bool:
-  """True if any buffer in ``first`` could alias a buffer in ``second``."""
+  """True if any buffer in `first` could alias a buffer in `second`."""
   if isinstance(local_allocs, BufferInfo):
     return local_allocs.may_alias(first, second)
   if not first or not second:
@@ -196,18 +196,18 @@ def buffers_may_alias(first: set[int], second: set[int], local_allocs: set[int] 
 
 
 def function_buffer_info(fn: ir.Function) -> tuple[set[int], dict[int, int]]:
-  """Return ``(local_allocs, store_counts)`` across ``fn``."""
+  """Return `(local_allocs, store_counts)` across `fn`."""
   info = BufferInfo.analyze(fn)
   return info.local_allocs, info.store_counts
 
 
 def count_readers(fn: ir.Function) -> dict[int, int]:
-  """Number of non-store reads of every variable across ``fn``."""
+  """Number of non-store reads of every variable across `fn`."""
   return BufferInfo.analyze(fn).readers
 
 
 def count_reads_in(stmts: list, var: Var) -> int:
-  """Count non-store reads of ``var`` anywhere inside ``stmts``."""
+  """Count non-store reads of `var` anywhere inside `stmts`."""
   count = 0
   for s in ir.walk_stmts(stmts):
     exprs = (s.index, s.value) if isinstance(s, ir.Store) else ir.stmt_exprs(s)
@@ -224,7 +224,7 @@ def count_reads_in(stmts: list, var: Var) -> int:
 
 
 def local_int_defs(block: list, base: dict[int, Expr]) -> dict[int, Expr]:
-  """Extend ``base`` with single-assignment integer definitions local to ``block``."""
+  """Extend `base` with single-assignment integer definitions local to `block`."""
   out = dict(base)
   for s in block:
     if isinstance(s, Assign) and not isinstance(s.var.type, ir.BufType) and s.var.type.kind in "iu":
@@ -233,8 +233,8 @@ def local_int_defs(block: list, base: dict[int, Expr]) -> dict[int, Expr]:
 
 
 class InlineBufferLoad(Cloner):
-  """Clone a consumer body, replacing every ``Load(buf, idx)`` at the
-  producer's store index with ``value`` (rejecting any other use of ``buf``)."""
+  """Clone a consumer body, replacing every `Load(buf, idx)` at the
+  producer's store index with `value` (rejecting any other use of `buf`)."""
 
   def __init__(
     self,
@@ -293,7 +293,7 @@ class InlineBufferLoad(Cloner):
 
 
 class _FoldCloner(Cloner):
-  """Cloner that constant-folds primitive ops (e.g. ``select(0 == 0, a, b) -> a``)."""
+  """Cloner that constant-folds primitive ops (e.g. `select(0 == 0, a, b) -> a`)."""
 
   def expr(self, e: Expr) -> Expr:
     if isinstance(e, Var):
@@ -322,13 +322,13 @@ class _FoldCloner(Cloner):
 
 
 class AffineInlineBufferLoad(Cloner):
-  """Clone a consumer body, replacing every ``Load(buf, idx)`` whose flat index
-  decomposes via :meth:`IndexFacts.decompose_row_major` into provably in-bounds
-  producer coordinates ``(c_0, ..., c_{d-1})`` by cloning the producer's body at
+  """Clone a consumer body, replacing every `Load(buf, idx)` whose flat index
+  decomposes via `IndexFacts.decompose_row_major` into provably in-bounds
+  producer coordinates `(c_0, ..., c_{d-1})` by cloning the producer's body at
   those coordinates.
 
-  Subsumes exact elementwise fusion, transpose fusion (``cos(b) -> b.T``),
-  shifted slice/stencil fusion (``y[1:] - y[:-1]``), and broadcast reads."""
+  Subsumes exact elementwise fusion, transpose fusion (`cos(b) -> b.T`),
+  shifted slice/stencil fusion (`y[1:] - y[:-1]`), and broadcast reads."""
 
   def __init__(
     self,
@@ -459,7 +459,7 @@ class AffineInlineBufferLoad(Cloner):
 
 
 def _has_unit_stride_axis(expr: Expr, var: Var) -> bool:
-  """True iff ``expr`` is an additive expression containing ``var`` once with unit stride ``+1``."""
+  """True iff `expr` is an additive expression containing `var` once with unit stride `+1`."""
   count = 0
   stack: list[Expr] = [expr]
   while stack:
@@ -478,7 +478,7 @@ def _has_unit_stride_axis(expr: Expr, var: Var) -> bool:
 
 
 def _is_row_major_store(store_index: Expr, producer: IndexMap, facts: IndexFacts) -> bool:
-  """True if ``store_index`` equals ``row_major(producer.index, producer.shape)``."""
+  """True if `store_index` equals `row_major(producer.index, producer.shape)`."""
   if not producer.index:
     return False
   acc: Expr = producer.index[0]
@@ -495,7 +495,7 @@ def _affine_fusion_profitable(
   total_consumer_reads: int,
   facts: IndexFacts,
 ) -> bool:
-  """True if inlining ``producer`` via affine reindexing will not duplicate expensive work."""
+  """True if inlining `producer` via affine reindexing will not duplicate expensive work."""
   # Same total element count (e.g. transpose (K, N) -> (N, K)) or sub-slice of same rank with 1 read:
   # each producer element runs at most once, so any cost is profitable!
   if total_consumer_reads == 1:
@@ -520,10 +520,10 @@ def _affine_fusion_profitable(
 def match_single_output_map(
   s: ir.Stmt, defs: dict[int, Expr] | IndexFacts, allocs: set[int], store_counts: dict[int, int]
 ):
-  """Match an ``IndexMap`` that writes a freshly allocated buffer once at the
+  """Match an `IndexMap` that writes a freshly allocated buffer once at the
   end of its body.
 
-  Returns ``(prefix, buf, store_index, index_key, value)`` or ``None``."""
+  Returns `(prefix, buf, store_index, index_key, value)` or `None`."""
   if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
     return None
   body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
@@ -547,10 +547,10 @@ def match_single_output_map(
 def match_single_output_scan(
   s: ir.Stmt, defs: dict[int, Expr] | IndexFacts, allocs: set[int], store_counts: dict[int, int]
 ):
-  """Match an ``IndexScan`` whose ``emit`` block writes a freshly allocated
+  """Match an `IndexScan` whose `emit` block writes a freshly allocated
   buffer once at its end.
 
-  Returns ``(emit_prefix, buf, index_key, value)`` or ``None``."""
+  Returns `(emit_prefix, buf, index_key, value)` or `None`."""
   if not isinstance(s, IndexScan) or s.scope.owned or s.fold.carries:
     return None
   emit = [t for t in s.emit if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
@@ -581,9 +581,9 @@ def fuse_vertical_pair(
   options,
   allow_partial: bool = False,
 ):
-  """Try to vertically fuse ``producer`` into ``consumer``.
+  """Try to vertically fuse `producer` into `consumer`.
 
-  Returns ``(fused_stmt, eliminated_buf_uid)`` or ``None``."""
+  Returns `(fused_stmt, eliminated_buf_uid)` or `None`."""
   facts = defs if isinstance(defs, IndexFacts) else IndexFacts(defs)
   binfo = allocs if isinstance(allocs, BufferInfo) else None
   alloc_set = binfo.local_allocs if binfo is not None else allocs
@@ -607,7 +607,7 @@ def fuse_vertical_pair(
 
     if isinstance(consumer, IndexMap) and not consumer.ordered:
       # Fast path: exact same-shape Map -> Map (computes producer once per iteration
-      # and reuses ``elem`` across any number of loads at that same index, e.g. layer_norm)
+      # and reuses `elem` across any number of loads at that same index, e.g. layer_norm)
       if not allow_partial and facts.same_shape(producer.shape, consumer.shape):
         elem = Var("v", buf.type.elt)
         consumer_body = [t for t in consumer.body if not (isinstance(t, ir.ReleaseScope) and t.scope is consumer.scope)]
@@ -697,9 +697,9 @@ def fuse_vertical_pair(
 
       # Generalized affine Map -> Map: transpose, shifted slice/stencil, broadcast, multi-load.
       # Never inline into a contraction reduction (which would multiply execution count and undo
-      # layout copies like ``bt = b.T.copy()``), EXCEPT allow inlining a single-reader producer
-      # into a non-contraction map-of-reduce whose combined index space matches ``producer.shape``
-      # (each element is read exactly once, e.g. ``g * gain * x_hat`` into LayerNorm backward sum).
+      # layout copies like `bt = b.T.copy()`), EXCEPT allow inlining a single-reader producer
+      # into a non-contraction map-of-reduce whose combined index space matches `producer.shape`
+      # (each element is read exactly once, e.g. `g * gain * x_hat` into LayerNorm backward sum).
       nested_buf_read = any(
         count_reads_in([t], buf) > 0
         for t in consumer.body
@@ -733,7 +733,7 @@ def fuse_vertical_pair(
             ):
               # Pure zero-compute unit-stride view (e.g. contiguous sliding-window patch slice
               # into a contraction): preserves unit-stride inner loads without undoing transposes
-              # like ``b.T.copy()`` and eliminates the intermediate copy buffer entirely.
+              # like `b.T.copy()` and eliminates the intermediate copy buffer entirely.
               allow_noncontraction_reduce = True
       profitable = allow_noncontraction_reduce or _affine_fusion_profitable(
         producer, consumer.shape, prefix, value, readers.get(buf.uid, consumer_reads), facts
@@ -882,7 +882,7 @@ def fuse_vertical_pair(
       if rewriter.ok and rewriter.replaced == consumer_reads:
         inlined_stmts = inlined_prefix + [Assign(elem, inlined_value)]
         # When the inlined producer prefix has no checks, place it right before
-        # the first consumer statement that reads ``elem`` so leading consumer
+        # the first consumer statement that reads `elem` so leading consumer
         # bounds checks stay at the top of the scatter body (and hoist cleanly in LICM).
         if not any(isinstance(t, ir.Check) for t in ir.walk_stmts(inlined_prefix)):
           insert_at = len(new_body)
@@ -931,8 +931,8 @@ def fuse_vertical_pair(
 
 
 def combine_nested_map(outer: IndexMap, defs: dict[int, Expr] | IndexFacts) -> IndexMap | None:
-  """``CombineNestedMaps`` (thesis Fig. 6.2): flatten ``IndexMap(S1, i -> IndexMap(S2, j -> body))``
-  into ``IndexMap(S1 ++ S2, (i, j) -> body)`` when ``S2`` does not depend on ``i``."""
+  """`CombineNestedMaps` (thesis Fig. 6.2): flatten `IndexMap(S1, i -> IndexMap(S2, j -> body))`
+  into `IndexMap(S1 ++ S2, (i, j) -> body)` when `S2` does not depend on `i`."""
   if outer.scope.owned:
     return None
   body = [t for t in outer.body if not (isinstance(t, ir.ReleaseScope) and t.scope is outer.scope)]
@@ -987,11 +987,11 @@ def _try_fuse_multi_consumers(
   facts: IndexFacts,
   options,
 ) -> tuple[list[ir.Stmt], int, int] | None:
-  """If ``producer`` is a cheap, pure, non-escaping single-output map read by
-  several adjacent consumers in ``rest``, fuse it into every consumer and
+  """If `producer` is a cheap, pure, non-escaping single-output map read by
+  several adjacent consumers in `rest`, fuse it into every consumer and
   eliminate its temporary buffer.
 
-  Returns ``(replacement_stmts, consumed_count, dead_buf_uid)`` or ``None``."""
+  Returns `(replacement_stmts, consumed_count, dead_buf_uid)` or `None`."""
   map_match = match_single_output_map(producer, facts, binfo.local_allocs, binfo.store_counts)
   if map_match is None:
     return None
@@ -1051,7 +1051,7 @@ def vertical_block(
   gone: set[int],
   options,
 ) -> tuple[list, bool]:
-  """Walk ``block`` flattening nested maps and fusing adjacent producer-consumer
+  """Walk `block` flattening nested maps and fusing adjacent producer-consumer
   operators (including affine transpose/slice/stencil and cheap multi-consumer fusion)."""
   changed = False
   local_facts = facts.fork()
@@ -1147,8 +1147,8 @@ def vertical_block(
     if isinstance(s, IndexMap):
       # Bounded lookahead for single-consumer producers separated from their sole
       # consumer by independent operators (e.g. matmul backward emits dX, then dW,
-      # then activation/residual consumer of dX). Sink ``s`` down to its sole consumer
-      # and fuse them when nothing in between aliases ``s``'s reads or writes.
+      # then activation/residual consumer of dX). Sink `s` down to its sole consumer
+      # and fuse them when nothing in between aliases `s`'s reads or writes.
       m_s = match_single_output_map(s, pair_facts, binfo.local_allocs, binfo.store_counts)
       if m_s is not None:
         _, s_buf, _, _, _ = m_s
@@ -1200,9 +1200,9 @@ def vertical_block(
 
 
 def _unroll_small_const_reduces(block: list, *, in_nonunit_map: bool = False) -> bool:
-  """Unroll small constant-extent ``IndexReduce`` statements (``2 <= prod(shape) <= 4``,
-  pure straight-line scalar body, no ``where``/``pre``/``empty``/``carries``) nested
-  inside a non-unit ``IndexMap`` into straight-line scalar code with constant folding."""
+  """Unroll small constant-extent `IndexReduce` statements (`2 <= prod(shape) <= 4`,
+  pure straight-line scalar body, no `where`/`pre`/`empty`/`carries`) nested
+  inside a non-unit `IndexMap` into straight-line scalar code with constant folding."""
   changed = False
   for st in block:
     child_nonunit = in_nonunit_map or (
@@ -1321,7 +1321,7 @@ def strip(e: Expr) -> Expr:
 
 class Survivors(Cloner):
   """Rewrites a consumer of a filter's output into terms of the filter's own
-  index: ``idx[k]`` is ``i``, and ``i`` is known to be in ``[0, n)``."""
+  index: `idx[k]` is `i`, and `i` is known to be in `[0, n)`."""
 
   def __init__(self, f: IndexFilter, consumer_stmts: list, k_var: Var, defs: dict[int, Expr]):
     super().__init__({v.uid: v for v in defined(consumer_stmts).values()})
@@ -1330,8 +1330,8 @@ class Survivors(Cloner):
     self.ok = True
 
   def is_survivor_index(self, e: Expr) -> bool:
-    """True if ``e`` is ``self.k`` or ``self.k * select(f.count == 1, 0, 1)``
-    (which equals ``self.k`` for every ``0 <= self.k < f.count``)."""
+    """True if `e` is `self.k` or `self.k * select(f.count == 1, 0, 1)`
+    (which equals `self.k` for every `0 <= self.k < f.count`)."""
     if e is self.k:
       return True
     r = resolved(e, self.defs)
@@ -1396,7 +1396,7 @@ class Survivors(Cloner):
     )
 
   def proven(self, c: Expr) -> bool:
-    """Is ``c`` the bounds check ``0 <= i < n`` of the filter's own index?"""
+    """Is `c` the bounds check `0 <= i < n` of the filter's own index?"""
     if not (isinstance(c, ir.Prim) and c.op == "and"):
       return False
     lo, hi = c.args
@@ -1419,9 +1419,9 @@ class Survivors(Cloner):
 
 
 class CollapseFilterChain(Cloner):
-  """After fusing ``first`` into ``second`` so ``second.out`` holds original
-  indices in ``[0, first.n)`` directly, rewrite remaining consumers so
-  ``first.out[norm(second.out[m])]`` collapses to ``second.out[m]``."""
+  """After fusing `first` into `second` so `second.out` holds original
+  indices in `[0, first.n)` directly, rewrite remaining consumers so
+  `first.out[norm(second.out[m])]` collapses to `second.out[m]`."""
 
   def __init__(self, first: IndexFilter, second: IndexFilter, rest: list, defs: dict[int, Expr]):
     super().__init__({v.uid: v for v in defined(rest).values()})
@@ -1480,7 +1480,7 @@ class CollapseFilterChain(Cloner):
     return super().expr(e)
 
   def rewrite_block(self, block: list) -> list:
-    """Rewrite ``block`` in place of the removed intermediate filter buffer."""
+    """Rewrite `block` in place of the removed intermediate filter buffer."""
     out: list = []
     for s in block:
       if isinstance(s, ir.Check) and self.is_first_count_check(s.cond):
@@ -1563,7 +1563,7 @@ class CollapseFilterChain(Cloner):
 
 
 def filter_filter(first: IndexFilter, second: IndexFilter, rest: list, readers: dict[int, int], defs: dict[int, Expr]):
-  """``Filter(q, Filter(p, X)) => Filter(p and q, X)`` with short-circuiting."""
+  """`Filter(q, Filter(p, X)) => Filter(p and q, X)` with short-circuiting."""
   if second.n is not first.count:
     return None
   # All reads of first.out and first.count in the whole function must be inside second + rest
@@ -1605,7 +1605,7 @@ def filter_filter(first: IndexFilter, second: IndexFilter, rest: list, readers: 
 
 
 def filter_signature(f: IndexFilter, defs: dict[int, Expr]):
-  """Structural alpha-invariant key for a pure ``IndexFilter`` (or ``None`` if effectful)."""
+  """Structural alpha-invariant key for a pure `IndexFilter` (or `None` if effectful)."""
   if f.scope.owned or has_effects(f.body):
     return None
   local_idx: dict[int, int] = {f.index.uid: 0}
@@ -1643,7 +1643,7 @@ def filter_signature(f: IndexFilter, defs: dict[int, Expr]):
 
 
 def _is_trivial_self_broadcast_check(s: ir.Stmt) -> bool:
-  """True for ``check ((x == x) or ...)`` left after deduplicating identical filters."""
+  """True for `check ((x == x) or ...)` left after deduplicating identical filters."""
   if not isinstance(s, ir.Check):
     return False
   c = s.cond
@@ -1655,7 +1655,7 @@ def _is_trivial_self_broadcast_check(s: ir.Stmt) -> bool:
 
 
 class _FoldIdenticalSelect(Cloner):
-  """Substitute ``subst`` in-place within the same block and fold ``select(cond, x, x) -> x``."""
+  """Substitute `subst` in-place within the same block and fold `select(cond, x, x) -> x`."""
 
   def scope(self, sc: ir.Scope) -> ir.Scope:
     return sc
@@ -1675,8 +1675,8 @@ class _FoldIdenticalSelect(Cloner):
 def dedup_filters(
   block: list, readers: dict[int, int], defs: dict[int, Expr], allocs: set[int], gone: set[int]
 ) -> tuple[list, bool]:
-  """Eliminate duplicate pure ``IndexFilter``s with identical predicates (e.g.
-  ``mask = x > 0; np.sum(x[mask] * w[mask])``) so downstream ``FilterReduce``
+  """Eliminate duplicate pure `IndexFilter`s with identical predicates (e.g.
+  `mask = x > 0; np.sum(x[mask] * w[mask])`) so downstream `FilterReduce`
   sees a single filter."""
   changed = False
   local_defs = dict(defs)
@@ -1734,8 +1734,8 @@ def filter_reduce(
   defs: dict[int, Expr],
   dead_count_reads: int = 0,
 ):
-  """Fuse an ``IndexFilter`` followed by an ``IndexReduce`` over its survivors
-  into one guarded ``IndexReduce`` with no intermediate index array."""
+  """Fuse an `IndexFilter` followed by an `IndexReduce` over its survivors
+  into one guarded `IndexReduce` with no intermediate index array."""
   if len(r.shape) != 1 or r.where is not None:
     return None
   all_seeded = all(g.init is not None for g in r.folds)
@@ -1777,8 +1777,8 @@ def filter_reduce(
 def filter_block(
   block: list, readers: dict[int, int], defs: dict[int, Expr], allocs: set[int], gone: set[int]
 ) -> tuple[list, bool]:
-  """Walk ``block`` deduplicating identical filters and collapsing
-  ``Filter->Filter`` and ``Filter->Reduce`` pairs."""
+  """Walk `block` deduplicating identical filters and collapsing
+  `Filter->Filter` and `Filter->Reduce` pairs."""
   changed = False
   local_defs = dict(defs)
   for s in block:
@@ -1971,7 +1971,7 @@ def _analyze_combiner_cached(
 
 
 def _fold_is_associative(f: ir.Fold) -> bool:
-  """Certify whether ``f`` (primitive or coupled ``Fold`` + ``Carry``) is associative."""
+  """Certify whether `f` (primitive or coupled `Fold` + `Carry`) is associative."""
   left_vars = [f.a, *(c.a for c in f.carries)]
   right_vars = [f.b, *(c.b for c in f.carries)]
   outs = [f.combined, *(c.combined for c in f.carries)]
@@ -1984,7 +1984,7 @@ def _fold_is_associative(f: ir.Fold) -> bool:
 
 
 def _fold_init_is_exact_identity(f: ir.Fold) -> bool:
-  """True if ``f`` has no carries and ``f.init`` equals its proven monoid identity."""
+  """True if `f` has no carries and `f.init` equals its proven monoid identity."""
   if f.carries or not isinstance(f.init, Const):
     return False
   id_proof = infer_fold_identity(f)
@@ -2006,10 +2006,10 @@ def simd_op(r: IndexReduce) -> str | None:
 
 
 def compatible(a: IndexReduce, b: IndexReduce, defs: dict[int, Expr] | IndexFacts) -> bool:
-  """True if two ``IndexReduce`` statements can safely share one loop.
+  """True if two `IndexReduce` statements can safely share one loop.
 
-  Allows mixing compatible associative siblings such as ``(add, max)`` or
-  ``(sum, max, min)`` while preserving parallelism and empty-input semantics.
+  Allows mixing compatible associative siblings such as `(add, max)` or
+  `(sum, max, min)` while preserving parallelism and empty-input semantics.
   """
   if len(a.shape) != len(b.shape) or a.parallel != b.parallel or a.where is not None or b.where is not None:
     return False
@@ -2037,9 +2037,9 @@ def compatible(a: IndexReduce, b: IndexReduce, defs: dict[int, Expr] | IndexFact
 
 
 def absorb(a: IndexReduce, b: IndexReduce) -> None:
-  """Move the folds of ``b`` into ``a``."""
+  """Move the folds of `b` into `a`."""
   cloner = Cloner({v.uid: v for v in defined([b]).values()})  # same names...
-  cloner.m.update({v.uid: i for v, i in zip(b.index, a.index)})  # ...but the index of ``a``
+  cloner.m.update({v.uid: i for v, i in zip(b.index, a.index)})  # ...but the index of `a`
   a.body.extend(cloner.stmt(t) for t in b.body)
   cloned_folds = [cloner.fold(f) for f in b.folds]
   a_seeded = a.folds[0].init is not None
@@ -2101,7 +2101,7 @@ def _collect_inner_reduce_keys(
   facts: IndexFacts,
   depth: int = 0,
 ) -> dict[int, object]:
-  """Build alpha-invariant keys for pure nested single-fold ``IndexReduce`` results in ``body``."""
+  """Build alpha-invariant keys for pure nested single-fold `IndexReduce` results in `body`."""
   keys: dict[int, object] = {}
   for st in body:
     if (
@@ -2135,7 +2135,7 @@ def _expr_uses_uid(e: Expr, uid: int) -> bool:
 
 
 def _match_weighted_factor(v: Expr, m_uid: int) -> tuple[Expr | None, Expr]:
-  """Split ``w * core(m)`` or ``core(m) * w`` into ``(w, core)`` where ``w`` is independent of ``m_uid``."""
+  """Split `w * core(m)` or `core(m) * w` into `(w, core)` where `w` is independent of `m_uid`."""
   if isinstance(v, ir.Prim) and v.op == "mul" and len(v.args) == 2:
     lhs, rhs = v.args
     l_uses = _expr_uses_uid(lhs, m_uid)
@@ -2148,7 +2148,7 @@ def _match_weighted_factor(v: Expr, m_uid: int) -> tuple[Expr | None, Expr]:
 
 
 def _match_power_of_ratio(expr: Expr, m_uid: int) -> tuple[Expr, float | Expr, bool] | None:
-  """Match ``(y / m) ** p`` or ``(y / m) * (y / m)`` returning ``(y, p_val_or_expr, is_even_int)``."""
+  """Match `(y / m) ** p` or `(y / m) * (y / m)` returning `(y, p_val_or_expr, is_even_int)`."""
   # Case 1: (y / m) * (y / m)
   if isinstance(expr, ir.Prim) and expr.op == "mul" and len(expr.args) == 2:
     a0, a1 = expr.args
@@ -2188,7 +2188,7 @@ def _match_power_of_ratio(expr: Expr, m_uid: int) -> tuple[Expr, float | Expr, b
 def _match_div_by_total(
   e: Expr, sum_uid: int, total_expr: Expr, facts: IndexFacts, scalar_defs: dict[int, Expr] | None = None
 ) -> bool:
-  """True if ``e`` equals ``sum_uid / cast(total_expr, t)``."""
+  """True if `e` equals `sum_uid / cast(total_expr, t)`."""
   if isinstance(e, ir.Prim) and e.op == "div" and len(e.args) == 2:
     num, den = e.args
     if isinstance(num, Var) and num.uid == sum_uid:
@@ -2212,7 +2212,7 @@ def _match_centered_sq(
   local_defs: dict[int, Expr],
   scalar_defs: dict[int, Expr] | None = None,
 ) -> Expr | None:
-  """Match ``(x - mu) * (x - mu)`` or ``pow(x - mu, 2)`` where ``mu == sum_uid / total_expr``."""
+  """Match `(x - mu) * (x - mu)` or `pow(x - mu, 2)` where `mu == sum_uid / total_expr`."""
 
   def _extract_x_minus_mu(sub_e: Expr) -> Expr | None:
     if not (isinstance(sub_e, ir.Prim) and sub_e.op == "sub" and len(sub_e.args) == 2):
@@ -2249,10 +2249,10 @@ def _pow_expr(u: Expr, p: float, t) -> Expr:
 
 
 def _is_provably_nonneg(expr: Expr, idx_slots: dict[int, int], facts: IndexFacts) -> bool:
-  """Return True iff ``expr`` is provably ``>= 0`` (or NaN) for all inputs.
+  """Return True iff `expr` is provably `>= 0` (or NaN) for all inputs.
 
-  Guards against signed two's-complement wraparound (e.g. ``int32(50000) * int32(50000)``
-  or ``abs(INT32_MIN)`` wrapping negative before widening to float).
+  Guards against signed two's-complement wraparound (e.g. `int32(50000) * int32(50000)`
+  or `abs(INT32_MIN)` wrapping negative before widening to float).
   """
   t = expr.type
   if getattr(t, "kind", None) == "u" or t is Bool:
@@ -2313,10 +2313,10 @@ def _is_weight_overflow_safe(w_expr: Expr | None, fast_math: bool) -> bool:
   """Return True iff single-pass weighted rescaled accumulation cannot spuriously
   overflow before rescaling to the global maximum.
 
-  Unweighted rescaled terms live in ``[0, 1]`` and are safe under default options.
-  Arbitrary runtime weight arrays (e.g. ``[1e308, 1e308, 1.0]``) can overflow a
+  Unweighted rescaled terms live in `[0, 1]` and are safe under default options.
+  Arbitrary runtime weight arrays (e.g. `[1e308, 1e308, 1.0]`) can overflow a
   local partial sum before rescaling by the global maximum and therefore require
-  ``fast_math=True`` (unless ``w_expr`` is a constant with ``|w| <= 1``).
+  `fast_math=True` (unless `w_expr` is a constant with `|w| <= 1`).
   """
   if w_expr is None or fast_math:
     return True
@@ -2327,7 +2327,7 @@ def _is_weight_overflow_safe(w_expr: Expr | None, fast_math: bool) -> bool:
 
 
 def _prove_neg_min_max_hom(t) -> bool:
-  """Prove ``neg`` is a homomorphism ``(min) -> (max)`` via ``infer_homomorphism_ir``."""
+  """Prove `neg` is a homomorphism `(min) -> (max)` via `infer_homomorphism_ir`."""
   ax, bx = Var("ha", t), Var("hb", t)
   ay, by = Var("hc", t), Var("hd", t)
   f_min = ir.Fold(Var("rmin", t), ax, ax, bx, [], ops.prim("min", (ax, bx), t), op="min")
@@ -2347,15 +2347,15 @@ def fuse_two_pass_monoid(
   fast_math: bool = False,
 ) -> list[ir.Stmt] | None:
   """General 2-pass-to-1-pass rescaled / semidirect monoid fusion certified via
-  :mod:`parakeet.transforms.algebraic_properties`.
+  `parakeet.transforms.algebraic_properties`.
 
   Fuses:
-  - Online LSE: ``m = max(x)`` + ``s = sum(exp(x - m))``
-  - Weighted LSE: ``m = max(x)`` + ``s = sum(w * exp(x - m))``
-  - Softmin (unweighted & weighted): ``m = min(x)`` + ``s = sum([w *] exp(m - x))``
-  - Rescaled Lp-norm: ``m = max(|x|)`` + ``s = sum([w *] (|x| / m) ** p)``
-  - 2-pass variance / centered sum-of-squares: ``s = sum(x); mu = s / N; m2 = sum((x - mu)^2)``
-    into Chan's single-pass parallel Welford monoid ``(count, mean, m2)``.
+  - Online LSE: `m = max(x)` + `s = sum(exp(x - m))`
+  - Weighted LSE: `m = max(x)` + `s = sum(w * exp(x - m))`
+  - Softmin (unweighted & weighted): `m = min(x)` + `s = sum([w *] exp(m - x))`
+  - Rescaled Lp-norm: `m = max(|x|)` + `s = sum([w *] (|x| / m) ** p)`
+  - 2-pass variance / centered sum-of-squares: `s = sum(x); mu = s / N; m2 = sum((x - mu)^2)`
+    into Chan's single-pass parallel Welford monoid `(count, mean, m2)`.
   """
   if len(a.folds) != 1 or len(b.folds) != 1:
     return None
@@ -2673,7 +2673,7 @@ def fuse_two_pass_monoid(
 
 def fuse_online_logsumexp(a: IndexReduce, b: IndexReduce, facts: IndexFacts) -> IndexReduce | None:
   """Fuse 2-pass rescaled reductions (online LSE, weighted LSE, softmin, rescaled Lp-norm)
-  into a single-pass associative monoidal :class:`IndexReduce`."""
+  into a single-pass associative monoidal `IndexReduce`."""
   res = fuse_two_pass_monoid(a, b, facts)
   if res is not None and len(res) == 1 and isinstance(res[0], IndexReduce):
     return res[0]
@@ -2681,12 +2681,12 @@ def fuse_online_logsumexp(a: IndexReduce, b: IndexReduce, facts: IndexFacts) -> 
 
 
 def contains_reduce(s: IndexMap) -> bool:
-  """True if ``s`` wraps an ``IndexReduce`` (e.g. a matmul or row-reduction)."""
+  """True if `s` wraps an `IndexReduce` (e.g. a matmul or row-reduction)."""
   return any(isinstance(t, IndexReduce) for t in ir.walk_stmts(s.body))
 
 
 def _split_single_reduce_map(s: IndexMap) -> tuple[list[ir.Stmt], IndexReduce, list[ir.Stmt]] | None:
-  """Return ``(pre, red, post)`` if ``s`` has a single top-level ``IndexReduce`` and no other nested loops."""
+  """Return `(pre, red, post)` if `s` has a single top-level `IndexReduce` and no other nested loops."""
   body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
   red_pos = [idx for idx, t in enumerate(body) if isinstance(t, IndexReduce)]
   if len(red_pos) != 1:
@@ -2703,7 +2703,7 @@ def _split_single_reduce_map(s: IndexMap) -> tuple[list[ir.Stmt], IndexReduce, l
 
 
 def _looks_like_contraction(m: IndexMap, red: IndexReduce) -> bool:
-  """True if a 2D+ ``IndexMap(IndexReduce)`` has separable row/col loads (like matmul/allpairs/einsum)."""
+  """True if a 2D+ `IndexMap(IndexReduce)` has separable row/col loads (like matmul/allpairs/einsum)."""
   if len(m.shape) < 2 or len(red.shape) != 1:
     return False
   row_uid = m.index[-2].uid
@@ -2723,9 +2723,9 @@ def _looks_like_contraction(m: IndexMap, red: IndexReduce) -> bool:
 
 
 def fuse_reduce_maps(a: IndexMap, b: IndexMap, facts: IndexFacts, allocs: set[int] | BufferInfo) -> bool:
-  """Sibling-fuse two independent non-contraction ``IndexMap(IndexReduce)`` statements
-  over the same outer and inner shapes (e.g. LayerNorm backward ``d_bias`` + ``d_gain``
-  or ``g_mean`` + ``gx_mean``)."""
+  """Sibling-fuse two independent non-contraction `IndexMap(IndexReduce)` statements
+  over the same outer and inner shapes (e.g. LayerNorm backward `d_bias` + `d_gain`
+  or `g_mean` + `gx_mean`)."""
   if a.ordered != b.ordered or a.parallel != b.parallel or not facts.same_shape(a.shape, b.shape):
     return False
   sa = _split_single_reduce_map(a)
@@ -2821,7 +2821,7 @@ def compatible_maps(
   b_acc: tuple[set[int], set[int]] | None = None,
   shape_checked: bool = False,
 ) -> bool:
-  """True if two ``IndexMap`` statements over the same shape are independent
+  """True if two `IndexMap` statements over the same shape are independent
   and safe to merge into one loop."""
   facts = defs if isinstance(defs, IndexFacts) else IndexFacts(defs)
   if not shape_checked:
@@ -2846,7 +2846,7 @@ def compatible_maps(
 
 
 def absorb_map(a: IndexMap, b: IndexMap) -> None:
-  """Merge ``b``'s body into ``a`` over ``a.index``."""
+  """Merge `b`'s body into `a` over `a.index`."""
   a_body = [t for t in a.body if not (isinstance(t, ir.ReleaseScope) and t.scope is a.scope)]
   b_body = [t for t in b.body if not (isinstance(t, ir.ReleaseScope) and t.scope is b.scope)]
   cloner = Cloner({v.uid: v for v in defined([b]).values()})
@@ -2866,10 +2866,10 @@ def fuse_write_through_map(
   shape_checked: bool = False,
   allow_reduce_a: bool = False,
 ) -> bool:
-  """Merge dependent same-shape ``IndexMap`` ``b`` into ``a`` when ``b`` reads
-  local buffers written by ``a`` at the exact same index (e.g. Adam's
-  ``mn, vn -> pn`` or saved forward activations).  Keeps ``a``'s stores
-  (write-through) while passing the computed values directly in registers to ``b``."""
+  """Merge dependent same-shape `IndexMap` `b` into `a` when `b` reads
+  local buffers written by `a` at the exact same index (e.g. Adam's
+  `mn, vn -> pn` or saved forward activations).  Keeps `a`'s stores
+  (write-through) while passing the computed values directly in registers to `b`."""
   if not shape_checked:
     if a.ordered != b.ordered or a.parallel != b.parallel or not facts.same_iteration_shape(a.shape, b.shape):
       return False
@@ -2972,7 +2972,7 @@ def _same_scatter_combiner(u1: ir.ScatterUpdate, u2: ir.ScatterUpdate) -> bool:
 
 
 def _fuse_keyed_updates(a: IndexScatter, b: IndexScatter, facts: IndexFacts, allocs) -> bool:
-  """Merge compatible same-shape ``IndexScatter`` statements, sharing common
+  """Merge compatible same-shape `IndexScatter` statements, sharing common
   prefix computations/checks and (when destination buffers overlap) sharing a
   single privatized/SMEM accumulation buffer for matching associative,
   commutative combiners."""
@@ -3070,7 +3070,7 @@ def _fuse_keyed_updates(a: IndexScatter, b: IndexScatter, facts: IndexFacts, all
 def _scatter_siblings(block, k, s, facts, allocs, out):
   """Cross only pure scalar defs, shape checks, fresh destinations, and pure
   constant-fill maps initializing those fresh destinations (e.g. identity fills
-  for ``mul``/``min``/``max`` scatter-reduces). On a shape error, reproduce
+  for `mul`/`min`/`max` scatter-reduces). On a shape error, reproduce
   earlier per-index checks before raising the later error."""
   step_facts = facts.fork()
   while k < len(block):
@@ -3138,7 +3138,7 @@ def fuse_block(
   fast_math: bool = False,
   allow_reduce_write_through: bool = False,
 ) -> list:
-  """Walk ``block`` merging adjacent compatible reductions and maps."""
+  """Walk `block` merging adjacent compatible reductions and maps."""
   facts = defs.fork() if isinstance(defs, IndexFacts) else IndexFacts(defs)
   for s in block:
     facts.record_stmt(s)
@@ -3161,7 +3161,7 @@ def fuse_block(
   walk_facts = defs.fork() if isinstance(defs, IndexFacts) else IndexFacts(defs)
   local_allocs = allocs.local_allocs if isinstance(allocs, BufferInfo) else allocs
   block_allocs = {st.var.uid for st in block if isinstance(st, ir.Alloc)}
-  # Per-block immutable statement caches (invalidated for ``s`` whenever ``s`` mutates).
+  # Per-block immutable statement caches (invalidated for `s` whenever `s` mutates).
   uses_cache: dict[int, frozenset[int]] = {}
   defs_cache: dict[int, frozenset[int]] = {}
   map_acc_cache: dict[int, tuple[set[int], set[int]]] = {}
@@ -3266,8 +3266,8 @@ def fuse_block(
     if isinstance(s, IndexScatter):
       k = _scatter_siblings(block, k, s, walk_facts, allocs, out)
     if isinstance(s, IndexReduce):
-      # ``s`` may sink past independent scalar definitions (hoisted before ``s``)
-      # and step past pure scalar post-processing of its own results (sunk after ``s``)
+      # `s` may sink past independent scalar definitions (hoisted before `s`)
+      # and step past pure scalar post-processing of its own results (sunk after `s`)
       # to fuse with an independent sibling reduction or a 2-pass rescaled/semidirect monoid.
       sunk: list = []
       sunk_defs: set[int] = {v.uid for f in s.folds for v in (f.result, *(c.result for c in f.carries))}
@@ -3621,9 +3621,9 @@ def fuse_block(
 
 
 def _flatten_contiguous_map(m: IndexMap, flat_var: Var, facts: IndexFacts) -> list[ir.Stmt] | None:
-  """If ``m`` is a pure, loop-free, check-free ``IndexMap`` whose body only uses
-  ``m.index`` through its row-major flat offset, return its body rewritten in
-  terms of 1-D ``flat_var`` (zero integer divisions/modulos)."""
+  """If `m` is a pure, loop-free, check-free `IndexMap` whose body only uses
+  `m.index` through its row-major flat offset, return its body rewritten in
+  terms of 1-D `flat_var` (zero integer divisions/modulos)."""
   if m.ordered or not m.parallel or m.scope.owned or not m.shape:
     return None
   body = [t for t in m.body if not (isinstance(t, ir.ReleaseScope) and t.scope is m.scope)]
@@ -3647,8 +3647,8 @@ def _flatten_contiguous_map(m: IndexMap, flat_var: Var, facts: IndexFacts) -> li
       cl.var(v)
     return [cl.stmt(t) for t in body]
 
-  # ND contiguous map: match ``base_offset + row_major(m.index, m.shape)`` and rewrite
-  # to ``base_offset + flat_var`` (handling array view offsets like ``params_off + i * N + j``).
+  # ND contiguous map: match `base_offset + row_major(m.index, m.shape)` and rewrite
+  # to `base_offset + flat_var` (handling array view offsets like `params_off + i * N + j`).
   rm: Expr = m.index[0]
   for iv, d in zip(m.index[1:], m.shape[1:]):
     rm = ops.iadd(ops.imul(rm, d), iv)
@@ -3732,8 +3732,8 @@ def _shape_equality(check):
 
 
 def _batch_maps_block(block: list, facts: IndexFacts, binfo: BufferInfo, max_maps: int = 8, max_bufs: int = 64) -> list:
-  """Horizontally batch independent pure contiguous GPU ``IndexMap``s of
-  arbitrary shapes into one flat disjoint-union ``IndexMap`` using a balanced
+  """Horizontally batch independent pure contiguous GPU `IndexMap`s of
+  arbitrary shapes into one flat disjoint-union `IndexMap` using a balanced
   binary dispatch tree on the flat thread index."""
   local_facts = facts.fork()
   for s in block:
@@ -3951,9 +3951,9 @@ def _cpu_row_pipeline_locality_ok(outer_shape: tuple[Expr, ...], k_shape: tuple[
 def _match_row_pipeline(
   s: IndexMap, facts: IndexFacts, *, allow_serial: bool = False, allow_leading_map: bool = False
 ) -> tuple[tuple[Expr, ...], bool] | None:
-  """If ``s`` is a non-contraction ``IndexMap(S)`` with 1+ sequential associative
-  ``IndexReduce(K_shape)`` stages (1D or multi-axis, primitive or coupled ``Fold``+``Carry``)
-  and an optional trailing ``IndexMap(K_shape)`` epilogue, return ``(K_shape, has_epilogue)``."""
+  """If `s` is a non-contraction `IndexMap(S)` with 1+ sequential associative
+  `IndexReduce(K_shape)` stages (1D or multi-axis, primitive or coupled `Fold`+`Carry`)
+  and an optional trailing `IndexMap(K_shape)` epilogue, return `(K_shape, has_epilogue)`."""
   if not isinstance(s, IndexMap) or (not allow_serial and not s.parallel) or s.ordered or s.scope.owned:
     return None
   if getattr(s, "monoidal", None) is not None:
@@ -4040,8 +4040,8 @@ def _match_row_pipeline(
 def _row_leading_map_bufs(
   s: IndexMap, k_shape: tuple[Expr, ...], facts: IndexFacts, local_allocs: set[int]
 ) -> dict[int, Var]:
-  """Return ``{buf.uid: buf}`` for local buffers written row-locally by leading
-  ``IndexMap(k_shape)`` prologues before the first ``IndexReduce`` in ``s.body``."""
+  """Return `{buf.uid: buf}` for local buffers written row-locally by leading
+  `IndexMap(k_shape)` prologues before the first `IndexReduce` in `s.body`."""
   body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
   leading: dict[int, Var] = {}
   other_writes: set[int] = set()
@@ -4070,7 +4070,7 @@ def _row_leading_map_bufs(
 
 
 def _row_local_stores(s: IndexMap, facts: IndexFacts, local_allocs: set[int]) -> dict[int, ir.Store] | None:
-  """Return ``{buf.uid: store_stmt}`` for every top-level row-major local store in ``s.body``."""
+  """Return `{buf.uid: store_stmt}` for every top-level row-major local store in `s.body`."""
   if not s.index:
     return None
   body = [t for t in s.body if not (isinstance(t, ir.ReleaseScope) and t.scope is s.scope)]
@@ -4103,9 +4103,9 @@ def _rewrite_row_loads_in_stmts(
   *,
   overwritten_uids: set[int] = frozenset(),
 ) -> tuple[list[ir.Stmt], dict[int, Var], dict[int, int]] | None:
-  """Replace every ``Load(buf, expected_idx)`` for ``buf`` in ``shared_stores``
-  with a fresh scalar ``Var``.  Returns ``(new_stmts, scalar_vars, replaced_counts)``
-  or ``None`` if any shared buffer is loaded at a non-matching index."""
+  """Replace every `Load(buf, expected_idx)` for `buf` in `shared_stores`
+  with a fresh scalar `Var`.  Returns `(new_stmts, scalar_vars, replaced_counts)`
+  or `None` if any shared buffer is loaded at a non-matching index."""
   cur = stmts
   repl_vars: dict[int, Var] = {}
   repl_counts: dict[int, int] = {}
@@ -4136,9 +4136,9 @@ def _rewrite_row_loads_in_stmts(
 
 
 def _unroll_unit_reduces(block: list, *, in_nonunit_map: bool = False) -> bool:
-  """Unroll trivial single-element ``IndexReduce`` statements (every dim == 1,
-  no ``where``/``pre``/``empty``/``carries``) nested inside a non-unit
-  ``IndexMap`` into plain scalar assignments so keepdims-1 adjoint reductions
+  """Unroll trivial single-element `IndexReduce` statements (every dim == 1,
+  no `where`/`pre`/`empty`/`carries`) nested inside a non-unit
+  `IndexMap` into plain scalar assignments so keepdims-1 adjoint reductions
   never block row-pipeline fusion, without demoting standalone/unit GPU maps
   to the host."""
   changed = False
@@ -4197,8 +4197,8 @@ def _commit_row_stores(
   gone: set[int],
   overwritten_uids: set[int] = frozenset(),
 ) -> list[ir.Stmt]:
-  """Rewrite each shared ``Store(buf, idx, val)`` in ``body`` into
-  ``Assign(v, val)`` plus a write-through ``Store`` only if external readers remain
+  """Rewrite each shared `Store(buf, idx, val)` in `body` into
+  `Assign(v, val)` plus a write-through `Store` only if external readers remain
   and the buffer is not unconditionally overwritten by the fused consumer."""
   out: list[ir.Stmt] = []
   for t in body:
@@ -4225,12 +4225,12 @@ def _match_epilogue_row_pipeline(
   facts: IndexFacts,
   binfo: BufferInfo,
 ) -> tuple[tuple[Expr, ...], Expr | None, list[ir.Stmt], list[ir.Stmt], Var, tuple[Var, ...], Expr, IndexMap] | None:
-  """Match a row-pipeline ``IndexMap(S)`` (optionally wrapped in ``If(K > 0)``)
-  whose trailing epilogue ``IndexMap(K)`` writes a single local non-escaping
-  row-major buffer ``tmp_buf`` of shape ``(*S, *K)`` (e.g. softmax's
-  ``e = exp(x - max(x))``).
+  """Match a row-pipeline `IndexMap(S)` (optionally wrapped in `If(K > 0)`)
+  whose trailing epilogue `IndexMap(K)` writes a single local non-escaping
+  row-major buffer `tmp_buf` of shape `(*S, *K)` (e.g. softmax's
+  `e = exp(x - max(x))`).
 
-  Returns ``(k_shape, guard_cond, stage_stmts, ep_pre, tmp_buf, ep_index, ep_val, ep_map)``."""
+  Returns `(k_shape, guard_cond, stage_stmts, ep_pre, tmp_buf, ep_index, ep_val, ep_map)`."""
   if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
     return None
   if getattr(s, "monoidal", None) is not None or not s.index:
@@ -4324,9 +4324,9 @@ def _all_inner_loads_match(
   target_buf: Var,
   facts: IndexFacts,
 ) -> bool:
-  """Return True if every ``Load(target_buf, idx)`` in ``stmts`` lives inside an
-  ``IndexReduce(k_shape)`` or ``IndexMap(k_shape)`` at exact row-major
-  ``(*outer_index, *inner_index)``."""
+  """Return True if every `Load(target_buf, idx)` in `stmts` lives inside an
+  `IndexReduce(k_shape)` or `IndexMap(k_shape)` at exact row-major
+  `(*outer_index, *inner_index)`."""
   for t in stmts:
     if isinstance(t, (IndexReduce, IndexMap)):
       if not facts.same_shape(t.shape, k_shape):
@@ -4367,9 +4367,9 @@ def _inline_epilogue_into_row_pipeline(
   ep_val: Expr,
   facts: IndexFacts,
 ) -> list[ir.Stmt] | None:
-  """Replace every ``Load(tmp_buf, row_major(*outer_index, *inner_index))``
-  inside each ``IndexReduce(k_shape)`` and trailing ``IndexMap(k_shape)`` of
-  ``nxt_stmts`` with the cloned epilogue computation ``ep_pre + [Assign(v, ep_val)]``."""
+  """Replace every `Load(tmp_buf, row_major(*outer_index, *inner_index))`
+  inside each `IndexReduce(k_shape)` and trailing `IndexMap(k_shape)` of
+  `nxt_stmts` with the cloned epilogue computation `ep_pre + [Assign(v, ep_val)]`."""
   out: list[ir.Stmt] = []
   for t in nxt_stmts:
     n_reads = count_reads_in([t], tmp_buf)
@@ -4414,7 +4414,7 @@ def _row_pipeline_block(
   block: list, binfo: BufferInfo, facts: IndexFacts, gone: set[int], *, is_gpu: bool = False
 ) -> tuple[list, bool]:
   """Fuse sequential row reductions + trailing row epilogues + single-consumer
-  row prologues into single multi-stage row-pipeline ``IndexMap``s."""
+  row prologues into single multi-stage row-pipeline `IndexMap`s."""
   changed = False
   local_facts = facts.fork()
   for s in block:
@@ -5014,13 +5014,13 @@ def _try_fuse_small_axis_reduction_pair(
   owner: ir.Scope,
   hoist: list[ir.Stmt] = (),
 ) -> tuple[IndexMap, int] | None:
-  """Fuse ``prod: IndexMap(*outer, N)`` writing ``pbuf`` into ``cons: IndexMap(*outer, D)``
-  containing ``IndexReduce(N)`` when ``D`` is a small static constant (``1 <= D <= 8``) and
-  every load of ``pbuf`` in ``cons`` is ``d``-invariant (at ``(*outer, j)``).
+  """Fuse `prod: IndexMap(*outer, N)` writing `pbuf` into `cons: IndexMap(*outer, D)`
+  containing `IndexReduce(N)` when `D` is a small static constant (`1 <= D <= 8`) and
+  every load of `pbuf` in `cons` is `d`-invariant (at `(*outer, j)`).
 
-  Scalarizing ``d in 0..D-1`` into ``D`` parallel folds inside one ``IndexReduce(N)`` evaluates
-  ``prod`` exactly once per ``(*outer, j)`` with zero redundant FLOPs and eliminates the
-  ``O(*outer * N)`` intermediate buffer ``pbuf`` (e.g. N-body ``nbody_numpy`` & ``nbody_comp``)."""
+  Scalarizing `d in 0..D-1` into `D` parallel folds inside one `IndexReduce(N)` evaluates
+  `prod` exactly once per `(*outer, j)` with zero redundant FLOPs and eliminates the
+  `O(*outer * N)` intermediate buffer `pbuf` (e.g. N-body `nbody_numpy` & `nbody_comp`)."""
   if prod.ordered or prod.scope.owned or len(prod.shape) < 2:
     return None
   if cons.ordered or cons.scope.owned or len(cons.shape) != len(prod.shape):
@@ -5404,7 +5404,7 @@ def _small_axis_reduce_block(
 def fuse_row_pipelines(fn: ir.Function, options, ctx=None) -> None:
   """Fuse sequential 1-D row reductions and their trailing row epilogues /
   leading row prologues (LayerNorm fwd/bwd, RMSNorm, Softmax) into single
-  multi-stage row-pipeline ``IndexMap``s.  Runs after ``monoidal tiling`` so
+  multi-stage row-pipeline `IndexMap`s.  Runs after `monoidal tiling` so
   FlashAttention and fused Cross-Entropy are matched first."""
   from .analysis_context import snapshot_block
 

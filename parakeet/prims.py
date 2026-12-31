@@ -1,6 +1,6 @@
 """Typing and lowering rules for scalar (element-wise) operations.
 
-Each :class:`UFunc` knows the NumPy ufunc that defines its typing (so result
+Each `UFunc` knows the NumPy ufunc that defines its typing (so result
 dtypes match NumPy exactly) and how to lower itself to IR primitives.
 """
 
@@ -480,7 +480,7 @@ _RANK = {"b": 0, "i": 1, "u": 1, "f": 2}
 def resolve_weak(uf: UFunc, types: tuple[ScalarType, ...]):
   """Python semantics for operations whose operands are all Python scalars.
 
-  Returns ``(input_types, output_type)`` or ``None`` to defer to NumPy.
+  Returns `(input_types, output_type)` or `None` to defer to NumPy.
   """
   top = max(_RANK[t.kind] for t in types)
   kind = uf.kind
@@ -516,9 +516,9 @@ def resolve_weak(uf: UFunc, types: tuple[ScalarType, ...]):
 
 
 def resolve(uf: UFunc, types: tuple[ScalarType, ...], python: bool):
-  """Pick input/output types for ``uf`` applied to operands of ``types``.
+  """Pick input/output types for `uf` applied to operands of `types`.
 
-  ``python`` selects Python-operator semantics when every operand is a weak
+  `python` selects Python-operator semantics when every operand is a weak
   (Python) scalar; otherwise NumPy's own type resolution decides.
   """
   if python and all(t.weak for t in types):
@@ -598,12 +598,12 @@ clz = UFUNCS["clz"]
 ctz = UFUNCS["ctz"]
 """Count trailing zero bits in each unsigned integer element."""
 rotl = UFUNCS["rotl"]
-"""Bitwise rotate-left ``rotl(x, k)`` on unsigned integer elements."""
+"""Bitwise rotate-left `rotl(x, k)` on unsigned integer elements."""
 rotr = UFUNCS["rotr"]
-"""Bitwise rotate-right ``rotr(x, k)`` on unsigned integer elements."""
+"""Bitwise rotate-right `rotr(x, k)` on unsigned integer elements."""
 bswap = UFUNCS["bswap"]
 """Reverse byte order (endian swap) of each integer element."""
 bf16_to_f32 = UFUNCS["bf16_to_f32"]
-"""Widen raw ``uint16`` bfloat16 bit patterns to IEEE ``float32``."""
+"""Widen raw `uint16` bfloat16 bit patterns to IEEE `float32`."""
 f32_to_bf16 = UFUNCS["f32_to_bf16"]
-"""Round ``float32`` values to raw ``uint16`` bfloat16 bit patterns (round-to-nearest-even)."""
+"""Round `float32` values to raw `uint16` bfloat16 bit patterns (round-to-nearest-even)."""

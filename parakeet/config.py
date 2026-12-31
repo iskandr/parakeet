@@ -1,8 +1,8 @@
 """Global configuration.
 
-Change settings by assigning attributes of ``parakeet.config``, temporarily
-with ``with parakeet.options(backend="c"): ...``, per function with
-``@jit(backend=..., bounds_check=...)`` or through ``PARAKEET_*`` environment
+Change settings by assigning attributes of `parakeet.config`, temporarily
+with `with parakeet.options(backend="c"): ...`, per function with
+`@jit(backend=..., bounds_check=...)` or through `PARAKEET_*` environment
 variables (read once at import).
 """
 
@@ -45,7 +45,7 @@ _SIZE_SUFFIXES = (
 
 
 def parse_memory_budget(val: str | int | None) -> str | int:
-  """Parse ``config.memory_budget`` into ``"auto"``, ``0`` (off), or positive bytes."""
+  """Parse `config.memory_budget` into `"auto"`, `0` (off), or positive bytes."""
   if val is None or val is False:
     return 0
   if isinstance(val, int) and not isinstance(val, bool):
@@ -70,7 +70,7 @@ def parse_memory_budget(val: str | int | None) -> str | int:
 
 
 def parse_cache_max_bytes(val: str | int | None) -> int:
-  """Parse ``config.cache_max_bytes`` into ``0`` (eviction disabled) or positive bytes."""
+  """Parse `config.cache_max_bytes` into `0` (eviction disabled) or positive bytes."""
   if val is None or val is False:
     return 0
   if isinstance(val, int) and not isinstance(val, bool):
@@ -154,20 +154,20 @@ class Config:
   #: Bytes of operand data one tile may span (default: half of a core's L2 cache).
   tile_bytes: int = field(default_factory=lambda: _env_int("PARAKEET_TILE_BYTES", 0) or default_tile_bytes())
   #: Automatic or explicit device memory budget for out-of-core chunked streaming.
-  #: ``"auto"`` (default) pairs cached footprint estimation with a live CUDA
-  #: ``cuMemGetInfo`` free-VRAM check, keeping CUDA Graphs and cached arenas hot
+  #: `"auto"` (default) pairs cached footprint estimation with a live CUDA
+  #: `cuMemGetInfo` free-VRAM check, keeping CUDA Graphs and cached arenas hot
   #: when workloads fit and automatically streaming oversized operations in chunks.
-  #: Pass ``"off"`` / ``0`` to disable, or an integer / size string (e.g. ``"4GiB"``).
+  #: Pass `"off"` / `0` to disable, or an integer / size string (e.g. `"4GiB"`).
   memory_budget: str | int = field(
     default_factory=lambda: parse_memory_budget(os.environ.get("PARAKEET_MEMORY_BUDGET", "auto"))
   )
   #: Legacy explicit device/working-set memory budget in bytes (0 = defer to
-  #: ``memory_budget``). When positive, overrides ``memory_budget`` on any backend.
+  #: `memory_budget`). When positive, overrides `memory_budget` on any backend.
   vram_budget_bytes: int = field(default_factory=lambda: _env_int("PARAKEET_VRAM_BUDGET_BYTES", 0))
   #: Overlap H2D / Compute / D2H transfers using 2 non-blocking CUDA streams
   #: during out-of-core chunked streaming when supported by the native driver.
   cuda_overlap: bool = field(default_factory=lambda: _env_bool("PARAKEET_CUDA_OVERLAP", True))
-  #: Names of middle-end passes to leave out (see ``parakeet.transforms.pipeline.names()``).
+  #: Names of middle-end passes to leave out (see `parakeet.transforms.pipeline.names()`).
   skip_transforms: tuple = field(
     default_factory=lambda: tuple(
       s.strip() for s in os.environ.get("PARAKEET_SKIP_TRANSFORMS", "").split(",") if s.strip()

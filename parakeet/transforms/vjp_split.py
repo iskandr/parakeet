@@ -1,20 +1,20 @@
 """Split a reverse-mode VJP into residual-saving forward and backward specializations.
 
-PyTorch's ``torch.autograd.Function`` invokes ``forward`` and ``backward`` as two
+PyTorch's `torch.autograd.Function` invokes `forward` and `backward` as two
 separate calls. Rather than recomputing the entire forward pass inside
-``backward``, this module differentiates via 5-op SSA AD
-(:func:`~parakeet.ssa.autodiff.ssa_vjp` with ``rematerialize=True`` so ``O(N^2)``
-intermediates like attention scores/probabilities and ``O(BT*V)`` logits are
+`backward`, this module differentiates via 5-op SSA AD
+(`ssa_vjp` with `rematerialize=True` so `O(N^2)`
+intermediates like attention scores/probabilities and `O(BT*V)` logits are
 rematerialized instead of saved), then partitions the bufferized IR into:
 
-* ``fwd_spec``: executes forward once (with Law 1 FlashAttention / CCE fusion)
-  and returns ``(outputs, *saved_bufs, *saved_scalars)``;
-* ``bwd_spec``: takes ``(*primals, *saved_bufs, *saved_scalars, *cotangents)``
+* `fwd_spec`: executes forward once (with Law 1 FlashAttention / CCE fusion)
+  and returns `(outputs, *saved_bufs, *saved_scalars)`;
+* `bwd_spec`: takes `(*primals, *saved_bufs, *saved_scalars, *cotangents)`
   and executes only the backward kernels.
 
 If any invariant cannot be proven statically (e.g. a live buffer allocated
-inside dynamic control flow), :func:`compile_split_vjp` returns ``None`` and
-``torch_op`` falls back cleanly to the joint staged VJP.
+inside dynamic control flow), `compile_split_vjp` returns `None` and
+`torch_op` falls back cleanly to the joint staged VJP.
 """
 
 from __future__ import annotations
@@ -364,7 +364,7 @@ def _elaborate_split(
   options: Options,
   static: frozenset[int],
 ):
-  """Elaborate ``primal`` with a tape and partition into ``(fwd_elab, bwd_elab, meta)``."""
+  """Elaborate `primal` with a tape and partition into `(fwd_elab, bwd_elab, meta)`."""
   leaf_shapes = (
     {
       i: (lv._host.shape if isinstance(lv, _api.DeviceArray) else lv.shape)
@@ -693,8 +693,8 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
     stmts: list[Stmt],
     alias_allocs: dict[int, Alloc],
   ) -> list[tuple[list[Stmt], int, Expr]] | None:
-    """Return defining (block, assign_idx, count_expr) sites if ``target_uid`` is definitely
-    assigned owned, non-released, read-only Alloc buffers along all paths through ``stmts``."""
+    """Return defining (block, assign_idx, count_expr) sites if `target_uid` is definitely
+    assigned owned, non-released, read-only Alloc buffers along all paths through `stmts`."""
     cur_sites: list[tuple[list[Stmt], int, Expr]] | None = None
     local_aliases = dict(alias_allocs)
     for idx_s, st in enumerate(stmts):
@@ -921,9 +921,9 @@ def compile_split_vjp(
   arrays: tuple,
   backend_name: str,
 ) -> tuple[SplitVJP, list] | None:
-  """Compile a residual-saving ``(fwd_spec, bwd_spec)`` pair for ``forward_jit(*arrays)``.
+  """Compile a residual-saving `(fwd_spec, bwd_spec)` pair for `forward_jit(*arrays)`.
 
-  Returns ``(SplitVJP, passed_leaves)`` on success, or ``None`` if the function
+  Returns `(SplitVJP, passed_leaves)` on success, or `None` if the function
   uses constructs requiring fallback to the joint VJP.
   """
   primal = forward_jit.fn

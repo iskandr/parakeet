@@ -1,4 +1,4 @@
-"""Single pre-emission ``O(nodes)`` static verifier for typed GPU :mod:`kernel_ir` (#761).
+"""Single pre-emission `O(nodes)` static verifier for typed GPU `kernel_ir` (#761).
 
 Runs before printing any CUDA C++, Direct PTX, or Metal source text, catching
 ABI/launch mismatches, hardware capacity overflows, TMEM lifecycle leaks,
@@ -87,7 +87,7 @@ MAX_REGS_PER_THREAD_CUDA = 255
 
 @dataclass(frozen=True)
 class KernelVerifyError:
-  """One structured static verification failure on a :class:`KernelFn`."""
+  """One structured static verification failure on a `KernelFn`."""
 
   code: str
   message: str
@@ -99,7 +99,7 @@ class KernelVerifyError:
 
 
 class KernelVerificationError(ValueError):
-  """Raised when :func:`verify_kernel_ir` finds one or more static violations."""
+  """Raised when `verify_kernel_ir` finds one or more static violations."""
 
   def __init__(self, errors: Sequence[KernelVerifyError]) -> None:
     self.errors = tuple(errors)
@@ -129,10 +129,10 @@ def _check_tmem_paths(
   tmem_max_cols: int,
   tmem_min_alloc: int,
 ) -> tuple[dict[str, tuple[int, int, int]], bool]:
-  """Walk ``stmts`` tracking live TMEM allocations ``name -> (total_cols, cta_group, acc_stages)``.
+  """Walk `stmts` tracking live TMEM allocations `name -> (total_cols, cta_group, acc_stages)`.
 
-  Returns ``(exit_live_map, always_returns)``. Reports leaks across early
-  ``ReturnGuard`` or end-of-kernel paths, double frees, out-of-bounds slices,
+  Returns `(exit_live_map, always_returns)`. Reports leaks across early
+  `ReturnGuard` or end-of-kernel paths, double frees, out-of-bounds slices,
   capacity overflow, and granularity violations.
   """
   cur = dict(live)
@@ -312,17 +312,17 @@ def _check_tmem_paths(
 
 
 def _parse_const_int_expr(expr: int | str | ir.Expr | None) -> int | None:
-  """Return exact integer value when ``expr`` is a constant C/IR expression, else ``None``."""
+  """Return exact integer value when `expr` is a constant C/IR expression, else `None`."""
   return eval_const_int(expr)
 
 
 def _const_truthiness(expr: int | str | ir.Expr | None) -> bool | None:
-  """Return ``True``/``False`` when ``expr`` is statically constant boolean under C precedence, else ``None``."""
+  """Return `True`/`False` when `expr` is statically constant boolean under C precedence, else `None`."""
   return eval_const_truthiness(expr)
 
 
 def _for_loop_trip_bounds(st: ForLoop) -> tuple[int, int | None]:
-  """Return ``(min_trips, max_trips)`` for a :class:`ForLoop` using shared counted-loop semantics."""
+  """Return `(min_trips, max_trips)` for a `ForLoop` using shared counted-loop semantics."""
   plan = analyze_for_loop(st)
   return (plan.min_trips, plan.max_trips)
 
@@ -440,7 +440,7 @@ def _check_cp_async_dominance(
   fn: KernelFn,
   errors: list[KernelVerifyError],
 ) -> int:
-  """Verify every :class:`CpAsyncCommit` is dominated by at least one guaranteed :class:`CpAsyncCopy`."""
+  """Verify every `CpAsyncCommit` is dominated by at least one guaranteed `CpAsyncCopy`."""
   pending = pending_copies
   for st in stmts:
     if isinstance(st, CpAsyncCopy):
@@ -813,7 +813,7 @@ def _min_progress_margin(
   w_offset: int,
   max_ctas: int,
 ) -> int:
-  """Return ``min_{1 <= N <= max_ctas} (N * (s_n * N + s_c) - (w_coeff * N + w_offset))``."""
+  """Return `min_{1 <= N <= max_ctas} (N * (s_n * N + s_c) - (w_coeff * N + w_offset))`."""
 
   def _margin(n: int) -> int:
     return n * (s_n * n + s_c) - (w_coeff * n + w_offset)
@@ -838,7 +838,7 @@ def _check_task_tape(
   cta_vars: frozenset[str],
   cta_clamp_bound: int | None,
 ) -> None:
-  """Verify acyclic ``Signal -> Wait`` dependencies, typed uint32 progress, and scope/order compatibility."""
+  """Verify acyclic `Signal -> Wait` dependencies, typed uint32 progress, and scope/order compatibility."""
   if not tape.tasks:
     _err(errors, fn, "empty_task_tape", "MegakernelTaskTape has no tasks")
     return
@@ -1146,7 +1146,7 @@ def _check_task_tape(
 
 
 def check_kernel_ir(fn: KernelFn) -> list[KernelVerifyError]:
-  """Run all static ``O(nodes)`` checks on ``fn`` and return all discovered violations."""
+  """Run all static `O(nodes)` checks on `fn` and return all discovered violations."""
   errors: list[KernelVerifyError] = []
   lc = fn.launch_contract
   target = fn.target
@@ -1936,9 +1936,9 @@ def check_kernel_ir(fn: KernelFn) -> list[KernelVerifyError]:
 
 
 def verify_kernel_ir(fn: KernelFn, *, raise_on_error: bool = True) -> list[KernelVerifyError]:
-  """Verify ``fn`` in ``O(nodes)`` before code emission.
+  """Verify `fn` in `O(nodes)` before code emission.
 
-  Raises :class:`KernelVerificationError` when ``raise_on_error=True`` and any
+  Raises `KernelVerificationError` when `raise_on_error=True` and any
   invariant is violated; otherwise returns the error list.
   """
   errs = check_kernel_ir(fn)

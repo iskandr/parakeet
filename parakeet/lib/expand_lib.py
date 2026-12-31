@@ -1,4 +1,4 @@
-"""1-to-K ragged compaction (``flatmap`` / :class:`~parakeet.syntax.ir.IndexExpand`) and ``filter_pairs``."""
+"""1-to-K ragged compaction (`flatmap` / `IndexExpand`) and `filter_pairs`."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ def _check_pure(el, stmts: list, what: str) -> None:
 
 
 def _flatten_scalars(el, v, what: str) -> tuple[list[Expr], object]:
-  """Flatten a scalar, tuple, or frozen Record/NamedTuple of scalars into ``(leaves, rebuild)``."""
+  """Flatten a scalar, tuple, or frozen Record/NamedTuple of scalars into `(leaves, rebuild)`."""
   if isinstance(v, Expr):
     return [v], lambda xs: xs[0]
   if isinstance(v, ArrayVal) and v.rank == 0:
@@ -74,12 +74,12 @@ def _source_domain(el, v, what: str):
 
 @libfunction("flatmap")
 def flatmap(el, count_fn, emit_fn, *xs):
-  """Two-pass 1-to-K ragged expansion returning ``RaggedArray(values, offsets)``.
+  """Two-pass 1-to-K ragged expansion returning `RaggedArray(values, offsets)`.
 
-  For each index ``i`` in ``0 .. len(xs[0])``:
-  - ``count_fn(x0[i], ...)`` returns ``c_i >= 0`` (how many items ``i`` emits),
-  - ``emit_fn(x0[i], ..., k)`` returns the ``k``-th emitted scalar or SoA record
-    for ``k in 0 .. c_i``.
+  For each index `i` in `0 .. len(xs[0])`:
+  - `count_fn(x0[i], ...)` returns `c_i >= 0` (how many items `i` emits),
+  - `emit_fn(x0[i], ..., k)` returns the `k`-th emitted scalar or SoA record
+    for `k in 0 .. c_i`.
   """
   if not xs:
     raise el.error(TypeInferenceError, "flatmap() requires at least one sequence argument")
@@ -193,12 +193,12 @@ def _take_leading_ir(el, v, indices: ArrayVal):
 
 
 def ragged_take(el, r: RaggedArray, indices: ArrayVal) -> RaggedArray:
-  """Gather segments ``[r[indices[0]], r[indices[1]], ...]`` into a new
-  :class:`RaggedArray` via a two-pass parallel :class:`IndexExpand`.
+  """Gather segments `[r[indices[0]], r[indices[1]], ...]` into a new
+  `RaggedArray` via a two-pass parallel `IndexExpand`.
 
   Supports flat 1-D values (single-pass direct value gather) as well as nested
-  :class:`RaggedArray`s of arbitrary depth, multi-dimensional arrays,
-  :class:`~parakeet.MaskedArray`s, :class:`~parakeet.EncodedArray`s, and frozen records."""
+  `RaggedArray`s of arbitrary depth, multi-dimensional arrays,
+  `MaskedArray`s, `EncodedArray`s, and frozen records."""
   flat_1d = isinstance(r.values, ArrayVal) and r.values.rank == 1
   offsets = r.offsets
   if el.options.bounds_check:
@@ -293,13 +293,13 @@ def ragged_take(el, r: RaggedArray, indices: ArrayVal) -> RaggedArray:
 
 @libfunction("filter_pairs")
 def filter_pairs(el, pred_fn, x, y, value_fn=None):
-  """Sparse pairwise neighbor expansion with zero ``O(N * M)`` materialization.
+  """Sparse pairwise neighbor expansion with zero `O(N * M)` materialization.
 
-  For each ``i in range(len(x))``, finds all ``j in range(len(y))`` where
-  ``pred_fn(x[i], y[j])`` holds.
-  - When ``value_fn is None``, returns ``RaggedArray(dst_indices, offsets)``.
-  - When ``value_fn`` is provided, returns ``RaggedArray((dst_indices, values), offsets)``
-    where ``values[e] = value_fn(x[i], y[j])`` (differentiable w.r.t. ``x`` and ``y``!).
+  For each `i in range(len(x))`, finds all `j in range(len(y))` where
+  `pred_fn(x[i], y[j])` holds.
+  - When `value_fn is None`, returns `RaggedArray(dst_indices, offsets)`.
+  - When `value_fn` is provided, returns `RaggedArray((dst_indices, values), offsets)`
+    where `values[e] = value_fn(x[i], y[j])` (differentiable w.r.t. `x` and `y`!).
   """
   nx, get_x = _source_domain(el, x, "filter_pairs")
   ny, get_y = _source_domain(el, y, "filter_pairs")

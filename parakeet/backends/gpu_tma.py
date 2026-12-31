@@ -2,27 +2,27 @@
 producer/consumer/epilogue GPU code generation.
 
 Provides architecture-parameterized abstractions derived strictly from
-:class:`~parakeet.target.TargetProfile` capabilities (never hardcoded to a
+`TargetProfile` capabilities (never hardcoded to a
 closed list of operators or payloads):
 
-* :class:`TensorMapCache` & :class:`TensorMapDescriptor`: host-side bounded LRU
-  cache for 128-byte aligned ``CUtensorMap`` descriptors with strict TMA
-  alignment and swizzle validation (returning ``None`` cleanly for non-TMA
+* `TensorMapCache` & `TensorMapDescriptor`: host-side bounded LRU
+  cache for 128-byte aligned `CUtensorMap` descriptors with strict TMA
+  alignment and swizzle validation (returning `None` cleanly for non-TMA
   inputs so dispatch falls back to uniform cooperative loads).
-* :class:`WarpRolePlan` & :func:`choose_warp_role_plan`: splits CTA warps into
+* `WarpRolePlan` & `choose_warp_role_plan`: splits CTA warps into
   epilogue, TMA producer, compute/MMA, and scheduler roles with warpgroup
-  register reallocation budgets (``setmaxnreg.dec`` / ``setmaxnreg.inc``) for
+  register reallocation budgets (`setmaxnreg.dec` / `setmaxnreg.inc`) for
   SM90 Hopper and TMEM-backed SM100 Blackwell architectures.
-* :class:`ClusterPlan` & :func:`choose_cluster_plan`: derives ``(cluster_m,
-  cluster_n)`` cluster geometry, CTA multicast masks, and expected TMA
-  transaction byte counts from ``TargetProfile.max_cluster_size`` and
-  ``TargetProfile.has_dsmem``.
-* :func:`stage_supports_tma`: general IR eligibility predicate rejecting
+* `ClusterPlan` & `choose_cluster_plan`: derives `(cluster_m,
+  cluster_n)` cluster geometry, CTA multicast masks, and expected TMA
+  transaction byte counts from `TargetProfile.max_cluster_size` and
+  `TargetProfile.has_dsmem`.
+* `stage_supports_tma`: general IR eligibility predicate rejecting
   arbitrary fused prologues while accepting arbitrary downstream payloads
   (custom semirings, fused epilogues, FlashAttention KV streaming).
-* :func:`emit_warp_specialized_tma_pipeline`: composable circular ``mbarrier``
-  producer/consumer/epilogue emitter shared by both ``SharedTilePlan`` and
-  ``MonoidalTilePlan``.
+* `emit_warp_specialized_tma_pipeline`: composable circular `mbarrier`
+  producer/consumer/epilogue emitter shared by both `SharedTilePlan` and
+  `MonoidalTilePlan`.
 """
 
 from __future__ import annotations
@@ -133,9 +133,9 @@ def _normalize_dtype_name(elem_dtype: str | ScalarType) -> str:
 
 
 def tma_swizzle_for_bytes(box_width_bytes: int) -> str | None:
-  """Select the widest bank-conflict-free TMA swizzle mode matching ``box_width_bytes``.
+  """Select the widest bank-conflict-free TMA swizzle mode matching `box_width_bytes`.
 
-  Returns ``None`` when ``box_width_bytes`` is not a positive multiple of 16 bytes.
+  Returns `None` when `box_width_bytes` is not a positive multiple of 16 bytes.
   """
   w = int(box_width_bytes)
   if w < TMA_GLOBAL_ALIGN or (w % TMA_GLOBAL_ALIGN) != 0:
@@ -151,7 +151,7 @@ def tma_swizzle_for_bytes(box_width_bytes: int) -> str | None:
 
 @dataclass(frozen=True)
 class TensorMapSpec:
-  """Validated, normalized parameters for ``cuTensorMapEncodeTiled``."""
+  """Validated, normalized parameters for `cuTensorMapEncodeTiled`."""
 
   dptr: int
   rank: int
@@ -188,13 +188,13 @@ def validate_tma_descriptor_args(
 ) -> TensorMapSpec | None:
   """Validate all CUDA TMA tiled tensor-map constraints.
 
-  ``global_shape`` and ``box_shape`` are in TMA dimension order (dim 0 is the
-  innermost contiguous dimension). ``global_strides`` may supply either the
-  ``rank - 1`` outer byte strides required by ``cuTensorMapEncodeTiled`` or all
-  ``rank`` byte strides (in which case ``global_strides[0]`` must equal
-  ``elem_bytes``).
+  `global_shape` and `box_shape` are in TMA dimension order (dim 0 is the
+  innermost contiguous dimension). `global_strides` may supply either the
+  `rank - 1` outer byte strides required by `cuTensorMapEncodeTiled` or all
+  `rank` byte strides (in which case `global_strides[0]` must equal
+  `elem_bytes`).
 
-  Returns a normalized :class:`TensorMapSpec`, or ``None`` cleanly when any
+  Returns a normalized `TensorMapSpec`, or `None` cleanly when any
   hardware constraint is violated so callers can fall back to cooperative loads.
   """
   addr = int(dptr)
@@ -275,7 +275,7 @@ def validate_tma_descriptor_args(
 
 
 class TensorMapDescriptor:
-  """128-byte aligned host-resident ``CUtensorMap`` descriptor."""
+  """128-byte aligned host-resident `CUtensorMap` descriptor."""
 
   __slots__ = ("_backing", "_offset", "address", "key", "spec")
 
@@ -321,9 +321,9 @@ TensorMapEncoderFn = Callable[
 
 
 class TensorMapCache:
-  """Bounded host-side LRU cache for 128-byte aligned TMA ``CUtensorMap`` descriptors.
+  """Bounded host-side LRU cache for 128-byte aligned TMA `CUtensorMap` descriptors.
 
-  Keyed by ``(dptr, global_shape, global_strides, elem_dtype, box_shape, element_strides, swizzle_mode)``.
+  Keyed by `(dptr, global_shape, global_strides, elem_dtype, box_shape, element_strides, swizzle_mode)`.
   Invalidates cleanly by device pointer, address range, shape, or full arena reset.
   """
 
@@ -384,7 +384,7 @@ class TensorMapCache:
   ) -> TensorMapDescriptor | None:
     """Validate TMA constraints and return a cached or freshly encoded 128B-aligned descriptor.
 
-    Returns ``None`` cleanly when constraints fail, no TMA encoder is available,
+    Returns `None` cleanly when constraints fail, no TMA encoder is available,
     or the driver encoder reports an error.
     """
     spec = validate_tma_descriptor_args(
@@ -438,7 +438,7 @@ class TensorMapCache:
     return desc
 
   def invalidate_ptr(self, dptr: int) -> int:
-    """Remove all cached tensor maps associated with device pointer ``dptr``."""
+    """Remove all cached tensor maps associated with device pointer `dptr`."""
     target = int(dptr)
     to_drop = [k for k in self._entries if k[0] == target]
     for k in to_drop:
@@ -447,7 +447,7 @@ class TensorMapCache:
     return len(to_drop)
 
   def invalidate_range(self, base_dptr: int, nbytes: int) -> int:
-    """Remove all cached tensor maps whose base pointer lies in ``[base_dptr, base_dptr + nbytes)``."""
+    """Remove all cached tensor maps whose base pointer lies in `[base_dptr, base_dptr + nbytes)`."""
     lo = int(base_dptr)
     hi = lo + max(0, int(nbytes))
     to_drop = [k for k in self._entries if lo <= k[0] < hi]
@@ -457,7 +457,7 @@ class TensorMapCache:
     return len(to_drop)
 
   def invalidate_shape(self, dptr: int, global_shape: Sequence[int]) -> int:
-    """Remove cached tensor maps matching ``(dptr, global_shape)``."""
+    """Remove cached tensor maps matching `(dptr, global_shape)`."""
     target_ptr = int(dptr)
     target_shape = tuple(int(d) for d in global_shape)
     to_drop = [k for k in self._entries if k[0] == target_ptr and k[1] == target_shape]
@@ -484,7 +484,7 @@ class WarpRolePlan:
   """Architecture-parameterized partition of CTA warps and register budgets.
 
   Warp ranges are laid out contiguously in warpgroup-aligned order:
-  ``[epilogue | producer | compute | scheduler]``.
+  `[epilogue | producer | compute | scheduler]`.
   """
 
   epilogue_warps: int
@@ -534,7 +534,7 @@ class WarpRolePlan:
 
   @property
   def low_reg_warp_range(self) -> tuple[int, int]:
-    """Warpgroup-aligned range receiving ``setmaxnreg.dec<producer_regs>()``."""
+    """Warpgroup-aligned range receiving `setmaxnreg.dec<producer_regs>()`."""
     if not self.is_specialized:
       return (0, 0)
     if self.uses_tmem:
@@ -543,7 +543,7 @@ class WarpRolePlan:
 
   @property
   def high_reg_warp_range(self) -> tuple[int, int]:
-    """Warpgroup-aligned range receiving ``setmaxnreg.inc<consumer_regs>()``."""
+    """Warpgroup-aligned range receiving `setmaxnreg.inc<consumer_regs>()`."""
     if not self.is_specialized:
       return (0, self.total_warps)
     if self.uses_tmem:
@@ -552,7 +552,7 @@ class WarpRolePlan:
 
 
 def _clamp_reg_budget(target_regs: int, high_threads: int, low_threads: int, low_regs: int, max_sm_regs: int) -> int:
-  """Clamp ``target_regs`` to an 8-register-aligned legal ``setmaxnreg`` count within SM capacity."""
+  """Clamp `target_regs` to an 8-register-aligned legal `setmaxnreg` count within SM capacity."""
   if max_sm_regs <= 0 or high_threads <= 0:
     return max(24, min(256, (target_regs // 8) * 8))
   avail = max_sm_regs - low_threads * low_regs
@@ -568,17 +568,17 @@ def choose_warp_role_plan(
   compute_warpgroups: int = 2,
   allow_tmem: bool = True,
 ) -> WarpRolePlan:
-  """Derive a :class:`WarpRolePlan` purely from ``TargetProfile`` capabilities.
+  """Derive a `WarpRolePlan` purely from `TargetProfile` capabilities.
 
   * Pre-Hopper CUDA (SM70/SM80/SM86/SM89), Metal, and CPU fall back cleanly to
-    uniform cooperative warps (``producer_warps=0, epilogue_warps=0, scheduler_warps=0``).
-  * SM90 Hopper (``supports_setmaxnreg=True, tmem_columns=0``) or register-resident
-    SM100 kernels (``allow_tmem=False``) assign 1 producer warpgroup (4 warps at
+    uniform cooperative warps (`producer_warps=0, epilogue_warps=0, scheduler_warps=0`).
+  * SM90 Hopper (`supports_setmaxnreg=True, tmem_columns=0`) or register-resident
+    SM100 kernels (`allow_tmem=False`) assign 1 producer warpgroup (4 warps at
     40 regs/thread) + 1-2 compute+epilogue warpgroups (4 or 8 warps at 232 regs/thread).
-  * SM100 Blackwell TMEM kernels (``allow_tmem=True, supports_setmaxnreg=True,
-    tmem_columns>0, scheduler_kind="clc"``) assign 1 TMEM epilogue warpgroup
+  * SM100 Blackwell TMEM kernels (`allow_tmem=True, supports_setmaxnreg=True,
+    tmem_columns>0, scheduler_kind="clc"`) assign 1 TMEM epilogue warpgroup
     (4 warps at 232 regs/thread) + 1 service warpgroup (4 warps at 40 regs/thread:
-    2 TMA producer warps, 1 dedicated ``tcgen05`` MMA warp, and 1 dedicated CLC
+    2 TMA producer warps, 1 dedicated `tcgen05` MMA warp, and 1 dedicated CLC
     scheduler warp).
   """
   uniform_warps = max(1, int(default_threads) // 32)
@@ -639,9 +639,9 @@ def choose_warp_role_plan(
 class ClusterPlan:
   """CTA cluster geometry and TMA multicast parameters.
 
-  Cluster dimensions map ``(cluster_x=cluster_m, cluster_y=cluster_n, cluster_z=1)``
-  so linear ``cta_rank = cta_m + cta_n * cluster_m`` aligns directly with
-  Blackwell 2-SM ``tcgen05.mma.cta_group::2`` peer pairing along ``clusterDim.x``.
+  Cluster dimensions map `(cluster_x=cluster_m, cluster_y=cluster_n, cluster_z=1)`
+  so linear `cta_rank = cta_m + cta_n * cluster_m` aligns directly with
+  Blackwell 2-SM `tcgen05.mma.cta_group::2` peer pairing along `clusterDim.x`.
   """
 
   cluster_m: int = 1
@@ -668,12 +668,12 @@ class ClusterPlan:
 
   @property
   def uses_multicast_a(self) -> bool:
-    """True when row-side operands (A/Q) are TMA-multicast across ``cluster_n`` CTAs."""
+    """True when row-side operands (A/Q) are TMA-multicast across `cluster_n` CTAs."""
     return self.uses_dsmem and self.cluster_n > 1
 
   @property
   def uses_multicast_b(self) -> bool:
-    """True when column-side operands (B/K/V) are TMA-multicast across ``cluster_m`` CTAs."""
+    """True when column-side operands (B/K/V) are TMA-multicast across `cluster_m` CTAs."""
     return self.uses_dsmem and self.cluster_m > 1
 
   def cta_coords(self, cta_rank: int) -> tuple[int, int]:
@@ -684,7 +684,7 @@ class ClusterPlan:
     return (r % self.cluster_m, r // self.cluster_m)
 
   def multicast_mask_a(self, cta_rank: int) -> int:
-    """16-bit CTA bitmask sharing the same row tile (same ``cta_m``, all ``cta_n``)."""
+    """16-bit CTA bitmask sharing the same row tile (same `cta_m`, all `cta_n`)."""
     cta_m, _cta_n = self.cta_coords(cta_rank)
     mask = 0
     for n in range(self.cluster_n):
@@ -692,7 +692,7 @@ class ClusterPlan:
     return mask
 
   def multicast_mask_b(self, cta_rank: int) -> int:
-    """16-bit CTA bitmask sharing the same column tile (same ``cta_n``, all ``cta_m``)."""
+    """16-bit CTA bitmask sharing the same column tile (same `cta_n`, all `cta_m`)."""
     _cta_m, cta_n = self.cta_coords(cta_rank)
     mask = 0
     for m in range(self.cluster_m):
@@ -700,7 +700,7 @@ class ClusterPlan:
     return mask
 
   def multicast_mask_for_side(self, side: str, cta_rank: int) -> int:
-    """16-bit multicast mask for a stage side (``"row"``, ``"col"``, ``"k"``, or ``"none"``)."""
+    """16-bit multicast mask for a stage side (`"row"`, `"col"`, `"k"`, or `"none"`)."""
     if side == "row":
       return self.multicast_mask_a(cta_rank)
     if side == "col":
@@ -712,7 +712,7 @@ class ClusterPlan:
     return 1 << int(cta_rank)
 
   def tma_expected_tx_bytes(self, *stage_bytes: int) -> int:
-    """Total TMA transaction bytes expected on each CTA's stage ``mbarrier``."""
+    """Total TMA transaction bytes expected on each CTA's stage `mbarrier`."""
     return sum(max(0, int(b)) for b in stage_bytes)
 
 
@@ -723,11 +723,11 @@ def choose_cluster_plan(
   tiles_n: int | None = None,
   allow_2d: bool = True,
 ) -> ClusterPlan:
-  """Derive a :class:`ClusterPlan` from ``TargetProfile`` capabilities and grid hints.
+  """Derive a `ClusterPlan` from `TargetProfile` capabilities and grid hints.
 
-  Returns ``ClusterPlan(1, 1)`` on SM80/Metal/CPU or whenever grid dimensions
-  cannot legally accommodate a cluster; returns ``(2, 1)``, ``(1, 2)``, or
-  ``(2, 2)`` on SM90/SM100 when ``max_cluster_size`` and ``has_dsmem`` permit.
+  Returns `ClusterPlan(1, 1)` on SM80/Metal/CPU or whenever grid dimensions
+  cannot legally accommodate a cluster; returns `(2, 1)`, `(1, 2)`, or
+  `(2, 2)` on SM90/SM100 when `max_cluster_size` and `has_dsmem` permit.
   """
   if (
     profile is None
@@ -763,7 +763,7 @@ def _expr_is_affine_2d(
   local_defs: dict[int, ir.Expr],
   depth: int = 12,
 ) -> bool:
-  """Return True if ``expr`` is an affine combination of stage coordinates ``(d0, d1)``."""
+  """Return True if `expr` is an affine combination of stage coordinates `(d0, d1)`."""
   if depth <= 0:
     return False
   if isinstance(expr, ir.Const):
@@ -813,11 +813,11 @@ def stage_supports_tma(
   box_shape: tuple[int, int] | None = None,
   smem_elem_bytes: int | None = None,
 ) -> bool:
-  """Return ``True`` iff ``stage`` is a pure affine 2D global load eligible for
-  raw TMA bulk tensor transfer under ``swizzle``.
+  """Return `True` iff `stage` is a pure affine 2D global load eligible for
+  raw TMA bulk tensor transfer under `swizzle`.
 
-  Returns ``False`` for any fused prologue expression (e.g. ``sin(a)``,
-  ``relu(a)``, conditional masking, multi-load gathers) so non-TMA stages
+  Returns `False` for any fused prologue expression (e.g. `sin(a)`,
+  `relu(a)`, conditional masking, multi-load gathers) so non-TMA stages
   seamlessly fall back to uniform cooperative staging without restricting
   downstream user combiners or epilogues.
   """
@@ -906,7 +906,7 @@ def stage_supports_tma(
 
 
 def _tma_dim_spec(expr: ir.Expr, scalar_names: set[str]) -> tuple[str, int | str] | None:
-  """Encode a compile-time constant or 64-bit signed runtime scalar ``ir.Var``."""
+  """Encode a compile-time constant or 64-bit signed runtime scalar `ir.Var`."""
   if isinstance(expr, ir.Const):
     return ("c", int(expr.value))
   if isinstance(expr, ir.Var) and expr.name in scalar_names:
@@ -926,11 +926,11 @@ def _decompose_affine_2d(
   slow_uid: int,
   scalar_names: set[str],
 ) -> tuple[tuple[str, int | str], tuple[str, int | str]] | None:
-  """Decompose ``raw_idx`` into ``1 * fast_var + stride * slow_var + offset``.
+  """Decompose `raw_idx` into `1 * fast_var + stride * slow_var + offset`.
 
-  Returns ``(stride_spec, offset_spec)`` when ``raw_idx`` is an exact affine
-  2D view whose ``stride`` and ``offset`` are each a constant or runtime scalar
-  in ``scalar_names``; otherwise ``None`` so TMA falls back cleanly.
+  Returns `(stride_spec, offset_spec)` when `raw_idx` is an exact affine
+  2D view whose `stride` and `offset` are each a constant or runtime scalar
+  in `scalar_names`; otherwise `None` so TMA falls back cleanly.
   """
   local_defs: dict[int, ir.Expr] = {}
   for s in prep_stmts:
@@ -1047,11 +1047,11 @@ def extract_tma_2d_operand_meta(
   swizzle_mode: str | int,
   d0_fast: bool,
 ) -> dict | None:
-  """Extract runtime TMA descriptor launch metadata for a 2D ``TileStage``.
+  """Extract runtime TMA descriptor launch metadata for a 2D `TileStage`.
 
-  Returns a canonical dict consumed identically by native ``cuda_rt`` descriptor
-  packing, Python ``CuPyDriver`` launches, and ``SimulatorDriver`` TMA box copies,
-  or ``None`` if any addressing or TMA constraint cannot be represented cleanly.
+  Returns a canonical dict consumed identically by native `cuda_rt` descriptor
+  packing, Python `CuPyDriver` launches, and `SimulatorDriver` TMA box copies,
+  or `None` if any addressing or TMA constraint cannot be represented cleanly.
   """
   if unit_load is None or len(stage.index) != 2 or len(stage.shape) != 2:
     return None
@@ -1159,7 +1159,7 @@ def emit_warp_specialized_tma_decls(
   mbar_prefix: str = "ab",
   pad: str = "  ",
 ) -> None:
-  """Emit shared-memory ``mbarrier`` queue declarations for a warp-specialized CTA."""
+  """Emit shared-memory `mbarrier` queue declarations for a warp-specialized CTA."""
   s = max(2, int(in_stages))
   lines.append(f"{pad}__shared__ unsigned long long {mbar_prefix}_full_mbar[{s}];")
   lines.append(f"{pad}__shared__ unsigned long long {mbar_prefix}_empty_mbar[{s}];")
@@ -1197,11 +1197,11 @@ def emit_warp_specialized_tma_pipeline(
   pad: str = "  ",
 ) -> None:
   """Emit a complete SM90/SM100 warp-specialized TMA producer/consumer/epilogue
-  circular ``mbarrier`` pipeline, with optional persistent multi-tile 2-stage
-  TMEM accumulator ping-pong (``persistent_tiles=True, acc_stages >= 2``).
+  circular `mbarrier` pipeline, with optional persistent multi-tile 2-stage
+  TMEM accumulator ping-pong (`persistent_tiles=True, acc_stages >= 2`).
 
-  Works uniformly for arbitrary ``SharedTilePlan`` compute payloads (Tensor Core
-  GEMM, custom semirings, fused epilogues) AND ``MonoidalTilePlan`` streaming
+  Works uniformly for arbitrary `SharedTilePlan` compute payloads (Tensor Core
+  GEMM, custom semirings, fused epilogues) AND `MonoidalTilePlan` streaming
   loops (FlashAttention KV streaming).
   """
   if not warp_roles.is_specialized:

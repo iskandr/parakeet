@@ -1,5 +1,9 @@
-Parakeet
-====
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/iskandr/parakeet/master/docs/assets/logo-dark.png">
+    <img src="https://raw.githubusercontent.com/iskandr/parakeet/master/docs/assets/logo.png" alt="Parakeet" width="320">
+  </picture>
+</p>
 
 [![CI](https://github.com/iskandr/parakeet/actions/workflows/ci.yml/badge.svg)](https://github.com/iskandr/parakeet/actions/workflows/ci.yml)
 [![Docs](https://img.shields.io/badge/docs-Parakeet-blue)](https://rubinsteyn.com/parakeet/)

@@ -989,7 +989,7 @@ def _reduce_prim(el, op: str, a, axis=None, init: Expr | None = None, what: str 
 
 
 def reduce_plain(el, op: str, a: ArrayVal, axis, init, what: str, keepdims):
-  """Reduce ``a`` with the primitive ``op`` over ``axis`` (None: everything)."""
+  """Reduce `a` with the primitive `op` over `axis` (None: everything)."""
   spec = UF[op]
 
   def combine(x, y):
@@ -1310,7 +1310,7 @@ def _cumulative(el, a, axis, op: str, dtype):
 
 
 def cumulative_plain(el, a: ArrayVal, axis, op: str):
-  """Running fold of ``a`` with the primitive ``op`` along ``axis`` (None: flattened)."""
+  """Running fold of `a` with the primitive `op` along `axis` (None: flattened)."""
   from .adverbs import scan_axis
   from .core import scan_values
 
@@ -1371,7 +1371,7 @@ def cumulative_prod(el, x, *, axis=None, dtype=None, out=None):
 
 
 def _sorted(el, a, axis, one_lane, what: str):
-  """Apply a 1-d sorting routine along ``axis`` (every lane in parallel)."""
+  """Apply a 1-d sorting routine along `axis` (every lane in parallel)."""
   a = _arr(el, a)
   if axis is None or a.rank <= 1:
     return one_lane(el, a)
@@ -1405,7 +1405,7 @@ def _check_sort_args(el, kind, order, stable, name: str) -> None:
 
 @register(np.sort)
 def sort(el, a, axis=-1, kind=None, order=None, stable=None):
-  """Sorted copy of ``a`` along ``axis`` (stable parallel radix sort; NaNs last)."""
+  """Sorted copy of `a` along `axis` (stable parallel radix sort; NaNs last)."""
   _check_sort_args(el, kind, order, stable, "sort")
   from . import index_lib
 
@@ -1425,7 +1425,7 @@ def sort(el, a, axis=-1, kind=None, order=None, stable=None):
 
 
 def take_along(el, a: ArrayVal, index: ArrayVal, axis) -> ArrayVal:
-  """``a`` with position ``index[...]`` picked along ``axis`` at every element."""
+  """`a` with position `index[...]` picked along `axis` at every element."""
   k = norm_axis(el, axis, a.rank)
   el.consume(a)
   el.consume(index)
@@ -1440,7 +1440,7 @@ def take_along(el, a: ArrayVal, index: ArrayVal, axis) -> ArrayVal:
 @register(np.argsort)
 @method("argsort")
 def argsort(el, a, axis=-1, kind=None, order=None, stable=None):
-  """Indices that sort ``a`` along ``axis`` (stable parallel radix sort; NaNs last)."""
+  """Indices that sort `a` along `axis` (stable parallel radix sort; NaNs last)."""
   _check_sort_args(el, kind, order, stable, "argsort")
   from . import index_lib
 
@@ -1548,10 +1548,10 @@ def flatnonzero(el, a):
 
 def _scatter_unflatten_nd(el, idx: ArrayVal, values: ArrayVal | None, where: ArrayVal | None):
   """Recover a common N-D iteration shape when 1-d scatter inputs were produced by
-  flattening N-D arrays (e.g. ``offsets.reshape(-1)``, ``vals.reshape(-1)``).
+  flattening N-D arrays (e.g. `offsets.reshape(-1)`, `vals.reshape(-1)`).
 
-  Emitting :class:`IndexScatter` over the original N-D shape removes per-element
-  ``floordiv``/``mod`` index arithmetic, hoists outer-axis gathers and bounds
+  Emitting `IndexScatter` over the original N-D shape removes per-element
+  `floordiv`/`mod` index arithmetic, hoists outer-axis gathers and bounds
   checks out of the inner contiguous channel loop, and preserves direct loop-var
   matching for gather-check elision."""
 
@@ -1620,10 +1620,10 @@ def _scatter_reduce(
   associative: bool = True,
   commutative: bool = True,
 ) -> ArrayVal:
-  """Allocate a 1-d array of length ``n`` seeded with ``init`` (or ``identity(op, out_elt)``)
-  and emit an :class:`IndexScatter` folding ``values`` (or ``1``) into ``out[idx[i]]``
-  via either a primitive ``op`` or a custom :class:`Fold` combiner (``op="fold"``),
-  optionally guarded by ``where``."""
+  """Allocate a 1-d array of length `n` seeded with `init` (or `identity(op, out_elt)`)
+  and emit an `IndexScatter` folding `values` (or `1`) into `out[idx[i]]`
+  via either a primitive `op` or a custom `Fold` combiner (`op="fold"`),
+  optionally guarded by `where`."""
   from ..transforms.lowering import identity as _scatter_identity
 
   valid_ops = ("add", "mul", "min", "max", "bitand", "bitor", "bitxor", "and", "or", "xor", "fold", "assign")
@@ -1748,8 +1748,8 @@ def _scatter_reduce_multi(
   associative: bool = False,
   commutative: bool = False,
 ) -> list[ArrayVal]:
-  """Allocate coupled 1-d output arrays seeded with ``inits`` and emit a single
-  coupled :class:`IndexScatter` applying ``fold`` atomically across all fields
+  """Allocate coupled 1-d output arrays seeded with `inits` and emit a single
+  coupled `IndexScatter` applying `fold` atomically across all fields
   at each destination bin."""
   if not values or len(values) != len(out_elts) or len(values) != len(inits):
     raise el.error(StaticValueError, "scatter_reduce() multi-field arity mismatch")
@@ -1853,9 +1853,9 @@ def _emit_scatter_add(
   where: ArrayVal | None = None,
   ignore_oob: bool = False,
 ) -> ArrayVal:
-  """Allocate a zeroed 1-d array of length ``n`` and emit an :class:`IndexScatter`
-  summing ``values`` (or ``1``) into ``out[idx[i]]``, optionally guarded by
-  ``where`` and/or ignoring out-of-range indices (``ignore_oob=True``)."""
+  """Allocate a zeroed 1-d array of length `n` and emit an `IndexScatter`
+  summing `values` (or `1`) into `out[idx[i]]`, optionally guarded by
+  `where` and/or ignoring out-of-range indices (`ignore_oob=True`)."""
   return _scatter_reduce(
     el,
     n,
@@ -1870,8 +1870,8 @@ def _emit_scatter_add(
 
 
 def ufunc_at(el, op: str, a, indices, b=None):
-  """In-place unbuffered scatter (``np.{add,multiply,minimum,maximum}.at(a, idx, b)``)
-  lowered to :class:`IndexScatter`."""
+  """In-place unbuffered scatter (`np.{add,multiply,minimum,maximum}.at(a, idx, b)`)
+  lowered to `IndexScatter`."""
   scatter_op = {
     "add": "add",
     "multiply": "mul",
@@ -1946,8 +1946,8 @@ def ufunc_at(el, op: str, a, indices, b=None):
 
 @register(np.bincount)
 def bincount(el, x, weights=None, minlength=0):
-  """Count occurrences of each non-negative integer in 1-d ``x`` (optionally weighted),
-  lowered through :class:`~parakeet.syntax.ir.IndexScatter`."""
+  """Count occurrences of each non-negative integer in 1-d `x` (optionally weighted),
+  lowered through `IndexScatter`."""
   x = _arr(el, x)
   if x.rank != 1:
     raise el.error(TypeInferenceError, "bincount() expects a 1-d array")
@@ -2003,7 +2003,7 @@ def round_(el, a, decimals=0, out=None):
   if t.kind != "f":
     if d >= 0:
       if isinstance(a, ArrayVal):
-        # NumPy returns a new array copy rather than a writable alias of ``a``.
+        # NumPy returns a new array copy rather than a writable alias of `a`.
         el.consume(a)
         return el.delayed(a.elt, a.shape, lambda idx, _a=a: el.elem(_a, idx), roots=el.get_roots(a), cost=a.cost)
       return a
@@ -2265,7 +2265,7 @@ def matmul(el, a, b, what: str = "matmul"):
 
 
 def _rows(el, a: ArrayVal, label: str = "rows") -> ArrayVal:
-  """``a`` with rows that are contiguous in memory (copied if they are not):
+  """`a` with rows that are contiguous in memory (copied if they are not):
   the inner loop of a product should walk both operands with stride one."""
   if a.buf is None:
     return a
@@ -2275,7 +2275,7 @@ def _rows(el, a: ArrayVal, label: str = "rows") -> ArrayVal:
 
 
 def _is_blas_strided(el, x: ArrayVal) -> bool:
-  """True when concrete 2D ``x`` has unit-stride rows or columns suitable for
+  """True when concrete 2D `x` has unit-stride rows or columns suitable for
   direct BLAS dispatch in backend lowering without an eager transpose copy."""
   if x.buf is None or x.rank != 2 or not (x.contig or x.inj):
     return False
@@ -2290,10 +2290,10 @@ def _is_blas_strided(el, x: ArrayVal) -> bool:
 def matmul_plain(el, a: ArrayVal, b: ArrayVal, what: str = "matmul"):
   """The product of two arrays of rank 1 or 2 whose inner dimensions agree.
 
-  Always lowers to pure ``IndexMap(IndexReduce)`` so middle-end passes
+  Always lowers to pure `IndexMap(IndexReduce)` so middle-end passes
   (fusion, reassociation, algebraic pushdown/GVE, shared factors, monoidal
   tiling) see every contraction uniformly; CPU BLAS dispatch happens at
-  backend lowering in :mod:`parakeet.transforms.lowering`.
+  backend lowering in `parakeet.transforms.lowering`.
   """
   if a.rank == 1 and b.rank == 1:
     return _dot1(el, a, b)
@@ -2337,7 +2337,7 @@ def matmul_plain(el, a: ArrayVal, b: ArrayVal, what: str = "matmul"):
 
 def _stacked_matmul(el, a: ArrayVal, b: ArrayVal, what: str):
   """Products of stacks of matrices: the last two dimensions multiply, the
-  ones before them broadcast (for ``dot``, they combine like an outer product)."""
+  ones before them broadcast (for `dot`, they combine like an outer product)."""
   if what == "dot" and a.rank > 1 and b.rank > 2:
     raise el.error(UnsupportedError, "dot of two arrays with more than 2 dimensions is not supported; use @ or einsum")
   if b.rank <= 2:
@@ -2396,10 +2396,10 @@ def _fold_repeated_labels(el, arr: ArrayVal, ls: list[int], what: str) -> tuple[
 
 def contract(el, operands: list[ArrayVal], labels: list[list[int]], out: list[int], what: str, broadcast=False):
   """Einstein summation.  Each operand's dimensions carry labels; the result
-  has the dimensions ``out``, and every label not in it is summed over.
+  has the dimensions `out`, and every label not in it is summed over.
 
   Repeated labels within a single operand (diagonals and traces) are folded
-  into zero-copy strided/index-mapped views via ``el.remap``.  The operands are
+  into zero-copy strided/index-mapped views via `el.remap`.  The operands are
   then viewed in one index space (result labels, then summed ones), multiplied
   element by element, and the trailing block is reduced: a map of reductions,
   fused, parallel, tiled when it is two-dimensional."""
@@ -2436,8 +2436,8 @@ def contract(el, operands: list[ArrayVal], labels: list[list[int]], out: list[in
 
 
 def _parse_einsum_term(el, term: str) -> tuple[str, str | None]:
-  """Parse one subscript group, returning ``(prefix, suffix)`` where ``suffix`` is
-  ``None`` when no ellipsis ``'...'`` is present."""
+  """Parse one subscript group, returning `(prefix, suffix)` where `suffix` is
+  `None` when no ellipsis `'...'` is present."""
   if "." not in term:
     if not all(c.isascii() and c.isalpha() for c in term):
       raise el.error(StaticValueError, f"einsum: invalid subscripts {term!r}")
@@ -2451,7 +2451,7 @@ def _parse_einsum_term(el, term: str) -> tuple[str, str | None]:
 
 
 def _unwrap_static_nested(el, value, what: str):
-  """Unwrap ``Const``, ``ListVal``, 1-D constant ``ArrayVal``, ``list``, and ``tuple``
+  """Unwrap `Const`, `ListVal`, 1-D constant `ArrayVal`, `list`, and `tuple`
   recursively into static Python objects."""
   if isinstance(value, ListVal):
     return [_unwrap_static_nested(el, item, what) for item in value.items]
@@ -2467,7 +2467,7 @@ def _unwrap_static_nested(el, value, what: str):
 
 
 def _parse_einsum_sublist(el, sublist) -> tuple[list[int], list[int] | None]:
-  """Parse an interleaved sublist of integer axis labels and at most one ``Ellipsis``."""
+  """Parse an interleaved sublist of integer axis labels and at most one `Ellipsis`."""
   unwrapped = _unwrap_static_nested(el, sublist, "a subscript list of einsum")
   if not isinstance(unwrapped, (list, tuple)):
     raise el.error(TypeInferenceError, f"einsum: expected a sequence of subscript labels, got {describe(sublist)}")
@@ -2505,7 +2505,7 @@ _NUMPY_EINSUM_UNARY_CASTS = (
   },
 )
 def einsum(el, subscripts, *operands, optimize=False, dtype=None, casting="safe"):
-  """``np.einsum`` supporting explicit/implicit subscripts, ellipses (``'...'``),
+  """`np.einsum` supporting explicit/implicit subscripts, ellipses (`'...'`),
   broadcasting, diagonals/traces (repeated subscripts), and interleaved sublists."""
   _ = optimize  # Parakeet's index_network GVE pass optimizes contraction order automatically.
   casting_mode = el.require_static(casting, "the casting parameter of einsum")
@@ -2728,7 +2728,7 @@ def _normalize_tensordot_axes(el, axes, rank_a: int, rank_b: int) -> tuple[list[
 
 @register(np.tensordot)
 def tensordot(el, a, b, axes=2):
-  """``np.tensordot`` lowered cleanly onto :func:`matmul` / :func:`contract`."""
+  """`np.tensordot` lowered cleanly onto `matmul` / `contract`."""
   a = _arr(el, a, "tensordot")
   b = _arr(el, b, "tensordot")
   axes_a, axes_b = _normalize_tensordot_axes(el, axes, a.rank, b.rank)
@@ -2839,7 +2839,7 @@ def _seq_items(v) -> list | None:
 
 @register(np.roll)
 def roll(el, a, shift, axis=None):
-  """Roll array elements along a given axis (or flattened when ``axis=None``)."""
+  """Roll array elements along a given axis (or flattened when `axis=None`)."""
   a = _arr(el, a, "roll")
   if axis is None:
     sh_seq = _seq_items(shift)
@@ -2898,7 +2898,7 @@ def roll(el, a, shift, axis=None):
 
 
 def _normalize_pad_pairs(el, spec, rank: int, what: str, *, as_index: bool, elt: ScalarType | None = None):
-  """Normalize ``pad_width`` or ``constant_values`` to a ``rank``-length list of ``(before, after)`` pairs."""
+  """Normalize `pad_width` or `constant_values` to a `rank`-length list of `(before, after)` pairs."""
 
   def _coerce(v):
     if as_index:
@@ -2950,7 +2950,7 @@ def _normalize_pad_pairs(el, spec, rank: int, what: str, *, as_index: bool, elt:
 
 @register(np.pad)
 def pad(el, array, pad_width, mode="constant", *, constant_values=0, reflect_type="even"):
-  """Pad an array (``mode`` in ``'constant'``, ``'edge'``, ``'reflect'``, ``'symmetric'``, ``'wrap'``)."""
+  """Pad an array (`mode` in `'constant'`, `'edge'`, `'reflect'`, `'symmetric'`, `'wrap'`)."""
   a = _use(el, _arr(el, array, "pad"))
   mode_s = el.require_static(mode, "pad() mode")
   if mode_s not in ("constant", "edge", "reflect", "symmetric", "wrap"):
@@ -3033,7 +3033,7 @@ def pad(el, array, pad_width, mode="constant", *, constant_values=0, reflect_typ
 @register(np.take)
 @method("take")
 def take(el, a, indices, axis=None, out=None, mode="raise"):
-  """Take elements from ``a`` along an axis (or flattened when ``axis=None``)."""
+  """Take elements from `a` along an axis (or flattened when `axis=None`)."""
   _check_no_out(el, out, "take")
   a = _arr(el, a, "take")
   mode_s = el.require_static(mode, "take() mode")
@@ -3103,7 +3103,7 @@ def take(el, a, indices, axis=None, out=None, mode="raise"):
 
 @register(np.digitize)
 def digitize(el, x, bins, right=False):
-  """Return the indices of the bins to which each value in ``x`` belongs."""
+  """Return the indices of the bins to which each value in `x` belongs."""
   from . import index_lib
 
   b = _use(el, _arr(el, bins, "bins"))
@@ -3263,14 +3263,14 @@ def _quantile_impl(el, a, q, axis, keepdims, method, scale: float, name: str):
 
 @register(np.quantile, compat_defaults={"overwrite_input": (False,), "weights": (None,)})
 def quantile(el, a, q, axis=None, out=None, keepdims=False, method="linear"):
-  """Compute the ``q``-th quantile(s) of ``a`` along ``axis``."""
+  """Compute the `q`-th quantile(s) of `a` along `axis`."""
   _check_no_out(el, out, "quantile")
   return _quantile_impl(el, a, q, axis, keepdims, method, 1.0, "quantile")
 
 
 @register(np.percentile, compat_defaults={"overwrite_input": (False,), "weights": (None,)})
 def percentile(el, a, q, axis=None, out=None, keepdims=False, method="linear"):
-  """Compute the ``q``-th percentile(s) (0–100) of ``a`` along ``axis``."""
+  """Compute the `q`-th percentile(s) (0–100) of `a` along `axis`."""
   _check_no_out(el, out, "percentile")
   return _quantile_impl(el, a, q, axis, keepdims, method, 100.0, "percentile")
 
@@ -3280,7 +3280,7 @@ def _median_1d_sorted(el, s: ArrayVal, out_elt: ScalarType, ignore_nan: bool) ->
   nan_c = Const(float("nan"), out_elt)
   half_c = Const(0.5, out_elt)
   if ignore_nan and s.elt.kind == "f":
-    # NaNs sort to the tail of ``s``; count non-NaN elements in ``[0, n)``
+    # NaNs sort to the tail of `s`; count non-NaN elements in `[0, n)`
     cnt_v = Var("nm_cnt", I)
     el.mutables.add(cnt_v.uid)
     el.emit(Assign(cnt_v, ZERO))
@@ -3752,7 +3752,7 @@ def histogram(el, a, bins=10, range=None, density=None, weights=None):  # noqa: 
 
 @register(np.interp)
 def interp(el, x, xp, fp, left=None, right=None, period=None):
-  """One-dimensional piecewise linear interpolation (including optional cyclic ``period``)."""
+  """One-dimensional piecewise linear interpolation (including optional cyclic `period`)."""
   from . import index_lib
 
   xp_arr = _use(el, el.cast_array(_arr(el, xp, "xp"), Float64))
@@ -3839,7 +3839,7 @@ def interp(el, x, xp, fp, left=None, right=None, period=None):
 
 @register(np.isin)
 def isin(el, element, test_elements, assume_unique=False, invert=False, kind=None):
-  """Test whether each element of ``element`` is also present in ``test_elements``."""
+  """Test whether each element of `element` is also present in `test_elements`."""
   _ = assume_unique
   if kind is not None:
     k = el.require_static(kind, "isin() kind")
@@ -3888,7 +3888,7 @@ def _select_seq(el, v, what: str) -> list | None:
 
 @register(np.select)
 def select_(el, condlist, choicelist, default=0):
-  """Return an array drawn from elements in ``choicelist`` depending on conditions."""
+  """Return an array drawn from elements in `choicelist` depending on conditions."""
   conds = _select_seq(el, condlist, "condlist")
   choices = _select_seq(el, choicelist, "choicelist")
   if conds is None or choices is None:

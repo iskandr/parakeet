@@ -1,22 +1,22 @@
-"""Verified ``KernelIR`` persistent megakernel lowerer (#761 Step 1E, #752 Phases 2–3).
+"""Verified `KernelIR` persistent megakernel lowerer (#761 Step 1E, #752 Phases 2–3).
 
-Lowers eligible device-resident iterative loops (Phase 2: ``ForRange`` of ``ParLoop``
-stages coordinated by dual-bank ``EpochBarrier``) and acyclic producer-consumer chains
-of small launch-bound GPU kernels (Phase 3: ``MegakernelTaskTape`` coordinated by
-``PageCounterBarrier``, ``ResidentScratch``, and ``L2PinHint``) directly into
-statically verified :class:`~parakeet.backends.kernel_ir.KernelFn` trees emitted via
-:func:`~parakeet.backends.kernel_emit_cuda.emit_cuda_kernel`.
+Lowers eligible device-resident iterative loops (Phase 2: `ForRange` of `ParLoop`
+stages coordinated by dual-bank `EpochBarrier`) and acyclic producer-consumer chains
+of small launch-bound GPU kernels (Phase 3: `MegakernelTaskTape` coordinated by
+`PageCounterBarrier`, `ResidentScratch`, and `L2PinHint`) directly into
+statically verified `KernelFn` trees emitted via
+`emit_cuda_kernel`.
 
 Design invariants
 -----------------
 * **Operator-agnostic**: never checks operator allowlists; uses buffer read/write
-  sets and :func:`~parakeet.backends.gpu_megakernel.partition_megakernel_dag`
-  parameterized purely by :class:`~parakeet.target.TargetProfile`.
+  sets and `partition_megakernel_dag`
+  parameterized purely by `TargetProfile`.
 * **Deadlock-free by static verification**: every emitted megakernel passes
-  :func:`~parakeet.backends.kernel_verify.verify_kernel_ir`, certifying persistent
-  residency bounds, uniform dual-bank ``EpochBarrier`` placement, acyclic
-  ``PageCounterBarrier`` task-tape dependencies, and mandatory runtime separate-launch
-  fallback (``has_runtime_separate_fallback=True``).
+  `verify_kernel_ir`, certifying persistent
+  residency bounds, uniform dual-bank `EpochBarrier` placement, acyclic
+  `PageCounterBarrier` task-tape dependencies, and mandatory runtime separate-launch
+  fallback (`has_runtime_separate_fallback=True`).
 """
 
 from __future__ import annotations
@@ -74,7 +74,7 @@ from .kernel_verify import verify_kernel_ir
 
 @dataclass(frozen=True)
 class MegakernelIRPlan:
-  """Verified persistent megakernel lowered from ``ir.ForRange`` (Phase 2) or ``ParLoop`` DAG (Phase 3)."""
+  """Verified persistent megakernel lowered from `ir.ForRange` (Phase 2) or `ParLoop` DAG (Phase 3)."""
 
   kind: str  # "iterative_epoch" | "task_tape"
   kernel_fn: KernelFn
@@ -92,7 +92,7 @@ class MegakernelIRPlan:
 
 
 def _parloop_rw_bufs(loop: ir.ParLoop) -> tuple[frozenset[int], frozenset[int], bool, bool]:
-  """Return ``(read_uids, write_uids, has_impure_rtcall, has_alloc)`` for a ``ParLoop``."""
+  """Return `(read_uids, write_uids, has_impure_rtcall, has_alloc)` for a `ParLoop`."""
   reads: set[int] = set()
   writes: set[int] = set()
   impure = False
@@ -120,7 +120,7 @@ def _parloop_rw_bufs(loop: ir.ParLoop) -> tuple[frozenset[int], frozenset[int], 
 
 
 def _is_plain_grid_parloop(loop: ir.ParLoop) -> bool:
-  """Return True when ``loop`` is a plain grid-parallel ``ParLoop`` eligible for persistent megakernel staging."""
+  """Return True when `loop` is a plain grid-parallel `ParLoop` eligible for persistent megakernel staging."""
   return (
     loop.shared_tile is None
     and loop.monoidal_tile is None
@@ -142,7 +142,7 @@ def _stage_grid_stride_body(
   match_grid_stride_map,
   em: CFamilyEmitter,
 ) -> tuple[KernelStmt, ...]:
-  """Lower one ``ParLoop`` stage into a persistent CTA-clamped grid-stride ``KernelStmt`` sequence."""
+  """Lower one `ParLoop` stage into a persistent CTA-clamped grid-stride `KernelStmt` sequence."""
   gs = match_grid_stride_map(loop)
   tot_var = f"parakeet_st_tot_{stage_idx}"
   stmts: list[KernelStmt] = [
@@ -227,8 +227,8 @@ def lower_iterative_megakernel_ir(
   threads_per_block: int = 256,
   kernel_name: str = "parakeet_kernel",
 ) -> MegakernelIRPlan | None:
-  """Lower an eligible device-resident ``ir.ForRange`` of ``ParLoop`` stages into a
-  statically verified Phase 2 persistent iterative megakernel using dual-bank ``EpochBarrier``."""
+  """Lower an eligible device-resident `ir.ForRange` of `ParLoop` stages into a
+  statically verified Phase 2 persistent iterative megakernel using dual-bank `EpochBarrier`."""
   if cuda_megakernel_mode(allow_megakernel) == "off":
     return None
   if not isinstance(for_loop.step, ir.Const) or int(for_loop.step.value) != 1:
@@ -399,9 +399,9 @@ def lower_task_tape_megakernel_ir(
   resident_scratch_bytes: int = 0,
   kernel_name: str = "parakeet_kernel",
 ) -> MegakernelIRPlan | None:
-  """Lower an eligible acyclic DAG/chain of small ``ParLoop`` stages into a statically
-  verified Phase 3 ``MegakernelTaskTape`` coordinated by ``PageCounterBarrier``,
-  optional ``ResidentScratch``, and ``L2PinHint``."""
+  """Lower an eligible acyclic DAG/chain of small `ParLoop` stages into a statically
+  verified Phase 3 `MegakernelTaskTape` coordinated by `PageCounterBarrier`,
+  optional `ResidentScratch`, and `L2PinHint`."""
   if cuda_megakernel_mode(allow_megakernel) == "off":
     return None
   if len(stages) < 2 or len(stages) > MAX_MEGAKERNEL_NODES:
@@ -587,8 +587,8 @@ def execute_megakernel_ir_sim(
   threads_per_cta: int = 16,
   tmp_dir: Path | None = None,
 ) -> int:
-  """Compile and run a verified :class:`MegakernelIRPlan` across real concurrent multi-CTA
-  multi-thread C++17 threads (``PARAKEET_CUDA_SIMULATE=1``), returning the kernel error flag."""
+  """Compile and run a verified `MegakernelIRPlan` across real concurrent multi-CTA
+  multi-thread C++17 threads (`PARAKEET_CUDA_SIMULATE=1`), returning the kernel error flag."""
   cxx = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
   if cxx is None:
     raise RuntimeError("No C++17 compiler available for persistent megakernel simulation")

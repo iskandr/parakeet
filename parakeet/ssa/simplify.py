@@ -1,14 +1,14 @@
 """Algebraic simplification passes on 5-op Value-Level SSA IR.
 
 Includes:
-* **Filter-Reduce Fusion** (``Reduce(Expand(0/1, p), body) -> Reduce(body, where=p)``):
+* **Filter-Reduce Fusion** (`Reduce(Expand(0/1, p), body) -> Reduce(body, where=p)`):
   eliminates the temporary index compaction buffer and two-pass prefix sum when a
-  0/1 boolean ``ssa.Expand(is_filter=True)`` feeds exclusively into an ``ssa.Reduce``.
-* **Expanding-Map & Cheap Pointwise Rematerialization** (:func:`ssa_rematerialize_expanding_maps`):
+  0/1 boolean `ssa.Expand(is_filter=True)` feeds exclusively into an `ssa.Reduce`.
+* **Expanding-Map & Cheap Pointwise Rematerialization** (`ssa_rematerialize_expanding_maps`):
   rematerializes pure cheap pointwise maps and strictly expanding maps whose
-  consumers contract along axes without amplification, eliminating ``O(N^2)``
+  consumers contract along axes without amplification, eliminating `O(N^2)`
   multi-use intermediate tensors across control flow and multi-axis reductions.
-* **Dead Pure SSA Elimination**: removes unused pure ``SliceView`` / ``ssa.Map``
+* **Dead Pure SSA Elimination**: removes unused pure `SliceView` / `ssa.Map`
   nodes left behind by rewrites.
 """
 
@@ -45,12 +45,12 @@ MAX_CHEAP_REMAT_USES = 8
 
 
 def _count_ssa_uses(fn: ssa.Function) -> dict[int, int]:
-  """Backward-internal alias delegating to :func:`parakeet.ssa.analysis.count_ssa_uses`."""
+  """Backward-internal alias delegating to `parakeet.ssa.analysis.count_ssa_uses`."""
   return count_ssa_uses(fn)
 
 
 def _replace_tensor_get_1d(e: ir.Expr, target_tensor: ssa.Val, index_var: ir.Var, replacement: ir.Expr) -> ir.Expr:
-  """Replace every ``TensorGet(target_tensor, (index_var,))`` inside ``e`` with ``replacement``."""
+  """Replace every `TensorGet(target_tensor, (index_var,))` inside `e` with `replacement`."""
   if isinstance(e, TensorGet):
     if (
       e.tensor.uid == target_tensor.uid
@@ -80,7 +80,7 @@ def _replace_tensor_get_1d(e: ir.Expr, target_tensor: ssa.Val, index_var: ir.Var
 
 
 def _uses_var_outside_tensor_get(e: ir.Expr, target_tensor: ssa.Val, index_var: ir.Var) -> bool:
-  """Return True if ``index_var`` is used in ``e`` outside ``TensorGet(target_tensor, (index_var,))``."""
+  """Return True if `index_var` is used in `e` outside `TensorGet(target_tensor, (index_var,))`."""
   if isinstance(e, TensorGet):
     if (
       e.tensor.uid == target_tensor.uid
@@ -106,7 +106,7 @@ def _uses_var_outside_tensor_get(e: ir.Expr, target_tensor: ssa.Val, index_var: 
 
 
 def _is_redundant_bounds_check(cond: ir.Expr, idx_expr: ir.Expr, upper: ir.Expr) -> bool:
-  """Recognize ``(idx >= 0) and (idx < upper)`` when ``idx`` is a loop index over ``[0, upper)``."""
+  """Recognize `(idx >= 0) and (idx < upper)` when `idx` is a loop index over `[0, upper)`."""
   if not (isinstance(cond, ir.Prim) and cond.op == "and" and len(cond.args) == 2):
     return False
   a, b = cond.args
@@ -129,7 +129,7 @@ def _is_redundant_bounds_check(cond: ir.Expr, idx_expr: ir.Expr, upper: ir.Expr)
 
 
 def _is_negative_wrap_select(e: ir.Expr, idx_expr: ir.Expr, upper: ir.Expr) -> bool:
-  """Recognize ``select((idx < 0), (idx + upper), idx)`` when ``idx`` is already non-negative."""
+  """Recognize `select((idx < 0), (idx + upper), idx)` when `idx` is already non-negative."""
   if not (isinstance(e, ir.Prim) and e.op == "select" and len(e.args) == 3):
     return False
   cond, t_br, f_br = e.args
@@ -170,9 +170,9 @@ def _rewrite_stmt_for_filter_fusion(
   n_expr: ir.Expr,
   known_eq_to_i: dict[int, ir.Expr],
 ) -> ssa.Stmt | None:
-  """Rewrite one statement inside ``ssa.Reduce.body`` for ``Reduce(Expand(0/1, p)) -> Reduce(where=p)``.
+  """Rewrite one statement inside `ssa.Reduce.body` for `Reduce(Expand(0/1, p)) -> Reduce(where=p)`.
 
-  Returns ``None`` if the statement becomes a provably redundant bounds check or alias.
+  Returns `None` if the statement becomes a provably redundant bounds check or alias.
   """
   if isinstance(stmt, ssa.Const):
     v = _replace_tensor_get_1d(stmt.value, idx_tensor, k_var, i_filter)
@@ -262,11 +262,11 @@ def _subst_ssa_in_stmt(stmt: ssa.Stmt, ssa_map: dict[int, ir.Expr]) -> ssa.Stmt:
 
 
 def _fuse_expand_reduce_in_block(block: list[ssa.Stmt], use_counts: dict[int, int]) -> bool:
-  """Apply ``Reduce(Expand(0/1, p), body) -> Reduce(body, where=p)`` within ``block``.
+  """Apply `Reduce(Expand(0/1, p), body) -> Reduce(body, where=p)` within `block`.
 
-  Also supports chained filters (fusing ``Expand(0/1, p1)`` into an already-guarded
-  ``Reduce(pre=pre2, where=p2)`` via short-circuiting ``ssa.If`` + ``ssa.Phi``).
-  Returns ``True`` if any rewrite was applied.
+  Also supports chained filters (fusing `Expand(0/1, p1)` into an already-guarded
+  `Reduce(pre=pre2, where=p2)` via short-circuiting `ssa.If` + `ssa.Phi`).
+  Returns `True` if any rewrite was applied.
   """
   changed = False
   i = 0
@@ -496,8 +496,8 @@ class _TensorUseSite:
 
 
 def _is_axis_reordering_map(prod: ssa.Map) -> bool:
-  """True when a 2-D+ ``ssa.Map`` reads a 2-D+ tensor with a different innermost axis
-  (e.g. ``np.ascontiguousarray(c.T)``), so rematerializing it into a loop would turn
+  """True when a 2-D+ `ssa.Map` reads a 2-D+ tensor with a different innermost axis
+  (e.g. `np.ascontiguousarray(c.T)`), so rematerializing it into a loop would turn
   coalesced stride-1 reads into repeated strided reads."""
   if len(prod.indices) < 2:
     return False
@@ -535,12 +535,12 @@ def _analyze_tensor_remat_uses(
   target: ssa.Val,
   producer_cf_path: tuple[tuple[str, int], ...],
 ) -> tuple[bool, list[_TensorUseSite]]:
-  """Inspect every occurrence of ``target`` across ``fn.body``.
+  """Inspect every occurrence of `target` across `fn.body`.
 
-  Returns ``(all_valid, sites)`` where ``all_valid`` is True iff every
-  occurrence of ``target`` in ``fn.body`` is a spliceable
-  ``TensorGet(target, coords)`` inside ``ssa.Map`` / ``ssa.Reduce`` /
-  ``ssa.Expand`` / ``ssa.Scatter`` with ``len(coords) == rank(target)``.
+  Returns `(all_valid, sites)` where `all_valid` is True iff every
+  occurrence of `target` in `fn.body` is a spliceable
+  `TensorGet(target, coords)` inside `ssa.Map` / `ssa.Reduce` /
+  `ssa.Expand` / `ssa.Scatter` with `len(coords) == rank(target)`.
   """
   assert isinstance(target.ty, TensorType)
   target_rank = len(target.ty.shape)
@@ -930,7 +930,7 @@ def _collect_candidate_maps(
   cf_path: tuple[tuple[str, int], ...],
   out: list[tuple[ssa.Map, tuple[tuple[str, int], ...]]],
 ) -> None:
-  """Collect pure single-result ``ssa.Map`` statements from top-level and structured CF blocks (innermost first)."""
+  """Collect pure single-result `ssa.Map` statements from top-level and structured CF blocks (innermost first)."""
   for s in block:
     if isinstance(s, ssa.ForRange):
       _collect_candidate_maps(s.body, (*cf_path, ("loop", id(s.body))), out)
@@ -946,17 +946,17 @@ def _collect_candidate_maps(
 def ssa_rematerialize_expanding_maps(fn: ssa.Function) -> bool:
   """Rematerialize pure cheap pointwise maps and strictly expanding maps into their consumers.
 
-  For any pure, unordered, non-escaping single-result ``ssa.Map`` ``P`` defining
-  ``%t: TensorType(elt, S)`` whose uses are exclusively ``TensorGet(%t, coords)``
-  inside ``ssa.Map`` / ``ssa.Reduce`` / ``ssa.Expand`` / ``ssa.Scatter``
-  (including across ``ssa.ForRange`` / ``ssa.If`` / ``ssa.While`` bodies),
-  rematerializes ``P`` into every consumer site when:
+  For any pure, unordered, non-escaping single-result `ssa.Map` `P` defining
+  `%t: TensorType(elt, S)` whose uses are exclusively `TensorGet(%t, coords)`
+  inside `ssa.Map` / `ssa.Reduce` / `ssa.Expand` / `ssa.Scatter`
+  (including across `ssa.ForRange` / `ssa.If` / `ssa.While` bodies),
+  rematerializes `P` into every consumer site when:
 
-  (a) ``P`` is a cheap pointwise map (no nested operators/control flow,
-      ``ssa_map_cost(P) <= CHEAP_FUSE_COST``) with bounded fan-out and no
+  (a) `P` is a cheap pointwise map (no nested operators/control flow,
+      `ssa_map_cost(P) <= CHEAP_FUSE_COST`) with bounded fan-out and no
       contraction-axis amplification; OR
-  (b) ``P`` is a strictly expanding map (:func:`is_expanding_map`) whose
-      consumers each reduce along at least one axis of ``S`` without outer-axis
+  (b) `P` is a strictly expanding map (`is_expanding_map`) whose
+      consumers each reduce along at least one axis of `S` without outer-axis
       amplification, with bounded fan-out (preserving single-axis same-block
       contractions for downstream tiled BLAS / monoidal-tile lowering).
   """
@@ -1037,7 +1037,7 @@ def ssa_rematerialize_expanding_maps(fn: ssa.Function) -> bool:
 
 
 def _lit_const_value(ld: ssa.LiteralTensor | None) -> tuple[bool, object]:
-  """If ``ld`` fills uniformly with a compile-time constant, return ``(True, value)``."""
+  """If `ld` fills uniformly with a compile-time constant, return `(True, value)`."""
   if ld is None:
     return False, None
   if ld.zero and ld.fill_value is None:
@@ -1070,13 +1070,13 @@ def _rewrite_identity_scatter_to_map(
   *,
   fast_math: bool = False,
 ) -> bool:
-  """Rewrite bijective identity ``ssa.Scatter`` statements (``where is None``, ``dests == indices``,
-  ``shape == init_tensor.shape``) into pure ``ssa.Map`` statements for any update combiner
-  (``assign``, primitive binary ops via ``PRIMITIVE_AXIOMS``, or user-defined ``Fold`` / carries).
+  """Rewrite bijective identity `ssa.Scatter` statements (`where is None`, `dests == indices`,
+  `shape == init_tensor.shape`) into pure `ssa.Map` statements for any update combiner
+  (`assign`, primitive binary ops via `PRIMITIVE_AXIOMS`, or user-defined `Fold` / carries).
 
-  Because each destination coordinate is visited exactly once, combining ``init[idx]`` with the
-  contributed value in a ``Map`` is semantically identical while eliminating scatter atomics,
-  privatization, redundant identity-initialized ``LiteralTensor``s, and unlocking Map fusion.
+  Because each destination coordinate is visited exactly once, combining `init[idx]` with the
+  contributed value in a `Map` is semantically identical while eliminating scatter atomics,
+  privatization, redundant identity-initialized `LiteralTensor`s, and unlocking Map fusion.
   """
   from ..syntax import ops
   from ..transforms.algebraic_properties import lookup_primitive_axiom
@@ -1198,7 +1198,7 @@ def _rewrite_identity_scatter_to_map(
 
 
 def _collect_protected_backing_bufs(fn: ssa.Function) -> set[int]:
-  """Collect ``ir.Var`` UIDs that may still be referenced outside pure SSA (e.g. legacy statements or results)."""
+  """Collect `ir.Var` UIDs that may still be referenced outside pure SSA (e.g. legacy statements or results)."""
   protected: set[int] = set(fn.legacy_bufs)
   for r in fn.results:
     if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):

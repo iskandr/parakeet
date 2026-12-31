@@ -35,7 +35,7 @@ def _path_key(path: Path) -> Path:
 
 
 def _is_mount_noexec(path: Path) -> bool:
-  """Return True if ``path`` sits on a POSIX mount with ``ST_NOEXEC`` set."""
+  """Return True if `path` sits on a POSIX mount with `ST_NOEXEC` set."""
   st_noexec = getattr(os, "ST_NOEXEC", 0)
   if not st_noexec or not hasattr(os, "statvfs"):
     return False
@@ -117,12 +117,12 @@ def cache_dir() -> Path:
 
 
 def core_cache_dir() -> Path:
-  """Persistent core/runtime cache namespace (``PARAKEET_CACHE_DIR/core/``).
+  """Persistent core/runtime cache namespace (`PARAKEET_CACHE_DIR/core/`).
 
-  Stores compiler-owned support artifacts that survive :func:`clear_cache` by
-  default: unified precompiled headers, ``-O3`` runtime support objects
-  (``pool.o``, ``gemm.o``, ``linalg.o``), threading/CUDA runtime libraries,
-  core GPU binaries, and Tier-1 outlined ``@core_op`` binaries.
+  Stores compiler-owned support artifacts that survive `clear_cache` by
+  default: unified precompiled headers, `-O3` runtime support objects
+  (`pool.o`, `gemm.o`, `linalg.o`), threading/CUDA runtime libraries,
+  core GPU binaries, and Tier-1 outlined `@core_op` binaries.
   """
   d = cache_dir() / "core"
   d.mkdir(parents=True, exist_ok=True)
@@ -130,9 +130,9 @@ def core_cache_dir() -> Path:
 
 
 def user_cache_dir() -> Path:
-  """User specialization cache namespace (``PARAKEET_CACHE_DIR/user/``).
+  """User specialization cache namespace (`PARAKEET_CACHE_DIR/user/`).
 
-  Stores compiled user ``@par.jit`` modules, alpha-canonical CPU worker ``.o``
+  Stores compiled user `@par.jit` modules, alpha-canonical CPU worker `.o`
   objects, user CUDA CUBINs, CUDA simulator binaries, and failed-compile dumps.
   """
   d = cache_dir() / "user"
@@ -141,7 +141,7 @@ def user_cache_dir() -> Path:
 
 
 def _unlink_tree_files(directory: Path) -> int:
-  """Delete every regular file inside ``directory`` recursively, returning the count removed."""
+  """Delete every regular file inside `directory` recursively, returning the count removed."""
   removed = 0
   if not directory.is_dir():
     return 0
@@ -198,12 +198,12 @@ def _clear_namespace_dir(
 def clear_cache(*, include_core: bool = False) -> int:
   """Delete cached user compiled modules and binaries; returns the number of files removed.
 
-  By default (``include_core=False``) this clears ``PARAKEET_CACHE_DIR/user/``
-  (and any legacy flat ``parakeet_*`` / ``pk_*`` / ``failed_*`` files directly
-  under ``PARAKEET_CACHE_DIR``) while preserving ``PARAKEET_CACHE_DIR/core/``.
-  Pass ``include_core=True`` to also clear ``PARAKEET_CACHE_DIR/core/``
+  By default (`include_core=False`) this clears `PARAKEET_CACHE_DIR/user/`
+  (and any legacy flat `parakeet_*` / `pk_*` / `failed_*` files directly
+  under `PARAKEET_CACHE_DIR`) while preserving `PARAKEET_CACHE_DIR/core/`.
+  Pass `include_core=True` to also clear `PARAKEET_CACHE_DIR/core/`
   (precompiled headers, runtime libraries, core GPU binaries, and Tier-1
-  ``@core_op`` binaries) and reset in-memory core cache handles.
+  `@core_op` binaries) and reset in-memory core cache handles.
   """
   n = 0
   cdir = cache_dir()
@@ -324,10 +324,10 @@ def _accepts(cc: tuple[str, ...], kind: str, flags: list[str]) -> bool:
 
 
 def _darwin_arch_flags(kind: str, machine: str | None = None) -> tuple[str, ...]:
-  """Return explicit ``("-arch", <machine>)`` for macOS Clang builds.
+  """Return explicit `("-arch", <machine>)` for macOS Clang builds.
 
-  Prevents Rosetta 2 / universal2 ``dlopen`` architecture mismatches when
-  ``/usr/bin/clang`` defaults to a different slice than the running Python.
+  Prevents Rosetta 2 / universal2 `dlopen` architecture mismatches when
+  `/usr/bin/clang` defaults to a different slice than the running Python.
   """
   if sys.platform != "darwin" or kind != "clang":
     return ()
@@ -395,9 +395,9 @@ def _probe_disk_put(kind_tag: str, key_str: str, payload) -> None:
 def _probe_compiler(cc_setting: str | None) -> tuple[tuple[str, ...], str, str, str | None, bool, tuple[str, ...]]:
   """Discover and probe compiler binary capabilities once per compiler setting.
 
-  Avoids re-spawning ``--version`` and flag-probe subprocesses whenever
-  ``opt_level``, ``fast_math``, ``portable``, or ``cflags`` vary within the
-  same process, and persists verified probe results under ``core/`` keyed by
+  Avoids re-spawning `--version` and flag-probe subprocesses whenever
+  `opt_level`, `fast_math`, `portable`, or `cflags` vary within the
+  same process, and persists verified probe results under `core/` keyed by
   compiler binary stat metadata and host CPU/OS identity so fresh processes
   skip repeated probe spawns.
   """
@@ -540,7 +540,7 @@ def _extract_native_probe_flags(flags: tuple[str, ...]) -> tuple[str, ...]:
 
 @functools.lru_cache(maxsize=4)
 def _os_cpu_isa_fingerprint() -> str:
-  """Fallback CPU ISA summary when compiler ``-dM -E`` probing is unavailable."""
+  """Fallback CPU ISA summary when compiler `-dM -E` probing is unavailable."""
   try:
     if sys.platform.startswith("linux") and Path("/proc/cpuinfo").is_file():
       tokens: set[str] = set()
@@ -574,12 +574,12 @@ def _os_cpu_isa_fingerprint() -> str:
 
 @functools.lru_cache(maxsize=16)
 def _resolve_native_cpu_isa(cc: tuple[str, ...], kind: str, target_flags: tuple[str, ...]) -> str:
-  """Resolve ``-march=native`` / ``-mcpu=native`` into a deterministic ISA hash.
+  """Resolve `-march=native` / `-mcpu=native` into a deterministic ISA hash.
 
-  Uses the compiler's own predefined target/ISA macros (``-dM -E -x c -``),
+  Uses the compiler's own predefined target/ISA macros (`-dM -E -x c -`),
   which captures exact enabled vector/architecture extensions (AVX2 vs AVX-512,
   ARMv8.x/SVE/dotprod, etc.) identically across homogeneous cluster nodes while
-  isolating heterogeneous nodes sharing an NFS cache from ``SIGILL``.
+  isolating heterogeneous nodes sharing an NFS cache from `SIGILL`.
   """
   if kind in ("gcc", "clang"):
     isa_key: str | None = None
@@ -641,7 +641,7 @@ def supports_simd_pragmas() -> bool:
 
 
 def _publish_file(tmp_path: Path, dst: Path) -> None:
-  """Atomically publish ``tmp_path`` to ``dst`` without clobbering an existing immutable inode."""
+  """Atomically publish `tmp_path` to `dst` without clobbering an existing immutable inode."""
   dst.parent.mkdir(parents=True, exist_ok=True)
   try:
     os.link(tmp_path, dst)
@@ -659,11 +659,11 @@ def _publish_file(tmp_path: Path, dst: Path) -> None:
 
 
 def _get_prelude_pch(tc: Toolchain, prelude_text: str) -> Path | None:
-  """Build or reuse a content-addressed precompiled header for ``prelude_text``.
+  """Build or reuse a content-addressed precompiled header for `prelude_text`.
 
-  Returns the ``.h.pch`` (clang) or ``.h.gch`` (gcc) path on success, or ``None``
+  Returns the `.h.pch` (clang) or `.h.gch` (gcc) path on success, or `None`
   on unsupported toolchains (e.g. MSVC) or any PCH compilation failure so callers
-  fall back cleanly to emitting ``prelude_text`` inline.
+  fall back cleanly to emitting `prelude_text` inline.
   """
   if tc.kind not in ("clang", "gcc"):
     return None
@@ -839,7 +839,7 @@ def _worker_tc_key(tc: Toolchain, uses_gemm: bool = False) -> str:
 
 
 def has_cached_worker(syms: list[str], *, uses_gemm: bool = False) -> bool:
-  """Return True if at least one canonical CPU worker ``.o`` in ``syms`` is already on disk."""
+  """Return True if at least one canonical CPU worker `.o` in `syms` is already on disk."""
   if not syms or os.name == "nt":
     return False
   try:
@@ -871,8 +871,8 @@ def _compile_split_workers(
   uses_gemm: bool,
   uses_linalg: bool = False,
 ) -> bool:
-  """Compile ``entry_src`` (at ``entry_opt_level`` when cold) and all cache-missed
-  alpha-canonical CPU workers (at full ``tc`` optimization) in parallel using shared
+  """Compile `entry_src` (at `entry_opt_level` when cold) and all cache-missed
+  alpha-canonical CPU workers (at full `tc` optimization) in parallel using shared
   precompiled headers, caching heavy workers individually and batching small misses
   into multi-worker translation units to minimize compiler process spawns."""
   from concurrent.futures import ThreadPoolExecutor
@@ -1030,12 +1030,12 @@ def compile_shared(
   output_path: Path | None = None,
   cache_key: str = "",
 ) -> Path:
-  """Compile ``source`` into a shared library; returns the (cached) path.
+  """Compile `source` into a shared library; returns the (cached) path.
 
-  ``namespace`` selects ``"user"`` (``PARAKEET_CACHE_DIR/user/``) or ``"core"``
-  (``PARAKEET_CACHE_DIR/core/``). When ``output_path`` is supplied, the
+  `namespace` selects `"user"` (`PARAKEET_CACHE_DIR/user/`) or `"core"`
+  (`PARAKEET_CACHE_DIR/core/`). When `output_path` is supplied, the
   compiled shared library is published directly to that path (e.g. inside
-  ``core/core_ops/``). Pass ``cache_key`` to fold external-header or library
+  `core/core_ops/`). Pass `cache_key` to fold external-header or library
   versions into the cache digest.
   """
   if namespace not in ("user", "core"):
@@ -1153,7 +1153,7 @@ def compile_shared(
 
 
 def _is_noexec_error(exc: OSError) -> bool:
-  """Return True if a ``ctypes.CDLL`` failure indicates a ``noexec`` / permission-blocked mount."""
+  """Return True if a `ctypes.CDLL` failure indicates a `noexec` / permission-blocked mount."""
   if isinstance(exc, PermissionError):
     return True
   if getattr(exc, "errno", None) in (errno.EPERM, errno.EACCES):
@@ -1172,7 +1172,7 @@ def _is_noexec_error(exc: OSError) -> bool:
 
 
 def _copy_for_exec(src: Path, target_root: Path) -> Path:
-  """Copy ``src`` into an executable fallback cache directory with an immutable content-addressed path."""
+  """Copy `src` into an executable fallback cache directory with an immutable content-addressed path."""
   ns = "core" if src.parent.name in ("core", "core_ops") else "user"
   exec_dir = target_root / ns / "exec_fallback"
   exec_dir.mkdir(parents=True, exist_ok=True)
@@ -1244,12 +1244,12 @@ def load_c_bridge(
 ) -> ctypes.CDLL:
   """Compile (cached) and load an optional packaged C bridge shared library.
 
-  Compiles ``c_path`` into ``PARAKEET_CACHE_DIR/<namespace>/`` (default
-  ``"core"``), appends ``-I`` (or ``/I`` on MSVC) for ``include_dirs`` and
-  ``-ldl`` on Linux when ``use_dlopen=True``, caches loaded ``CDLL`` handles
+  Compiles `c_path` into `PARAKEET_CACHE_DIR/<namespace>/` (default
+  `"core"`), appends `-I` (or `/I` on MSVC) for `include_dirs` and
+  `-ldl` on Linux when `use_dlopen=True`, caches loaded `CDLL` handles
   by resolved artifact path, and translates missing source/headers, missing
-  compiler, compile failures, and ``noexec`` / load errors into
-  :class:`BackendUnavailable`.
+  compiler, compile failures, and `noexec` / load errors into
+  `BackendUnavailable`.
   """
   src_path = Path(c_path)
   if not src_path.is_file():

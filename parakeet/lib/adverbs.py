@@ -2,7 +2,7 @@
 
 Inside compiled code these are fused with their function arguments.  Called
 directly from Python they compile a small wrapper on the fly, so
-``parakeet.map(f, x)`` works without decorating anything.
+`parakeet.map(f, x)` works without decorating anything.
 """
 
 from __future__ import annotations
@@ -168,7 +168,7 @@ def _arrayish(el, v):
 
 
 def _prepare(el, a: ArrayVal) -> ArrayVal:
-  """Make ``a`` safe to slice once per iteration of a data-parallel loop."""
+  """Make `a` safe to slice once per iteration of a data-parallel loop."""
   if a.buf is None and a.cost > CHEAP_COST:
     a = el.as_concrete(a)
   el.consume(a)
@@ -185,9 +185,9 @@ def _axis_arg(el, axis, what: str = "axis"):
 
 @libfunction("map")
 def map(el, f, *args, axis=0):  # noqa: A001
-  """Apply ``f`` to every element along ``axis`` of the argument arrays.
+  """Apply `f` to every element along `axis` of the argument arrays.
 
-  With ``axis=None`` the function is applied to every scalar element (with
+  With `axis=None` the function is applied to every scalar element (with
   broadcasting).  Non-array arguments are passed to every call unchanged."""
   from ..ragged import RaggedArray
 
@@ -306,19 +306,19 @@ def map(el, f, *args, axis=0):  # noqa: A001
 
 
 each = map
-"""Alias for :func:`map`: apply a function in parallel along an axis (or element-wise)."""
-_MAP = map  # the adverbs below take a keyword argument called ``map``
+"""Alias for `map`: apply a function in parallel along an axis (or element-wise)."""
+_MAP = map  # the adverbs below take a keyword argument called `map`
 
 
 @libfunction("allpairs")
 def allpairs(el, f, x, y, axis=0):
-  """``result[i, j] = f(x[i], y[j])`` for all pairs of elements along ``axis``."""
+  """`result[i, j] = f(x[i], y[j])` for all pairs of elements along `axis`."""
   return outer_map.impl(el, f, x, y, axis=axis)
 
 
 @libfunction("outer_map")
 def outer_map(el, f, *args, axis=0, axes=None):
-  """Apply ``f`` to every combination of elements of the argument arrays."""
+  """Apply `f` to every combination of elements of the argument arrays."""
   if axes is not None:
     axis = axes
   ax = _axis_arg(el, axis)
@@ -361,12 +361,12 @@ def _as_combiner_ufunc(f):
 
 
 def _is_scalar_elementwise_combiner(el, combine, x: ArrayVal, axis: int, init) -> bool:
-  """Return True iff ``combine`` acts purely element-wise on scalars along ``axis``.
+  """Return True iff `combine` acts purely element-wise on scalars along `axis`.
 
-  Allows ``par.reduce(custom_fn, arr, axis=k)`` (e.g. custom ``lse``) to lower to
-  a fusible ``IndexMap(IndexReduce(..., combine=...))`` while keeping non-scalar
-  or cross-element array combiners (e.g. ``a @ b``, ``np.dot``, ``a + b[::-1]``)
-  on the ``reduce_arrays`` fallback.
+  Allows `par.reduce(custom_fn, arr, axis=k)` (e.g. custom `lse`) to lower to
+  a fusible `IndexMap(IndexReduce(..., combine=...))` while keeping non-scalar
+  or cross-element array combiners (e.g. `a @ b`, `np.dot`, `a + b[::-1]`)
+  on the `reduce_arrays` fallback.
   """
   from ..errors import CompileError
   from ..ndtypes import BufType
@@ -475,7 +475,7 @@ def _is_scalar_elementwise_combiner(el, combine, x: ArrayVal, axis: int, init) -
 
 
 def _is_scalar_structured_combiner(el, combine, x: ArrayVal, axis: int, init) -> bool:
-  """True when a structured scalar-seeded ``combine(state, elem)`` operates on scalar lane elements."""
+  """True when a structured scalar-seeded `combine(state, elem)` operates on scalar lane elements."""
   from ..errors import CompileError
   from ..ndtypes import BufType
 
@@ -642,13 +642,13 @@ def _reduce(el, f, x, init, axis, what: str):
 
 
 def _zipped(el, xs: tuple, init, fn, axis, what: str):
-  """The sequence an adverb folds over: one array, or ``fn`` mapped over
+  """The sequence an adverb folds over: one array, or `fn` mapped over
   several (never built: the map fuses into the fold).  A trailing scalar
-  after a single array is the old positional ``init``.
+  after a single array is the old positional `init`.
 
-  Returns ``(seq, init, fold_axis)``: when ``fn`` is mapped along an axis,
-  :func:`map` stacks its per-slice results onto leading axis ``0``, so the
-  subsequent fold must consume axis ``0`` rather than the original ``axis``."""
+  Returns `(seq, init, fold_axis)`: when `fn` is mapped along an axis,
+  `map` stacks its per-slice results onto leading axis `0`, so the
+  subsequent fold must consume axis `0` rather than the original `axis`."""
   xs = list(xs)
   if init is None and len(xs) == 2 and fn is None and isinstance(xs[1], Expr):
     init = xs.pop()
@@ -682,10 +682,10 @@ def _select_tree(vals: list[Expr], idx: Expr, lo: int, hi: int) -> Expr:
 
 
 def _packed_const_array(el, elt, cshape: tuple[int, ...], scalars: list[Expr]) -> ArrayVal:
-  """Build a zero-Alloc delayed fixed-size ArrayVal backed by ``scalars``.
+  """Build a zero-Alloc delayed fixed-size ArrayVal backed by `scalars`.
 
   Constant-index reads fold straight to the underlying register scalar; dynamic
-  reads lower to a pure balanced ``select`` tree (no heap allocation).
+  reads lower to a pure balanced `select` tree (no heap allocation).
   """
   shape = tuple(Const(d, I) for d in cshape)
   strides: list[int] = [1] * len(cshape)
@@ -708,8 +708,8 @@ def _packed_const_array(el, elt, cshape: tuple[int, ...], scalars: list[Expr]) -
 
 def _flatten_fold_state(el, v, what: str = "fold", expected_tree=None):
   """Flatten a tuple/NamedTuple of scalars and small fixed-size arrays into
-  ``(schema_tree, flat_scalars)``.  When ``expected_tree`` is supplied (e.g.
-  from ``init``), dynamic slices whose runtime shape equals the expected
+  `(schema_tree, flat_scalars)`.  When `expected_tree` is supplied (e.g.
+  from `init`), dynamic slices whose runtime shape equals the expected
   compile-time shape are runtime-checked and unpacked cleanly."""
   from ..syntax.records import record_type
 
@@ -830,8 +830,8 @@ def _same_fold_schema(a, b) -> bool:
 
 
 def _flatten_emit_output(el, v):
-  """Flatten an ``emit`` return value (scalar, fixed-size array, or tuple/NamedTuple thereof)
-  into ``(out_tree, leaves)`` where each leaf is ``(elt, cshape, scalars_list)``."""
+  """Flatten an `emit` return value (scalar, fixed-size array, or tuple/NamedTuple thereof)
+  into `(out_tree, leaves)` where each leaf is `(elt, cshape, scalars_list)`."""
   from ..syntax.records import record_type
 
   leaves: list[tuple] = []
@@ -881,8 +881,8 @@ def _rebuild_emit_output(tree, arrays: list[ArrayVal]):
 def _inspect_fold_state(el, v, what: str = "fold", expected_tree=None):
   """Inspect a tuple/record fold state without unpacking fixed-size array elements.
 
-  Returns ``(schema_tree, leaves, total_scalar_fields)`` where each leaf is an
-  ``Expr`` (for scalar / 0-d array fields) or an ``ArrayVal`` (for N-d fixed-size
+  Returns `(schema_tree, leaves, total_scalar_fields)` where each leaf is an
+  `Expr` (for scalar / 0-d array fields) or an `ArrayVal` (for N-d fixed-size
   array fields).
   """
   from ..syntax.records import record_type
@@ -979,10 +979,10 @@ def _rebuild_fold_leaves(tree, leaves: list):
 
 
 def _flatten_emit_leaves(el, v):
-  """Flatten an ``emit`` return value into ``(out_tree, leaves)`` without unrolling arrays.
+  """Flatten an `emit` return value into `(out_tree, leaves)` without unrolling arrays.
 
-  Each leaf is ``(elt, cshape, value)`` where ``value`` is a scalar ``Expr`` when
-  ``cshape == ()`` or an ``ArrayVal`` otherwise.
+  Each leaf is `(elt, cshape, value)` where `value` is a scalar `Expr` when
+  `cshape == ()` or an `ArrayVal` otherwise.
   """
   from ..syntax.records import record_type
 
@@ -1019,7 +1019,7 @@ def _flatten_emit_leaves(el, v):
 
 
 def _fold_impl(el, lift_cb, merge_cb, x, init=None, *, axis=None, indexed=False, emit_cb=None, _proven_op=None):
-  """Internal implementation of :func:`fold` accepting host IR-builder callbacks."""
+  """Internal implementation of `fold` accepting host IR-builder callbacks."""
   from ..syntax import ir
   from ..transforms.algebraic_properties import analyze_combiner_ir, infer_fold_sign_fields
 
@@ -1062,7 +1062,7 @@ def _fold_impl(el, lift_cb, merge_cb, x, init=None, *, axis=None, indexed=False,
       el.loop_depth -= 1
 
   def build_wide_lane_state(arr):
-    """Addressable buffer-backed lane fold for states exceeding ``MAX_FOLD_CARRIES``."""
+    """Addressable buffer-backed lane fold for states exceeding `MAX_FOLD_CARRIES`."""
 
     def _check_pure_region(start_idx: int) -> None:
       emitted = el.block[start_idx:]
@@ -1381,12 +1381,12 @@ def fold(el, lift, merge, x, init=None, *, axis=None, indexed=False, emit=None):
 
 @libfunction("reduce")
 def reduce(el, f, *xs, init=None, axis=None, map=None):  # noqa: A001, A002
-  """Fold ``f`` over the elements of an array or structured tuple/record of arrays.
+  """Fold `f` over the elements of an array or structured tuple/record of arrays.
 
-  With ``map=g`` and several arrays, the fold is over ``g(x1[i], ..., xn[i])``:
-  ``reduce(add, x, y, map=multiply)`` is a dot product, and no array of
+  With `map=g` and several arrays, the fold is over `g(x1[i], ..., xn[i])`:
+  `reduce(add, x, y, map=multiply)` is a dot product, and no array of
   products is ever built. Passing a tuple or record of equal-shape arrays
-  ``reduce(comb, (a, b))`` folds multi-field states directly and lowers
+  `reduce(comb, (a, b))` folds multi-field states directly and lowers
   associative combiners proven by IR analysis to parallel reductions."""
   x, init, fold_axis = _zipped(el, xs, init, map, axis, "reduce")
   if not isinstance(x, ArrayVal):
@@ -1409,9 +1409,9 @@ def _functools_reduce(el, f, x, initial=None):  # noqa: D401
 
 
 def _flatten_structured_reduce_input(el, x):
-  """Flatten a tuple or record of equal-shape arrays (rank >= 1) into ``(schema_tree, arrays, shape)``.
+  """Flatten a tuple or record of equal-shape arrays (rank >= 1) into `(schema_tree, arrays, shape)`.
 
-  Returns ``None`` if ``x`` is not a structured container of arrays.
+  Returns `None` if `x` is not a structured container of arrays.
   """
   from ..syntax.records import record_type
 
@@ -1463,10 +1463,10 @@ def _flatten_structured_reduce_input(el, x):
 def _reduce_structured(el, f, x, init, axis, what: str):
   """Structured reduction over a tuple or record of equal-shape arrays.
 
-  Supports homogeneous state combiners ``(a, b) -> state`` via :class:`~parakeet.syntax.ir.IndexReduce`
-  with full algebraic-property analysis (:func:`analyze_combiner_ir`), as well as
-  heterogeneous ``init`` states (e.g. scalar or differing-arity accumulator) via a
-  structured sequential fold, across ``axis=None``, single ``axis=k``, or tuple ``axis``.
+  Supports homogeneous state combiners `(a, b) -> state` via `IndexReduce`
+  with full algebraic-property analysis (`analyze_combiner_ir`), as well as
+  heterogeneous `init` states (e.g. scalar or differing-arity accumulator) via a
+  structured sequential fold, across `axis=None`, single `axis=k`, or tuple `axis`.
   """
   from ..ndtypes import join
   from ..syntax import ir
@@ -1738,9 +1738,9 @@ def _reduce_structured(el, f, x, init, axis, what: str):
 
 
 def _flatten_structured_scan_input(el, x):
-  """Flatten a tuple or record of equal-length 1-d arrays into ``(schema_tree, arrays, length)``.
+  """Flatten a tuple or record of equal-length 1-d arrays into `(schema_tree, arrays, length)`.
 
-  Returns ``None`` if ``x`` is not a structured container of 1-d arrays.
+  Returns `None` if `x` is not a structured container of 1-d arrays.
   """
   from ..syntax.records import record_type
 
@@ -1823,9 +1823,9 @@ def _same_structured_scan_tree(state_tree, in_tree) -> bool:
 def _scan_structured(el, f, x, init, emit=None):
   """Structured 1-d scan over a tuple or record of equal-length 1-d arrays.
 
-  Proves combiner associativity with :func:`analyze_combiner_ir`; when every
+  Proves combiner associativity with `analyze_combiner_ir`; when every
   coupled state group is associative, lowers as a parallel 2-pass chunked
-  :class:`~parakeet.syntax.ir.IndexScan` with ``carries``.
+  `IndexScan` with `carries`.
   """
   from ..syntax import ir
   from ..transforms.algebraic_properties import analyze_combiner_ir, infer_fold_sign_fields
@@ -1913,7 +1913,7 @@ def _scan_structured(el, f, x, init, emit=None):
 
 
 def _project_structured_scan_output(el, out, emit):
-  """Apply ``emit`` pointwise to each state in a structured-array scan output."""
+  """Apply `emit` pointwise to each state in a structured-array scan output."""
   from ..syntax.records import record_type
 
   arrays: list[ArrayVal] = []
@@ -1938,11 +1938,11 @@ def _project_structured_scan_output(el, out, emit):
 
 
 def _scan_entry(el, f, *xs, init=None, axis=0, map=None, emit=None):  # noqa: A002
-  """Running fold: ``result[i] = f(result[i - 1], x[i])``.
+  """Running fold: `result[i] = f(result[i - 1], x[i])`.
 
-  ``map=g`` folds over ``g(x1[i], ..., xn[i])`` for several arrays, and
-  ``emit=h`` gives ``h`` of each running value instead of the value itself.
-  Supports scalar, tuple, and dataclass/record states (including ``MaskedArray``)."""
+  `map=g` folds over `g(x1[i], ..., xn[i])` for several arrays, and
+  `emit=h` gives `h` of each running value instead of the value itself.
+  Supports scalar, tuple, and dataclass/record states (including `MaskedArray`)."""
   x, init, fold_axis = _zipped(el, xs, init, map, axis, "scan")
   ax = _axis_arg(el, fold_axis)
   if not isinstance(x, ArrayVal) and (ax is None or ax == 0):
@@ -1958,7 +1958,7 @@ def _scan_entry(el, f, *xs, init=None, axis=0, map=None, emit=None):  # noqa: A0
 
 
 scan = LibFunction("scan", _scan_entry)
-"""Running prefix fold ``scan(f, *args, init=None, axis=0, map=None, emit=None)`` compiling associative combiners to parallel 3-stage prefix scans."""
+"""Running prefix fold `scan(f, *args, init=None, axis=0, map=None, emit=None)` compiling associative combiners to parallel 3-stage prefix scans."""
 
 
 def _scan(el, f, x, init, axis):
@@ -1981,7 +1981,7 @@ def _scan(el, f, x, init, axis):
 
 
 def _scan_axis_structured(el, x: ArrayVal, k: int, combine, init):
-  """Structured running fold along axis ``k`` of a multi-dimensional array."""
+  """Structured running fold along axis `k` of a multi-dimensional array."""
   from ..syntax.ir import Carry, Fold, IndexScan, Store, Var
 
   parsed = core._try_flatten_scalar_tree(el, init, "scan")
@@ -2053,8 +2053,8 @@ def _scan_axis_structured(el, x: ArrayVal, k: int, combine, init):
 
 
 def scan_axis(el, x: ArrayVal, k: int, combine, init=None):
-  """Running fold along axis ``k`` of a multi-dimensional array: a map of
-  :class:`~parakeet.syntax.ir.IndexScan` statements."""
+  """Running fold along axis `k` of a multi-dimensional array: a map of
+  `IndexScan` statements."""
   from ..ndtypes import join
   from ..syntax.ir import Fold, IndexScan, Store, Var
 
@@ -2110,8 +2110,8 @@ def scan_axis(el, x: ArrayVal, k: int, combine, init=None):
 
 
 def _accepts_unpacked_index(f, ndim: int) -> bool:
-  """True when ``f`` should receive ``(i, j, ...)`` as ``ndim`` separate arguments
-  rather than a single index tuple ``ij``."""
+  """True when `f` should receive `(i, j, ...)` as `ndim` separate arguments
+  rather than a single index tuple `ij`."""
   import inspect
 
   from ..syntax.values import Closure, Partial, PyFunc
@@ -2159,10 +2159,10 @@ def _index_args(f, idx, scalar_index: bool) -> list:
 
 @libfunction("imap")
 def imap(el, f, shape):
-  """Array of the given ``shape`` with ``result[i, j, ...] = f(i, j, ...)``.
+  """Array of the given `shape` with `result[i, j, ...] = f(i, j, ...)`.
 
-  When ``shape`` is a tuple of length ``r >= 2``, ``f`` may take either ``r``
-  index arguments (``lambda i, j: ...``) or a single index tuple (``lambda ij: ...``)."""
+  When `shape` is a tuple of length `r >= 2`, `f` may take either `r`
+  index arguments (`lambda i, j: ...`) or a single index tuple (`lambda ij: ...`)."""
   scalar_index = isinstance(shape, Expr) or (isinstance(shape, ArrayVal) and shape.rank == 0)
   dims = el.check_dims(el.shape_tuple(shape, "the shape passed to imap"))
   return build_map(el, dims, lambda idx: el.call(f, _index_args(f, idx, scalar_index)), "imap")
@@ -2170,11 +2170,11 @@ def imap(el, f, shape):
 
 @libfunction("ireduce")
 def ireduce(el, f, shape, init=None, combine=None):
-  """Reduce ``f(i, ...)`` over every index of ``shape`` with ``combine``
+  """Reduce `f(i, ...)` over every index of `shape` with `combine`
   (defaults to addition).
 
-  When ``shape`` is a tuple of length ``r >= 2``, ``f`` may take either ``r``
-  index arguments (``lambda i, j: ...``) or a single index tuple."""
+  When `shape` is a tuple of length `r >= 2`, `f` may take either `r`
+  index arguments (`lambda i, j: ...`) or a single index tuple."""
   scalar_index = isinstance(shape, Expr) or (isinstance(shape, ArrayVal) and shape.rank == 0)
   dims = el.check_dims(el.shape_tuple(shape, "the shape passed to ireduce"))
   comb = _as_combiner_ufunc(combine) if combine is not None else prims.UFUNCS["add"]
@@ -2191,7 +2191,7 @@ def ireduce(el, f, shape, init=None, combine=None):
 
 @libfunction("parfor")
 def parfor(el, f, bounds):
-  """Call ``f(i, ...)`` for every index below ``bounds``, in parallel, for its
+  """Call `f(i, ...)` for every index below `bounds`, in parallel, for its
   side effects (typically writes to a preallocated output array)."""
   scalar_index = isinstance(bounds, Expr) or (isinstance(bounds, ArrayVal) and bounds.rank == 0)
   dims = el.check_dims(el.shape_tuple(bounds, "the bounds passed to parfor"))
@@ -2205,10 +2205,10 @@ def parfor(el, f, bounds):
 
 @libfunction("filter")
 def filter(el, pred, *xs, map=None):  # noqa: A001, A002
-  """Elements of ``x`` (along its first axis) for which ``pred`` is true.
+  """Elements of `x` (along its first axis) for which `pred` is true.
 
-  Given several arrays, ``pred`` sees one element of each and ``map=g``
-  says what to keep: ``g(x1[i], ..., xn[i])`` where the predicate holds."""
+  Given several arrays, `pred` sees one element of each and `map=g`
+  says what to keep: `g(x1[i], ..., xn[i])` where the predicate holds."""
   if not xs:
     raise el.error(TypeInferenceError, "filter() needs at least one array argument")
   if len(xs) > 1 and map is None:
@@ -2237,11 +2237,11 @@ def filter(el, pred, *xs, map=None):  # noqa: A001, A002
 
 @libfunction("filter_reduce")
 def filter_reduce(el, f, pred, *xs, map=None, init=None, axis=None):  # noqa: A002
-  """Reduce with ``f`` over the elements of ``xs`` where ``pred`` holds.
+  """Reduce with `f` over the elements of `xs` where `pred` holds.
 
-  Equivalent to ``reduce(f, filter(pred, *xs, map=map), init=init, axis=axis)``
+  Equivalent to `reduce(f, filter(pred, *xs, map=map), init=init, axis=axis)`
   and fused by the middle end into a single guarded reduction loop with no
-  intermediate index array when ``init`` is given."""
+  intermediate index array when `init` is given."""
   if not xs:
     raise el.error(TypeInferenceError, "filter_reduce() needs at least one array argument")
   selected = filter.impl(el, pred, *xs, map=map)
@@ -2258,7 +2258,7 @@ def _scatter_add_impl(
   ignore_oob: bool = False,
   out_elt=None,
 ):
-  """Shared implementation for ``scatter_add``, keyed generator scatters, and
+  """Shared implementation for `scatter_add`, keyed generator scatters, and
   inverted filtered comprehensions."""
   from .numpy_lib import _arr, _emit_scatter_add
 
@@ -2332,22 +2332,24 @@ class _ScatterAddFunction(LibFunction):
 
 
 def _scatter_add_entry(el, n, idx, values, where=None):
-  """Generalized ``ReduceByIndex`` scatter-add: return a 1-d array of length
-  ``n`` where ``out[idx[i]] += values[i]`` for every ``i`` (optionally guarded
-  by ``where``).
+  """Generalized `ReduceByIndex` scatter-add: return a 1-d array of length
+  `n` where `out[idx[i]] += values[i]` for every `i` (optionally guarded
+  by `where`).
 
-  Also accepts a keyed generator expression inside ``@par.jit`` or Python::
+  Also accepts a keyed generator expression inside `@par.jit` or Python:
 
-      par.scatter_add(n, ((idx[i], vals[i]) for i in range(len(idx)) if mask[i]))
+  ```python
+  par.scatter_add(n, ((idx[i], vals[i]) for i in range(len(idx)) if mask[i]))
+  ```
 
-  Preserves ``values.dtype`` (supporting ``float32`` on Metal/CUDA as well as
-  ``float64``/``int64``), lowers to parallel privatized buffers via
-  :class:`~parakeet.syntax.ir.IndexScatter`, and differentiates via gather."""
+  Preserves `values.dtype` (supporting `float32` on Metal/CUDA as well as
+  `float64`/`int64`), lowers to parallel privatized buffers via
+  `IndexScatter`, and differentiates via gather."""
   return _scatter_add_impl(el, n, idx, values, where=where)
 
 
 scatter_add = _ScatterAddFunction("scatter_add", _scatter_add_entry)
-"""Accumulate ``values[i]`` into bin ``idx[i]`` of a zero-initialized array of length ``n`` (optionally guarded by ``where``)."""
+"""Accumulate `values[i]` into bin `idx[i]` of a zero-initialized array of length `n` (optionally guarded by `where`)."""
 
 
 _SCATTER_OP_ALIASES = {
@@ -2370,7 +2372,7 @@ _SCATTER_NATIVE_OPS = frozenset(("add", "mul", "min", "max", "bitand", "bitor", 
 
 
 def _const_from_inferred_identity(raw, elt) -> Const | None:
-  """Convert an identity value returned by ``analyze_combiner_ir`` into a typed ``Const``."""
+  """Convert an identity value returned by `analyze_combiner_ir` into a typed `Const`."""
   if raw is None:
     return None
   if isinstance(raw, Const):
@@ -2397,7 +2399,7 @@ def _const_from_inferred_identity(raw, elt) -> Const | None:
 
 
 def _is_structured_scatter_values(v) -> bool:
-  """True when ``values`` is a tuple or named record of 1-d arrays (not a tuple of scalar literals)."""
+  """True when `values` is a tuple or named record of 1-d arrays (not a tuple of scalar literals)."""
   from ..syntax.records import record_type
 
   if record_type(v) is not None:
@@ -2408,7 +2410,7 @@ def _is_structured_scatter_values(v) -> bool:
 
 
 def _flatten_scatter_values(el, v):
-  """Flatten a tuple or named record of 1-d arrays into ``(tree, flat_arrays)``."""
+  """Flatten a tuple or named record of 1-d arrays into `(tree, flat_arrays)`."""
   from ..syntax.records import record_type
   from .numpy_lib import _arr
 
@@ -2434,13 +2436,13 @@ def _flatten_scatter_values(el, v):
 
 
 def _align_scatter_scalars(el, template_tree, v, what: str) -> tuple[tuple, list[Expr]]:
-  """Validate ``v`` against ``template_tree`` and extract scalar ``Expr`` leaves in canonical order.
+  """Validate `v` against `template_tree` and extract scalar `Expr` leaves in canonical order.
 
-  Returns ``(canonical_tree, flat_exprs)``. For ``dict`` records, fields are matched by
-  key name (regardless of insertion order) and ordered to match ``template_tree``;
-  mismatched key sets or mismatched record classes raise :class:`TypeInferenceError`.
-  Non-dict positional records (e.g. ``NamedTuple``, dataclass, ``@par.record``) also
-  accept a plain positional ``tuple`` of matching arity (e.g. ``init=(-inf, -1)``).
+  Returns `(canonical_tree, flat_exprs)`. For `dict` records, fields are matched by
+  key name (regardless of insertion order) and ordered to match `template_tree`;
+  mismatched key sets or mismatched record classes raise `TypeInferenceError`.
+  Non-dict positional records (e.g. `NamedTuple`, dataclass, `@par.record`) also
+  accept a plain positional `tuple` of matching arity (e.g. `init=(-inf, -1)`).
   """
   from ..syntax.records import record_type
 
@@ -2504,7 +2506,7 @@ def _unflatten_scatter_tree(tree, items: list):
 
 
 def _scatter_reduce_multi_entry(el, size, idx_arr, values, op, where_arr, init):
-  """Multi-field coupled scatter-reduce for tuple / NamedTuple / dataclass / @par.record ``values``."""
+  """Multi-field coupled scatter-reduce for tuple / NamedTuple / dataclass / @par.record `values`."""
   from ..ndtypes import join
   from ..syntax import ir
   from ..transforms.algebraic_properties import analyze_combiner_ir
@@ -2635,22 +2637,22 @@ def _scatter_reduce_multi_entry(el, size, idx_arr, values, op, where_arr, init):
 
 
 def _scatter_reduce_entry(el, n, idx, values, op="add", where=None, init=None):
-  """Generalized ``ReduceByIndex`` scatter-reduce: return a 1-d array (or matching
-  tuple/record of 1-d arrays) of length ``n`` initialized to ``init`` (or the
-  combiner's inferred identity) where ``out[idx[i]] = op(out[idx[i]], values[i])``
-  for every ``i`` (optionally guarded by ``where``).
+  """Generalized `ReduceByIndex` scatter-reduce: return a 1-d array (or matching
+  tuple/record of 1-d arrays) of length `n` initialized to `init` (or the
+  combiner's inferred identity) where `out[idx[i]] = op(out[idx[i]], values[i])`
+  for every `i` (optionally guarded by `where`).
 
-  ``values`` may be a single 1-d array or a tuple / named record
-  (``NamedTuple`` / ``@dataclass`` / ``@par.record``) of same-length 1-d arrays
+  `values` may be a single 1-d array or a tuple / named record
+  (`NamedTuple` / `@dataclass` / `@par.record`) of same-length 1-d arrays
   whose fields are updated atomically together per bin.
 
-  ``op`` accepts either a shorthand name (``"add"``/``"sum"``, ``"mul"``/``"prod"``,
-  ``"min"``, ``"max"``, ``"bitand"``, ``"bitor"``, ``"bitxor"``, ``"assign"``)
-  or **any user-defined binary callable** ``(acc, val) -> new_acc`` (NumPy ufuncs,
-  lambdas, Python functions, or ``@par.jit`` functions). Associativity,
+  `op` accepts either a shorthand name (`"add"`/`"sum"`, `"mul"`/`"prod"`,
+  `"min"`, `"max"`, `"bitand"`, `"bitor"`, `"bitxor"`, `"assign"`)
+  or **any user-defined binary callable** `(acc, val) -> new_acc` (NumPy ufuncs,
+  lambdas, Python functions, or `@par.jit` functions). Associativity,
   commutativity, canonical primitive ops, and identities are inferred from the
-  combiner IR via :func:`~parakeet.transforms.algebraic_properties.analyze_combiner_ir`
-  to select native hardware atomics, lock-free ``atomicCAS`` loops,
+  combiner IR via `analyze_combiner_ir`
+  to select native hardware atomics, lock-free `atomicCAS` loops,
   thread-privatized multicore merge, or deterministic sequential execution."""
   from ..ndtypes import join
   from ..syntax import ir
@@ -2880,11 +2882,11 @@ class _ScatterReduceFunction(LibFunction):
 
 
 scatter_reduce = _ScatterReduceFunction("scatter_reduce", _scatter_reduce_entry)
-"""Generalized scatter-reduce ``out[idx[i]] = op(out[idx[i]], values[i])`` supporting shorthand ops and arbitrary user-defined callables."""
+"""Generalized scatter-reduce `out[idx[i]] = op(out[idx[i]], values[i])` supporting shorthand ops and arbitrary user-defined callables."""
 
 
 class FixedList:
-  """Python fallback for ``par.fixed_list(capacity, dtype)`` when executed outside ``@par.jit``."""
+  """Python fallback for `par.fixed_list(capacity, dtype)` when executed outside `@par.jit`."""
 
   __slots__ = ("_data", "_cap", "_dtype")
 
@@ -2931,11 +2933,11 @@ class _FixedListFunction(LibFunction):
 
 def _fixed_list_entry(el, capacity, dtype=np.float32):
   """Create a fixed-capacity thread-local list/stack backed by a stack-allocated
-  buffer (zero heap ``malloc`` — native on CPU, CUDA, and Metal).
+  buffer (zero heap `malloc` — native on CPU, CUDA, and Metal).
 
-  Supports ``.append(v)``, ``.pop()``, ``.clear()``, ``len(fl)``, ``fl[i]``,
-  ``fl[i] = v``, and ``for x in fl:`` inside ``@par.jit``, ``par.parfor``, and
-  ``par.map`` kernels."""
+  Supports `.append(v)`, `.pop()`, `.clear()`, `len(fl)`, `fl[i]`,
+  `fl[i] = v`, and `for x in fl:` inside `@par.jit`, `par.parfor`, and
+  `par.map` kernels."""
   from ..ndtypes import BufType
   from ..syntax.ir import Alloc, Assign
   from ..syntax.values import FixedListVal
@@ -2954,7 +2956,7 @@ def _fixed_list_entry(el, capacity, dtype=np.float32):
 
 
 fixed_list = _FixedListFunction("fixed_list", _fixed_list_entry)
-"""Create a fixed-capacity stack-allocated scratch list (zero ``malloc``) usable inside CPU, CUDA, and Metal parallel loops."""
+"""Create a fixed-capacity stack-allocated scratch list (zero `malloc`) usable inside CPU, CUDA, and Metal parallel loops."""
 
 
 def _bool():
@@ -2983,7 +2985,7 @@ def _value_and_gradient(el, f, *args, argnum=0, **kwargs):
 
 
 class Gradient:
-  """What :func:`grad` returns: call it like the function it differentiates."""
+  """What `grad` returns: call it like the function it differentiates."""
 
   def __init__(self, fn, argnum, impl: LibFunction):
     if not callable(fn):
@@ -3014,18 +3016,18 @@ class Gradient:
 
 
 def grad(f, argnum=0, *, wrt=None):
-  """The gradient of the scalar-valued function ``f`` with respect to ``argnum`` / ``wrt``.
+  """The gradient of the scalar-valued function `f` with respect to `argnum` / `wrt`.
 
-  ``argnum`` (or its keyword alias ``wrt``) may be a positional index (``0``),
-  a parameter name (``"w"``), or a tuple of indices/names (``(0, 1)``,
-  ``("w", "b")``). Works inside compiled code and from plain Python, including
+  `argnum` (or its keyword alias `wrt`) may be a positional index (`0`),
+  a parameter name (`"w"`), or a tuple of indices/names (`(0, 1)`,
+  `("w", "b")`). Works inside compiled code and from plain Python, including
   when calling the gradient function with keyword arguments."""
   spec = argnum if wrt is None else wrt
   return Gradient(f, spec, _gradient)
 
 
 def value_and_grad(f, argnum=0, *, wrt=None):
-  """Like :func:`grad`, but the new function returns ``(f(*args), gradient)``."""
+  """Like `grad`, but the new function returns `(f(*args), gradient)`."""
   spec = argnum if wrt is None else wrt
   return Gradient(f, spec, _value_and_gradient)
 
@@ -3047,9 +3049,9 @@ def _value_and_grad_staged(el, f, argnum=0, *, wrt=None):
 
 
 def _make_minmax(name: str, ufunc, np_reduce, np_binary):
-  """Build polymorphic ``dsl.min`` / ``dsl.max`` supporting both binary ``f(a, b)``
-  (including ``combine=dsl.min`` / ``reduce(dsl.min, x)``) and array reduction
-  ``f(x, axis=..., keepdims=...)``."""
+  """Build polymorphic `dsl.min` / `dsl.max` supporting both binary `f(a, b)`
+  (including `combine=dsl.min` / `reduce(dsl.min, x)`) and array reduction
+  `f(x, axis=..., keepdims=...)`."""
 
   def impl(el, x, y=None, *, axis=None, keepdims=False):
     if y is not None:
@@ -3093,13 +3095,13 @@ def _topk_sentinel(elt, largest: bool) -> Const:
 
 @libfunction("topk_fold")
 def topk_fold(el, k, scores, *, axis=-1, largest=True):
-  """Exact ordered tie-breaking top-``k`` reduction using the associative top-``k`` monoid.
+  """Exact ordered tie-breaking top-`k` reduction using the associative top-`k` monoid.
 
-  Returns ``(values, indices)`` sorted by ``(val, index)`` with first-index tie
-  breaking matching ``np.argsort(..., kind="stable")`` (ascending for
-  ``largest=False``, descending for ``largest=True``; NaNs always sort last).
-  When ``k`` exceeds the lane length, unfilled slots have ``index == -1``.
-  On 2D pairwise score expressions, tiles automatically with zero ``O(N * M)``
+  Returns `(values, indices)` sorted by `(val, index)` with first-index tie
+  breaking matching `np.argsort(..., kind="stable")` (ascending for
+  `largest=False`, descending for `largest=True`; NaNs always sort last).
+  When `k` exceeds the lane length, unfilled slots have `index == -1`.
+  On 2D pairwise score expressions, tiles automatically with zero `O(N * M)`
   intermediate allocation on CPU, CUDA, and Metal.
   """
   from ..syntax import ir
@@ -3235,19 +3237,19 @@ def topk_fold(el, k, scores, *, axis=-1, largest=True):
 
 @libfunction("topk")
 def topk(el, scores, k, *, axis=-1, largest=True):
-  """Alias for :func:`topk_fold` with ``(scores, k)`` argument order."""
+  """Alias for `topk_fold` with `(scores, k)` argument order."""
   return topk_fold.impl(el, k, scores, axis=axis, largest=largest)
 
 
 @libfunction("tanimoto_topk")
 def tanimoto_topk(el, queries, refs, k):
-  """Exact top-``k`` Tanimoto similarity search over packed ``uint64`` bit-fingerprints.
+  """Exact top-`k` Tanimoto similarity search over packed `uint64` bit-fingerprints.
 
-  ``queries`` has shape ``(N, W)`` and ``refs`` has shape ``(M, W)`` (e.g., ``W = 32``
+  `queries` has shape `(N, W)` and `refs` has shape `(M, W)` (e.g., `W = 32`
   for 2048-bit Morgan fingerprints). Precomputes per-fingerprint popcounts in
-  ``O((N + M) * W)`` and streams pairwise ``popcount(q & r) / (pop_q + pop_r - inter)``
-  directly into the associative top-``k`` monoid with zero ``O(N * M)`` allocation.
-  Returns ``(similarities: float32[N, k], indices: int64[N, k])``.
+  `O((N + M) * W)` and streams pairwise `popcount(q & r) / (pop_q + pop_r - inter)`
+  directly into the associative top-`k` monoid with zero `O(N * M)` allocation.
+  Returns `(similarities: float32[N, k], indices: int64[N, k])`.
   """
   from ..ndtypes import Float32, ScalarType, UInt64
   from ..syntax import ir
@@ -3332,9 +3334,9 @@ def tanimoto_topk(el, queries, refs, k):
 def ipa_attention(el, q, k, v, coords_q, coords_k, gamma, *, scale=None, bias=None):
   """3D distance-biased Invariant Point Attention (AlphaFold2/3 IPA / SE(3) attention).
 
-  Computes ``softmax((Q @ K^T) * scale - gamma * ||coords_q[i] - coords_k[j]||^2 [+ bias]) @ V``
-  in a single Law 1 SRAM-tiled monoidal pass with zero ``O(N^2)`` allocation, and
-  differentiates via Law 2 ``D_i``-recomputed backward w.r.t. ``(q, k, v, coords_q, coords_k, bias)``.
+  Computes `softmax((Q @ K^T) * scale - gamma * ||coords_q[i] - coords_k[j]||^2 [+ bias]) @ V`
+  in a single Law 1 SRAM-tiled monoidal pass with zero `O(N^2)` allocation, and
+  differentiates via Law 2 `D_i`-recomputed backward w.r.t. `(q, k, v, coords_q, coords_k, bias)`.
   """
   from .spatial_lib import emit_ipa_attention
 
@@ -3351,7 +3353,7 @@ def ipa_attention(el, q, k, v, coords_q, coords_k, gamma, *, scale=None, bias=No
 
 @libfunction("stop_gradient")
 def stop_gradient(el, x):
-  """Zero-copy gradient barrier: returns ``x`` with zero derivative under ``grad``."""
+  """Zero-copy gradient barrier: returns `x` with zero derivative under `grad`."""
   from ..ssa.frontend_ad import stop_gradient_val
 
   return stop_gradient_val(el, x)
@@ -3365,11 +3367,11 @@ def _custom_vjp_staged(el, fn, fwd, bwd, *args, **kwargs):
 
 
 class CustomVJP:
-  """Function with a user-defined reverse-mode VJP rule (``@par.custom_vjp``).
+  """Function with a user-defined reverse-mode VJP rule (`@par.custom_vjp`).
 
-  Register forward and backward rules via ``.defvjp(fwd, bwd)``, where:
-  * ``fwd(*args) -> (output, residuals)``
-  * ``bwd(residuals, g_output) -> cotangent_or_tuple``
+  Register forward and backward rules via `.defvjp(fwd, bwd)`, where:
+  * `fwd(*args) -> (output, residuals)`
+  * `bwd(residuals, g_output) -> cotangent_or_tuple`
   """
 
   def __init__(self, fn):
@@ -3401,7 +3403,7 @@ class CustomVJP:
 
 
 def custom_vjp(fn):
-  """Decorate ``fn`` so it can register a custom reverse-mode VJP with ``.defvjp(fwd, bwd)``."""
+  """Decorate `fn` so it can register a custom reverse-mode VJP with `.defvjp(fwd, bwd)`."""
   return CustomVJP(fn)
 
 
@@ -3413,7 +3415,7 @@ def _checkpoint_staged(el, fn, *args, **kwargs):
 
 
 class Checkpointed:
-  """Rematerialized function wrapper returned by :func:`checkpoint`."""
+  """Rematerialized function wrapper returned by `checkpoint`."""
 
   def __init__(self, fn):
     if not callable(fn):
@@ -3435,7 +3437,7 @@ class Checkpointed:
 
 
 def checkpoint(fn):
-  """Drop forward intermediates of ``fn`` and recompute them during ``grad``."""
+  """Drop forward intermediates of `fn` and recompute them during `grad`."""
   return Checkpointed(fn)
 
 
@@ -3459,11 +3461,11 @@ def _jvp_staged(el, fn, primals, tangents):
 
 
 def jvp(fn, primals, tangents):
-  """Forward-mode Jacobian-vector product: returns ``(fn(*primals), d_fn)``.
+  """Forward-mode Jacobian-vector product: returns `(fn(*primals), d_fn)`.
 
-  ``primals`` and ``tangents`` are tuples of arguments matching ``fn`` (or single
-  values for unary functions). Works from plain Python and inside ``@par.jit``
-  or other AD transforms with zero tape and ``O(1)`` extra memory.
+  `primals` and `tangents` are tuples of arguments matching `fn` (or single
+  values for unary functions). Works from plain Python and inside `@par.jit`
+  or other AD transforms with zero tape and `O(1)` extra memory.
   """
   from ..api import call_staged
 
@@ -3487,10 +3489,10 @@ def _custom_jvp_staged(el, fn, jvp_rule, *args, **kwargs):
 
 
 class CustomJVP:
-  """Function with a user-defined forward-mode JVP rule (``@par.custom_jvp``).
+  """Function with a user-defined forward-mode JVP rule (`@par.custom_jvp`).
 
-  Register a tangent rule via ``.defjvp(jvp_rule)``, where:
-  * ``jvp_rule(primals, tangents) -> (primal_out, tangent_out)``
+  Register a tangent rule via `.defjvp(jvp_rule)`, where:
+  * `jvp_rule(primals, tangents) -> (primal_out, tangent_out)`
   """
 
   def __init__(self, fn):
@@ -3531,7 +3533,7 @@ def _unwrap_ad_target(target):
 
 
 def register_custom_jvp(target, jvp_rule, *, flat_args: bool = True):
-  """Register a custom forward-mode JVP rule for ``target``."""
+  """Register a custom forward-mode JVP rule for `target`."""
   if not callable(jvp_rule):
     raise TypeError(f"jvp rule must be callable, got {type(jvp_rule).__name__}")
   CUSTOM_JVP_RULES[_unwrap_ad_target(target)] = (jvp_rule, flat_args)
@@ -3539,13 +3541,13 @@ def register_custom_jvp(target, jvp_rule, *, flat_args: bool = True):
 
 
 def register_custom_vjp(target, vjp_rule):
-  """Register a custom reverse-mode VJP rule for ``target``.
+  """Register a custom reverse-mode VJP rule for `target`.
 
-  ``vjp_rule`` may be either:
-  * a single callable ``vjp_rule(*args) -> (output, pullback)`` where
-    ``pullback(g_output)`` returns the input cotangent(s), or
-  * a 2-tuple ``(fwd, bwd)`` where ``fwd(*args) -> (output, residuals)`` and
-    ``bwd(residuals, g_output)`` returns the input cotangent(s).
+  `vjp_rule` may be either:
+  * a single callable `vjp_rule(*args) -> (output, pullback)` where
+    `pullback(g_output)` returns the input cotangent(s), or
+  * a 2-tuple `(fwd, bwd)` where `fwd(*args) -> (output, residuals)` and
+    `bwd(residuals, g_output)` returns the input cotangent(s).
   """
   if isinstance(vjp_rule, tuple):
     if len(vjp_rule) != 2 or not callable(vjp_rule[0]) or not callable(vjp_rule[1]):
@@ -3559,7 +3561,7 @@ def register_custom_vjp(target, vjp_rule):
 
 
 def jvp_for(target):
-  """Decorator registering a forward-mode JVP rule ``(*primals, *tangents) -> (y, dy)`` for ``target``."""
+  """Decorator registering a forward-mode JVP rule `(*primals, *tangents) -> (y, dy)` for `target`."""
 
   def deco(rule):
     register_custom_jvp(target, rule, flat_args=True)
@@ -3569,7 +3571,7 @@ def jvp_for(target):
 
 
 def vjp_for(target):
-  """Decorator registering a reverse-mode VJP rule ``(*args) -> (y, pullback)`` for ``target``."""
+  """Decorator registering a reverse-mode VJP rule `(*args) -> (y, pullback)` for `target`."""
 
   def deco(rule):
     register_custom_vjp(target, rule)
@@ -3579,7 +3581,7 @@ def vjp_for(target):
 
 
 def custom_jvp(fn):
-  """Decorate ``fn`` so it can register a custom forward-mode JVP with ``.defjvp(rule)``."""
+  """Decorate `fn` so it can register a custom forward-mode JVP with `.defjvp(rule)`."""
   return CustomJVP(fn)
 
 
@@ -3591,10 +3593,10 @@ def _vjp_apply_staged(el, fn, primals, cotangent):
 
 
 def vjp(fn, *primals):
-  """General non-scalar reverse-mode AD: returns ``(primal_out, vjp_fn)``.
+  """General non-scalar reverse-mode AD: returns `(primal_out, vjp_fn)`.
 
-  ``vjp_fn(cotangent)`` returns a tuple of input cotangents matching ``primals``
-  for arbitrary scalar, array, tuple, record, or ``RaggedArray`` outputs.
+  `vjp_fn(cotangent)` returns a tuple of input cotangents matching `primals`
+  for arbitrary scalar, array, tuple, record, or `RaggedArray` outputs.
   """
   from ..api import call_staged
   from ..api import jit as _jit
@@ -3609,8 +3611,8 @@ def vjp(fn, *primals):
 
 
 def linearize(fn, *primals):
-  """Linearize ``fn`` at ``primals``: returns ``(primal_out, lin_fn)`` where
-  ``lin_fn(*tangents)`` computes the directional derivative ``JVP(fn, primals, tangents)``."""
+  """Linearize `fn` at `primals`: returns `(primal_out, lin_fn)` where
+  `lin_fn(*tangents)` computes the directional derivative `JVP(fn, primals, tangents)`."""
   from ..api import call_staged
   from ..api import jit as _jit
 
@@ -3631,7 +3633,7 @@ def _linear_transpose_staged(el, linear_fn, example_inputs, cotangent):
 
 
 def linear_transpose(linear_fn, *example_inputs):
-  """Return ``transpose_fn(cotangent)`` computing ``L^T(cotangent)`` for a linear function ``L``."""
+  """Return `transpose_fn(cotangent)` computing `L^T(cotangent)` for a linear function `L`."""
   from ..api import call_staged
 
   def transpose_fn(cotangent):
@@ -3648,9 +3650,9 @@ def _hvp_staged(el, fn, primals, tangents, argnum=None):
 
 
 def hvp(fn, primals, tangents, argnum=None):
-  """Exact Hessian-vector product ``H(fn)(primals) @ tangents`` via forward-over-reverse AD.
+  """Exact Hessian-vector product `H(fn)(primals) @ tangents` via forward-over-reverse AD.
 
-  Runs in ~2x reverse-mode cost with zero ``O(N^2)`` Hessian allocation.
+  Runs in ~2x reverse-mode cost with zero `O(N^2)` Hessian allocation.
   """
   from ..api import call_staged
 
@@ -3688,17 +3690,17 @@ def _hessian_staged(el, fn, *args, argnum=0, **kwargs):
 
 
 def jacfwd(fn, argnum=0):
-  """Forward-mode Jacobian of ``fn`` with respect to argument ``argnum``."""
+  """Forward-mode Jacobian of `fn` with respect to argument `argnum`."""
   return Gradient(fn, argnum, _jacfwd_staged)
 
 
 def jacrev(fn, argnum=0):
-  """Reverse-mode Jacobian of ``fn`` with respect to argument ``argnum``."""
+  """Reverse-mode Jacobian of `fn` with respect to argument `argnum`."""
   return Gradient(fn, argnum, _jacrev_staged)
 
 
 def hessian(fn, argnum=0):
-  """Exact Hessian of scalar-valued ``fn`` via forward-over-reverse AD."""
+  """Exact Hessian of scalar-valued `fn` via forward-over-reverse AD."""
   return Gradient(fn, argnum, _hessian_staged)
 
 

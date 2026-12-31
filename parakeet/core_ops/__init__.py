@@ -1,4 +1,4 @@
-"""High-level data-parallel ``@core_op`` library, Tier-1 cache, and ``prewarm_core()``."""
+"""High-level data-parallel `@core_op` library, Tier-1 cache, and `prewarm_core()`."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ _DEFAULT_PREWARM_DTYPES = (np.float32, np.float64, np.int64)
 
 
 def _prepare_prewarm_target(raw_target: str):
-  """Prepare target runtime/toolchain artifacts and return ``(canon_target, backend, target_profile)``."""
+  """Prepare target runtime/toolchain artifacts and return `(canon_target, backend, target_profile)`."""
   from ..api import get_backend
 
   tgt = _normalize_prewarm_target(raw_target)
@@ -89,21 +89,21 @@ def prewarm_core(
   *,
   dtypes: Sequence[type | np.dtype] = _DEFAULT_PREWARM_DTYPES,
 ) -> dict[str, object]:
-  """Pre-populate ``PARAKEET_CACHE_DIR/core/`` with runtime support, PCH, and Tier-1 ``@core_op`` binaries.
+  """Pre-populate `PARAKEET_CACHE_DIR/core/` with runtime support, PCH, and Tier-1 `@core_op` binaries.
 
   Useful during container or CI image builds so cold user processes hit cached
-  core runtimes, precompiled headers, support objects, and outlined ``@core_op``
-  binaries immediately. Every registered ``@core_op`` that declares
-  ``prewarm_specs`` (both built-in and user-defined) is compiled through one
+  core runtimes, precompiled headers, support objects, and outlined `@core_op`
+  binaries immediately. Every registered `@core_op` that declares
+  `prewarm_specs` (both built-in and user-defined) is compiled through one
   shared recipe path for all eligible requested targets.
 
   Parameters
   ----------
-  targets : sequence of str, default ``("cpu",)``
-      Target families to prewarm (``"cpu"``, ``"cuda"``, ``"metal"``).
-  dtypes : sequence of dtype, default ``(np.float32, np.float64, np.int64)``
-      Element dtypes used to expand wildcard (``"*"``) ``prewarm_specs`` on
-      registered Tier-1 ``@core_op``s.
+  targets : sequence of str, default `("cpu",)`
+      Target families to prewarm (`"cpu"`, `"cuda"`, `"metal"`).
+  dtypes : sequence of dtype, default `(np.float32, np.float64, np.int64)`
+      Element dtypes used to expand wildcard (`"*"`) `prewarm_specs` on
+      registered Tier-1 `@core_op`s.
   """
   core_dir = toolchain.core_cache_dir()
   warmed_targets: list[str] = []

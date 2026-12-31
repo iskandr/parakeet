@@ -1,10 +1,10 @@
 """NVIDIA GPU backend: parallel loops become CUDA kernels run through CuPy.
 
-Kernels are compiled by CuPy's ``RawKernel`` (NVRTC), so the only requirements
-are a CUDA-capable GPU, its driver, and the ``cupy`` package matching the
-installed CUDA version - no ``nvcc`` and no build step.
+Kernels are compiled by CuPy's `RawKernel` (NVRTC), so the only requirements
+are a CUDA-capable GPU, its driver, and the `cupy` package matching the
+installed CUDA version - no `nvcc` and no build step.
 
-Setting ``PARAKEET_CUDA_SIMULATE=1`` swaps the GPU for a *simulator* that
+Setting `PARAKEET_CUDA_SIMULATE=1` swaps the GPU for a *simulator* that
 compiles the very same kernel source with the host C++ compiler and executes
 its thread grid on the CPU.  It exists so the code generator can be tested on
 machines without NVIDIA hardware; it is not a way to run CUDA code fast.
@@ -1093,8 +1093,8 @@ _PK_IDENT_RE = re.compile(r"\b(?:parakeet_[a-zA-Z0-9_]+|PARAKEET_[A-Z0-9_]+)\b")
 
 
 def _extract_cuda_section_defs(sections: tuple[str, ...]) -> tuple[frozenset[str], ...]:
-  """Collect every symbol defined (directly or via ``##`` token-pasting macros)
-  in each optional section of ``PRELUDE``."""
+  """Collect every symbol defined (directly or via `##` token-pasting macros)
+  in each optional section of `PRELUDE`."""
   macro_defs: dict[str, tuple[list[str], str]] = {}
   for sec in sections:
     lines = sec.splitlines()
@@ -1171,7 +1171,7 @@ for _si, _sdefs in enumerate(_SECTION_DEFS):
 
 
 def _trim_cuda_prelude(code: str) -> str:
-  """Drop unreferenced optional sections of ``PRELUDE`` right before NVRTC/NVCC
+  """Drop unreferenced optional sections of `PRELUDE` right before NVRTC/NVCC
   compilation using exact transitive identifier dependencies."""
   if not code.startswith(PRELUDE):
     return code
@@ -1850,11 +1850,11 @@ class CudaEmitter(CFamilyEmitter):
 
 
 def match_grid_stride_map(loop: ir.ParLoop) -> tuple[str, ir.Var, ir.Var | None, ir.Expr | None, list] | None:
-  """Recognize pure map ``ParLoop`` bodies safe to emit as coalesced grid-stride loops.
+  """Recognize pure map `ParLoop` bodies safe to emit as coalesced grid-stride loops.
 
   Returns:
-  - ``("flat", flat_var, None, None, inner_body)`` for ``for flat_i in [start, stop): body``
-  - ``("chunk", j_var, row_var, inner_w, inner_body)`` for the ``Loops.chunk`` ``While``+``ForRange`` pattern
+  - `("flat", flat_var, None, None, inner_body)` for `for flat_i in [start, stop): body`
+  - `("chunk", j_var, row_var, inner_w, inner_body)` for the `Loops.chunk` `While`+`ForRange` pattern
   """
   if loop.kind != "map":
     return None
@@ -1937,7 +1937,7 @@ def _all_written_disjoint(
   distinct: frozenset[tuple[int, int]] = frozenset(),
   tracked_aliased: frozenset[int] = frozenset(),
 ) -> bool:
-  """Return True if every written buffer in ``bufs`` is provably disjoint from every other buffer in ``bufs``."""
+  """Return True if every written buffer in `bufs` is provably disjoint from every other buffer in `bufs`."""
   if not written:
     return False
   if written.issubset(fresh_bufs):
@@ -1964,7 +1964,7 @@ def _apply_cuda_restrict(
   distinct: frozenset[tuple[int, int]] = frozenset(),
   tracked_aliased: frozenset[int] = frozenset(),
 ) -> KernelPlan:
-  """Add ``__restrict__`` to buffer pointer params when all written buffers are provably disjoint."""
+  """Add `__restrict__` to buffer pointer params when all written buffers are provably disjoint."""
   if not _all_written_disjoint(plan.bufs, plan.written, fresh_bufs, distinct, tracked_aliased):
     return plan
   em = CudaEmitter()
@@ -2313,14 +2313,14 @@ class CudaPlanner(DevicePlanner):
 
 
 class _CudaBinaryCache:
-  """Persistent on-disk CUBIN/PTX cache stored inside a ``toolchain`` cache namespace.
+  """Persistent on-disk CUBIN/PTX cache stored inside a `toolchain` cache namespace.
 
-  Defaults to ``toolchain.user_cache_dir() / "cuda_cubin"`` for user modules; pass
-  ``cache_root=toolchain.core_cache_dir`` (or a :class:`~pathlib.Path`) for core
-  GPU binaries stored under ``PARAKEET_CACHE_DIR/core/cuda_cubin/``.
+  Defaults to `toolchain.user_cache_dir() / "cuda_cubin"` for user modules; pass
+  `cache_root=toolchain.core_cache_dir` (or a `Path`) for core
+  GPU binaries stored under `PARAKEET_CACHE_DIR/core/cuda_cubin/`.
 
-  Keyed by ``(arch_tag, compiler_tag, sha256(source))`` with atomic
-  ``tmp -> os.replace`` writes so repeated runs across processes skip NVRTC.
+  Keyed by `(arch_tag, compiler_tag, sha256(source))` with atomic
+  `tmp -> os.replace` writes so repeated runs across processes skip NVRTC.
   """
 
   def __init__(self, arch_tag: str, compiler_tag: str, cache_root=None) -> None:
@@ -2504,7 +2504,7 @@ class CuPyDriver:
 
   @staticmethod
   def _ptx_fallback_targets(arch: str, version: str) -> list[tuple[str, str]]:
-    """Ordered ``(arch, version)`` candidates: native target first, then portable fallbacks."""
+    """Ordered `(arch, version)` candidates: native target first, then portable fallbacks."""
     out: list[tuple[str, str]] = []
 
     def _add(a: str, v: str) -> None:
@@ -2550,10 +2550,10 @@ class CuPyDriver:
 
   @staticmethod
   def _nvrtc_arch_candidates(arch_sm: str | None, *, use_cubin: bool) -> list[tuple[str | None, bool]]:
-    """Ordered ``(arch_flag, get_cubin)`` attempts for NVRTC with graceful older-NVRTC fallback.
+    """Ordered `(arch_flag, get_cubin)` attempts for NVRTC with graceful older-NVRTC fallback.
 
-    Same-major targets (e.g. ``sm_100a`` and ``sm_100`` on SM100) may emit CUBIN directly;
-    cross-major fallbacks (e.g. ``compute_90``, ``compute_80`` on an SM100 GPU) MUST emit
+    Same-major targets (e.g. `sm_100a` and `sm_100` on SM100) may emit CUBIN directly;
+    cross-major fallbacks (e.g. `compute_90`, `compute_80` on an SM100 GPU) MUST emit
     PTX only because NVIDIA CUBINs are not binary-compatible across major SM generations.
     """
     if arch_sm is None:
@@ -2587,7 +2587,7 @@ class CuPyDriver:
     return out
 
   def _compile_nvcc_binary(self, code: str, *, arch_accelerated: bool = False) -> bytes | None:
-    """Compile zero-header CUDA C++ with ``nvcc --cubin -O3`` (or ``--ptx`` on cross-major
+    """Compile zero-header CUDA C++ with `nvcc --cubin -O3` (or `--ptx` on cross-major
     fallbacks) and cache on disk."""
     if not self._nvcc_path:
       self.last_nvcc_error = "nvcc executable not found on PATH"
@@ -2723,7 +2723,7 @@ class CuPyDriver:
     arch_accelerated: bool = False,
     cache: _CudaBinaryCache | None = None,
   ) -> bytes | None:
-    """Compile zero-header CUDA C++ directly through ``cupy.cuda.nvrtc`` to
+    """Compile zero-header CUDA C++ directly through `cupy.cuda.nvrtc` to
     CUBIN (or PTX fallback), caching the compiled binary persistently on disk."""
     bcache = cache if cache is not None else self._binary_cache
     arch_sm = self._target_arch(accelerated=arch_accelerated)
@@ -2959,8 +2959,8 @@ class CuPyDriver:
     return kernel
 
   def compile_variant(self, plan: KernelPlan, var_idx: int):
-    """Compile a single deferred tiled variant (``var_idx == -2`` compiles
-    ``non_cluster_fallback``, other ``var_idx < 0`` compiles ``plan`` itself)
+    """Compile a single deferred tiled variant (`var_idx == -2` compiles
+    `non_cluster_fallback`, other `var_idx < 0` compiles `plan` itself)
     on demand, reusing the alpha-canonical memory and disk binary cache."""
     mode = self._effective_compiler()
     tiled_meta = plan.extra.get("tiled") or {}
@@ -3047,17 +3047,17 @@ class CuPyDriver:
   ) -> None:
     """Compile all alpha-unique uncompiled CUDA kernels of a module.
 
-    Depending on ``config.cuda_compiler`` (``"ptx"``, ``"nvrtc"``, ``"nvcc"``):
-    - ``"ptx"``: emits eligible kernels directly to PTX 7.8 in a single driver
+    Depending on `config.cuda_compiler` (`"ptx"`, `"nvrtc"`, `"nvcc"`):
+    - `"ptx"`: emits eligible kernels directly to PTX 7.8 in a single driver
       JIT load and routes remaining kernels through headerless NVRTC chunks.
-    - ``"nvrtc"``: compiles all chunks via headerless NVRTC + CUBIN disk cache.
-    - ``"nvcc"``: compiles chunks via ``nvcc --cubin -O3`` + CUBIN disk cache
-      (falling back to NVRTC if ``nvcc`` is unavailable).
+    - `"nvrtc"`: compiles all chunks via headerless NVRTC + CUBIN disk cache.
+    - `"nvcc"`: compiles chunks via `nvcc --cubin -O3` + CUBIN disk cache
+      (falling back to NVRTC if `nvcc` is unavailable).
 
-    When ``defer_cublas`` is True, dense GEMM plans eligible for ``cuBLASLt``
-    skip eager compilation (compiling lazily on demand only if ``cuBLASLt``
-    declines a runtime shape/alignment). When ``defer_variants`` is True,
-    non-``cuBLASLt`` multi-variant plans precompile only their single predicted
+    When `defer_cublas` is True, dense GEMM plans eligible for `cuBLASLt`
+    skip eager compilation (compiling lazily on demand only if `cuBLASLt`
+    declines a runtime shape/alignment). When `defer_variants` is True,
+    non-`cuBLASLt` multi-variant plans precompile only their single predicted
     winning tile configuration in parallel across the thread pool, keeping all
     other tile configurations deferred until runtime wave selection needs them.
     """
@@ -3719,7 +3719,7 @@ class SimulatorDriver:
 
 
 class _SimTmaDesc(ctypes.Structure):
-  """Matches ``struct ParakeetSimTmaDesc`` in ``SIM_SHIM_TILED`` field-for-field."""
+  """Matches `struct ParakeetSimTmaDesc` in `SIM_SHIM_TILED` field-for-field."""
 
   _fields_ = [
     ("base", ctypes.c_void_p),
@@ -3755,7 +3755,7 @@ _UNPACK_P = struct.Struct("<Q").unpack_from
 
 
 def _build_fast_meta(plan: KernelPlan):
-  """Precompute byte offsets into ``plan.host_struct`` for fast kernel dispatch."""
+  """Precompute byte offsets into `plan.host_struct` for fast kernel dispatch."""
   cls = plan.host_struct
   ctx_size = ctypes.sizeof(cls)
   scalars = []
@@ -3790,11 +3790,11 @@ def _build_fast_meta(plan: KernelPlan):
 
 
 def _resolve_spec_shape_hints(spec, arrays=()) -> dict[str, int]:
-  """Resolve SSA integer variable names to concrete dimension sizes for ``spec``.
+  """Resolve SSA integer variable names to concrete dimension sizes for `spec`.
 
-  Combines actual runtime ``arrays`` shapes (when provided) with specialization
-  ``dim_samples`` and propagates pure integer expressions across ``fn.body`` and
-  outlined ``fn.subfunctions`` so ``compile_module`` can predict the single
+  Combines actual runtime `arrays` shapes (when provided) with specialization
+  `dim_samples` and propagates pure integer expressions across `fn.body` and
+  outlined `fn.subfunctions` so `compile_module` can predict the single
   winning WMMA tile variant before launch.
   """
   fn = getattr(spec, "_function", None) if hasattr(spec, "_function") else getattr(spec, "function", None)
@@ -3886,7 +3886,7 @@ def _predict_winning_variant(
   regs_per_sm: int = 0,
   max_threads_per_sm: int = 0,
 ) -> int:
-  """Predict the winning tiled variant index matching ``parakeet_select_tiled_variant``."""
+  """Predict the winning tiled variant index matching `parakeet_select_tiled_variant`."""
   tiled_meta = plan.extra.get("tiled")
   if not isinstance(tiled_meta, dict):
     return 0
@@ -3937,7 +3937,7 @@ def _predict_winning_variant(
 
 
 def _plan_dynamic_smem(plan: KernelPlan) -> int:
-  """Return dynamic shared-memory bytes matching whichever backend compiled ``plan``."""
+  """Return dynamic shared-memory bytes matching whichever backend compiled `plan`."""
   tm = plan.extra.get("tiled")
   if not isinstance(tm, dict):
     return 0
@@ -3954,10 +3954,10 @@ def _is_deferrable_plan(p: KernelPlan) -> bool:
 
 
 def _build_native_descs(spec) -> tuple[ctypes.Array, int] | None:
-  """Build a C ``ParakeetCuKDesc[]`` array for every kernel of ``spec.module`` once
-  all eager device kernels have been compiled.  Deferred ``cuBLASLt`` GEMM and
-  multi-variant WMMA entries are populated with ``cu_fn = 0`` / ``var_fn = 0``
-  and compiled lazily on first actual selection via control hook ``-10``."""
+  """Build a C `ParakeetCuKDesc[]` array for every kernel of `spec.module` once
+  all eager device kernels have been compiled.  Deferred `cuBLASLt` GEMM and
+  multi-variant WMMA entries are populated with `cu_fn = 0` / `var_fn = 0`
+  and compiled lazily on first actual selection via control hook `-10`."""
   kernels = spec.module.kernels
   n = len(kernels)
   if n == 0:
@@ -4239,12 +4239,12 @@ class CudaDevice(DeviceBase):
 
   @property
   def has_cluster_launch(self) -> bool:
-    """Return True if the active native CUDA driver exposes ``cuLaunchKernelEx``."""
+    """Return True if the active native CUDA driver exposes `cuLaunchKernelEx`."""
     return self._native is not None and self._native.has_cluster_launch
 
   @property
   def has_tma(self) -> bool:
-    """Return True if the active native CUDA driver exposes ``cuTensorMapEncodeTiled``."""
+    """Return True if the active native CUDA driver exposes `cuTensorMapEncodeTiled`."""
     return self._native is not None and self._native.has_tma
 
   def _current_device_id(self) -> int:
@@ -4331,7 +4331,7 @@ class CudaDevice(DeviceBase):
     cluster_n: int = 1,
     device_id: int | None = None,
   ) -> GilbertLutEntry:
-    """Return a cached packed ``int32`` Gilbert cluster LUT uploaded once per device and shape key."""
+    """Return a cached packed `int32` Gilbert cluster LUT uploaded once per device and shape key."""
     return self._gilbert_luts.get_or_upload(
       grid_m, grid_n, cluster_m=cluster_m, cluster_n=cluster_n, device_id=device_id
     )
@@ -4834,7 +4834,7 @@ class CudaDevice(DeviceBase):
   def _promote_dev_only(
     self, synth_addr: int, shape: tuple[int, ...], strides: tuple[int, ...], dtype: np.dtype, nbytes: int
   ) -> DeviceArray:
-    """Promote a zero-host-alloc ``PARAKEET_DEV_ONLY`` output directly to a lazy ``DeviceArray``."""
+    """Promote a zero-host-alloc `PARAKEET_DEV_ONLY` output directly to a lazy `DeviceArray`."""
     if self._native is not None and getattr(self._state, "native_token", None) is not None:
       output = getattr(self._state, "output_descriptor", None)
       if output is None:
@@ -4848,7 +4848,7 @@ class CudaDevice(DeviceBase):
     return super()._promote_dev_only(synth_addr, shape, strides, dtype, nbytes)
 
   def _end_call_bufs(self, n_pin: int):
-    """Per-host-thread reusable ctypes output buffers for native ``end_call``."""
+    """Per-host-thread reusable ctypes output buffers for native `end_call`."""
     st = self._state
     bufs = getattr(st, "end_call_bufs", None)
     need = max(n_pin, 1)
@@ -5527,7 +5527,7 @@ def _store_cached_mem_info(free_b: int, total_b: int) -> None:
 
 
 def override_cuda_mem_info(fn):
-  """Context manager overriding ``query_cuda_mem_info()`` for deterministic tests."""
+  """Context manager overriding `query_cuda_mem_info()` for deterministic tests."""
   import contextlib
 
   @contextlib.contextmanager
@@ -5546,7 +5546,7 @@ def override_cuda_mem_info(fn):
 
 
 def query_cuda_mem_info() -> tuple[int, int] | None:
-  """Return live ``(free_bytes, total_bytes)`` for the active CUDA device, or None."""
+  """Return live `(free_bytes, total_bytes)` for the active CUDA device, or None."""
   global _cached_total_vram
   if _cuda_mem_info_override is not None:
     res = _cuda_mem_info_override()
@@ -5589,14 +5589,14 @@ def query_cuda_mem_info() -> tuple[int, int] | None:
 
 
 def query_cuda_mem_info_fast(required_bytes: int | None = None, *, ttl_s: float = 0.05) -> tuple[int, int] | None:
-  """Return ``(free_bytes, total_bytes)``, reusing a recent ``cuMemGetInfo``
-  reading for the active CUDA context (within ``ttl_s``) when ``required_bytes``
+  """Return `(free_bytes, total_bytes)`, reusing a recent `cuMemGetInfo`
+  reading for the active CUDA context (within `ttl_s`) when `required_bytes`
   has >= 4x headroom below recent free VRAM so sub-millisecond warm CUDA calls
   avoid a ~250 us ioctl.
 
-  Always queries live ``cuMemGetInfo`` on large calls (>25% of free VRAM), after
-  ``ttl_s``, on cold calls, when the active CUDA context changes or cannot be
-  identified, or whenever ``override_cuda_mem_info`` is active.
+  Always queries live `cuMemGetInfo` on large calls (>25% of free VRAM), after
+  `ttl_s`, on cold calls, when the active CUDA context changes or cannot be
+  identified, or whenever `override_cuda_mem_info` is active.
   """
   if _cuda_mem_info_override is None and required_bytes is not None:
     ctx_key = _current_cuda_context_key()
@@ -5639,9 +5639,9 @@ def create_two_stream_pipeline(
   device: CudaDevice | None = None,
   native_rt=None,
 ):
-  """Create a :class:`TwoStreamChunkPipeline` wired to the active native CUDA runtime.
+  """Create a `TwoStreamChunkPipeline` wired to the active native CUDA runtime.
 
-  Returns ``None`` if ``config.cuda_overlap`` is disabled or native overlap
+  Returns `None` if `config.cuda_overlap` is disabled or native overlap
   driver primitives are unavailable.
   """
   if not config.cuda_overlap:

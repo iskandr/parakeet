@@ -1,4 +1,4 @@
-"""Segmented operators and packed variable-length FlashAttention over :class:`~parakeet.RaggedArray`."""
+"""Segmented operators and packed variable-length FlashAttention over `RaggedArray`."""
 
 from __future__ import annotations
 
@@ -40,7 +40,7 @@ def _leading_dim(el, v) -> Expr:
 
 
 def check_ragged_offsets(el, offsets: ArrayVal, total_len: Expr | None = None) -> ArrayVal:
-  """Validate CSR offsets invariants once when ``bounds_check`` is enabled."""
+  """Validate CSR offsets invariants once when `bounds_check` is enabled."""
   if not isinstance(offsets, ArrayVal) or offsets.rank != 1 or offsets.elt.kind not in "iu":
     raise el.error(TypeInferenceError, f"RaggedArray offsets must be a 1D integer array, got {describe(offsets)}")
   offsets = el.as_concrete(offsets)
@@ -103,7 +103,7 @@ def _resolve_op(el, op, what: str) -> tuple[str | None, object]:
 
 @libfunction("segment_ids")
 def segment_ids(el, offsets, total_len=None):
-  """Return a 1D int64 array mapping each flat element index ``k`` to its segment ``b``."""
+  """Return a 1D int64 array mapping each flat element index `k` to its segment `b`."""
   if isinstance(offsets, RaggedArray):
     if total_len is None:
       total_len = _leading_dim(el, offsets.values)
@@ -215,7 +215,7 @@ def _fill_grouped_cpu_bias2d(out, values, offsets, weights, bias):
 def _grouped_rows_cpu_gemm(
   el, values: ArrayVal, offsets: ArrayVal, weights: ArrayVal, bias: ArrayVal | None
 ) -> ArrayVal:
-  """Per-group tiled/BLAS GEMM lowering for 3D ``grouped_matmul`` / ``ragged_matmul`` on CPU."""
+  """Per-group tiled/BLAS GEMM lowering for 3D `grouped_matmul` / `ragged_matmul` on CPU."""
   mm_elt = join(values.elt, weights.elt).strong
   out_elt = mm_elt if bias is None else join(mm_elt, bias.elt).strong
   out = el.alloc_array(out_elt, (values.shape[0], weights.shape[2]), zero=False, label="gmm")
@@ -275,8 +275,8 @@ def _grouped_matmul_impl(el, batch, weights, bias, name: str):
 def grouped_matmul(el, batch, weights, bias=None):
   """Multiply packed variable-height matrices by one shared or one per-group matrix.
 
-  Input rows have shape ``(total_rows, D)``. Weights have shape ``(D, K)`` or
-  ``(groups, D, K)``. Optional ``bias`` has shape ``(K,)`` or ``(groups, K)``.
+  Input rows have shape `(total_rows, D)`. Weights have shape `(D, K)` or
+  `(groups, D, K)`. Optional `bias` has shape `(K,)` or `(groups, K)`.
   Empty groups are valid and keep their positions in offsets.
   """
   return _grouped_matmul_impl(el, batch, weights, bias, name="grouped_matmul")
@@ -284,12 +284,12 @@ def grouped_matmul(el, batch, weights, bias=None):
 
 @libfunction("ragged_matmul")
 def ragged_matmul(el, rag, weight, bias=None):
-  """Ragged grouped GEMM over a :class:`~parakeet.RaggedArray` with zero padding waste.
+  """Ragged grouped GEMM over a `RaggedArray` with zero padding waste.
 
-  When ``weight`` is 2D ``(D, K)``, runs a single dense GEMM ``rag.values @ weight``
-  (plus optional 1D ``(K,)`` or per-group 2D ``(G, K)`` bias). When ``weight`` is
-  3D ``(G, D, K)``, computes each segment ``g``'s ``rag[g] @ weight[g]`` (plus
-  optional ``bias``) in a packed kernel returning ``RaggedArray(out, rag.offsets)``.
+  When `weight` is 2D `(D, K)`, runs a single dense GEMM `rag.values @ weight`
+  (plus optional 1D `(K,)` or per-group 2D `(G, K)` bias). When `weight` is
+  3D `(G, D, K)`, computes each segment `g`'s `rag[g] @ weight[g]` (plus
+  optional `bias`) in a packed kernel returning `RaggedArray(out, rag.offsets)`.
   """
   return _grouped_matmul_impl(el, rag, weight, bias, name="ragged_matmul")
 
@@ -301,7 +301,7 @@ def ragged_matmul(el, rag, weight, bias=None):
 
 @libfunction("segmented_map")
 def segmented_map(el, fn, ragged, *more):
-  """Apply ``fn`` to every element of ``ragged`` (preserving CSR ``offsets`` zero-copy)."""
+  """Apply `fn` to every element of `ragged` (preserving CSR `offsets` zero-copy)."""
   r0 = _require_ragged(el, ragged, "segmented_map")
   offsets = check_ragged_offsets(el, r0.offsets, _leading_dim(el, r0.values))
   extra_vals = []
@@ -361,7 +361,7 @@ def _neutral_init(op_name: str, elt):
 
 @libfunction("segmented_reduce")
 def segmented_reduce(el, op, ragged, init=None):
-  """Reduce each segment of ``ragged`` along its variable-length axis, returning one result per segment."""
+  """Reduce each segment of `ragged` along its variable-length axis, returning one result per segment."""
   r = _require_ragged(el, ragged, "segmented_reduce")
   vals = r.values
   if not isinstance(vals, ArrayVal) or vals.rank < 1:
@@ -507,7 +507,7 @@ def _segmented_reduce_bwd(
 
 @libfunction("segmented_scan")
 def segmented_scan(el, op, ragged, *, exclusive=False, init=None):
-  """Prefix scan reset at every segment boundary, returning a :class:`RaggedArray`."""
+  """Prefix scan reset at every segment boundary, returning a `RaggedArray`."""
   r = _require_ragged(el, ragged, "segmented_scan")
   vals = r.values
   if not isinstance(vals, ArrayVal) or vals.rank < 1:
@@ -902,12 +902,12 @@ def _unpack_qkv_3d(el, x, what: str) -> tuple[ArrayVal, bool]:
 
 @libfunction("varlen_flash_attention")
 def varlen_flash_attention(el, q, k, v, cu_seqlens=None, *, cu_seqlens_kv=None, scale=None, causal=False, window=None):
-  """Packed variable-length FlashAttention with zero padding waste and ``O(total * H * D)`` memory.
+  """Packed variable-length FlashAttention with zero padding waste and `O(total * H * D)` memory.
 
-  Accepts either packed tensors ``(q, k, v, cu_seqlens)`` of shape ``(total, H, D)``
-  (or ``(total, D)``) or :class:`~parakeet.RaggedArray` arguments ``(q, k, v)``.
-  Supports optional ``causal=True``, sliding ``window=W``, and reverse-mode
-  differentiation via Law 2 ``D_i``-recomputed backward (saving only ``LSE``).
+  Accepts either packed tensors `(q, k, v, cu_seqlens)` of shape `(total, H, D)`
+  (or `(total, D)`) or `RaggedArray` arguments `(q, k, v)`.
+  Supports optional `causal=True`, sliding `window=W`, and reverse-mode
+  differentiation via Law 2 `D_i`-recomputed backward (saving only `LSE`).
   """
   return_ragged = isinstance(q, RaggedArray)
   if isinstance(q, RaggedArray):
@@ -1143,7 +1143,7 @@ def _varlen_flash_attention_bwd(
   need_v: bool = True,
   same_off: bool = False,
 ):
-  """Law 2 ``D_i``-recomputed varlen FlashAttention backward: zero ``T^2`` memory, zero atomics."""
+  """Law 2 `D_i`-recomputed varlen FlashAttention backward: zero `T^2` memory, zero atomics."""
   from ..transforms.ad_builders import emit_flash_dkv_pair, emit_flash_dq_pair, emit_row_dot
 
   g = el.as_concrete(el.cast_array(g, q3.elt))
@@ -1230,11 +1230,11 @@ def _varlen_flash_attention_bwd(
 
 @libfunction("partition_by_size")
 def partition_by_size(el, offsets, block_thresh=1024, warp_thresh=64):
-  """Classify CSR segments into ``(heavy_ids, medium_ids, light_ids)`` by length.
+  """Classify CSR segments into `(heavy_ids, medium_ids, light_ids)` by length.
 
-  - ``heavy_ids``: segments with ``len >= block_thresh`` (data/block-parallel tier)
-  - ``medium_ids``: segments with ``warp_thresh <= len < block_thresh`` (warp/node-parallel tier)
-  - ``light_ids``: segments with ``0 < len < warp_thresh`` (thread-per-segment / DFS tier)
+  - `heavy_ids`: segments with `len >= block_thresh` (data/block-parallel tier)
+  - `medium_ids`: segments with `warp_thresh <= len < block_thresh` (warp/node-parallel tier)
+  - `light_ids`: segments with `0 < len < warp_thresh` (thread-per-segment / DFS tier)
   """
   if isinstance(offsets, RaggedArray):
     offsets = offsets.offsets
@@ -1277,7 +1277,7 @@ def partition_by_size(el, offsets, block_thresh=1024, warp_thresh=64):
 
 @libfunction("segmented_parfor")
 def segmented_parfor(el, body, offsets, block_thresh=1024, warp_thresh=64):
-  """Run ``body(seg_id, start, stop)`` across CSR segments using 3-tier adaptive dispatch.
+  """Run `body(seg_id, start, stop)` across CSR segments using 3-tier adaptive dispatch.
 
   Separates heavy, medium, and light segments into distinct parallel launches so
   skewed power-law workloads (e.g. one 100k-element segment alongside thousands
@@ -1303,10 +1303,10 @@ def segmented_parfor(el, body, offsets, block_thresh=1024, warp_thresh=64):
 
 @libfunction("segmented_histogram2d")
 def segmented_histogram2d(el, node_ids, bins, grads, hess, n_nodes, n_bins):
-  """Fused single-pass 2D ``(grad, hess, count)`` histograms over ``(node_id, bin_id)``.
+  """Fused single-pass 2D `(grad, hess, count)` histograms over `(node_id, bin_id)`.
 
-  Returns ``(g_hist, h_hist, c_hist)``, each of shape ``(n_nodes, n_bins)``.
-  Entries with ``node_id < 0`` or ``bin_id < 0`` are ignored cleanly.
+  Returns `(g_hist, h_hist, c_hist)`, each of shape `(n_nodes, n_bins)`.
+  Entries with `node_id < 0` or `bin_id < 0` are ignored cleanly.
   """
   from ..syntax.ir import IndexScatter, ScatterUpdate
 
@@ -1377,13 +1377,13 @@ def segmented_histogram2d(el, node_ids, bins, grads, hess, n_nodes, n_bins):
 
 @libfunction("ragged_partition")
 def ragged_partition(el, sample_ids, offsets, goes_left):
-  """Partition each CSR segment ``[offsets[b], offsets[b+1])`` of ``sample_ids`` into left/right slices.
+  """Partition each CSR segment `[offsets[b], offsets[b+1])` of `sample_ids` into left/right slices.
 
-  ``goes_left`` is a 1-d boolean array aligned with ``sample_ids`` (``goes_left[k]``
-  is True if element ``sample_ids[k]`` routes to the left child).
-  Returns ``(out_ids, left_counts, right_counts)`` where for each segment ``b``
-  with ``[s, e)``, ``out_ids[s : s + left_counts[b]]`` holds the left elements
-  and ``out_ids[s + left_counts[b] : e]`` holds the right elements (stable order).
+  `goes_left` is a 1-d boolean array aligned with `sample_ids` (`goes_left[k]`
+  is True if element `sample_ids[k]` routes to the left child).
+  Returns `(out_ids, left_counts, right_counts)` where for each segment `b`
+  with `[s, e)`, `out_ids[s : s + left_counts[b]]` holds the left elements
+  and `out_ids[s + left_counts[b] : e]` holds the right elements (stable order).
   """
   sids = el.as_concrete(el.as_array(sample_ids, "sample_ids"))
   gl = el.as_concrete(el.as_array(goes_left, "goes_left"))

@@ -3,7 +3,7 @@
 The host program is the ordinary C module; each eligible parallel loop also
 gets a Metal Shading Language kernel.  At run time the C code asks this module
 (through a callback) to run the loop on the GPU; loops that cannot be expressed
-in Metal - most importantly anything touching ``float64``, which Apple GPUs do
+in Metal - most importantly anything touching `float64`, which Apple GPUs do
 not support - transparently run on the CPU thread pool instead.
 """
 
@@ -355,8 +355,8 @@ class MetalDevice(DeviceBase):
     return hashlib.sha256(f"{self.device_name}|v1|{source}".encode()).hexdigest()[:24]
 
   def _compile_pso_with_archive(self, fn, source: str):
-    """Create a Metal compute pipeline state, reusing or saving a ``MTLBinaryArchive``
-    in ``user/device_bins/metal/`` when supported by the macOS Metal runtime."""
+    """Create a Metal compute pipeline state, reusing or saving a `MTLBinaryArchive`
+    in `user/device_bins/metal/` when supported by the macOS Metal runtime."""
     Metal = self.Metal
     store = self._get_binary_store()
     digest = self._archive_digest(source)

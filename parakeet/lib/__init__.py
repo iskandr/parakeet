@@ -36,7 +36,7 @@ from .numpy_lib import matmul
 
 
 def contains(el, container, item):
-  """``item in container`` for tuples, lists, sets, dicts, records, strings, and arrays."""
+  """`item in container` for tuples, lists, sets, dicts, records, strings, and arrays."""
   from ..errors import TypeInferenceError
   from ..frontend import local_dicts, local_groups, local_sets
   from ..index import FrozenHashTable, SortedIndex

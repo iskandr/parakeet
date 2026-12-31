@@ -1,4 +1,4 @@
-"""First-class CSR ragged arrays (``values`` + ``offsets``) for variable-length data."""
+"""First-class CSR ragged arrays (`values` + `offsets`) for variable-length data."""
 
 from __future__ import annotations
 
@@ -134,11 +134,11 @@ def _select_rows(ragged: RaggedArray, indices: list[int] | np.ndarray) -> Ragged
 class RaggedArray:
   """Immutable variable-length sequence container in CSR layout.
 
-  ``values`` holds all elements concatenated along axis 0 (an ``np.ndarray``,
-  :class:`~parakeet.DeviceArray`, nested :class:`RaggedArray`, or a frozen
-  record/``NamedTuple`` of arrays sharing the same leading length).
-  ``offsets`` is a 1D integer array of length ``num_segments + 1`` with
-  ``offsets[0] == 0`` and ``offsets[i] <= offsets[i + 1]``.
+  `values` holds all elements concatenated along axis 0 (an `np.ndarray`,
+  `DeviceArray`, nested `RaggedArray`, or a frozen
+  record/`NamedTuple` of arrays sharing the same leading length).
+  `offsets` is a 1D integer array of length `num_segments + 1` with
+  `offsets[0] == 0` and `offsets[i] <= offsets[i + 1]`.
   """
 
   values: Any
@@ -147,7 +147,7 @@ class RaggedArray:
 
   @classmethod
   def from_sequences(cls, sequences, dtype=None) -> RaggedArray:
-    """Pack a Python iterable of variable-length sequences into a :class:`RaggedArray`."""
+    """Pack a Python iterable of variable-length sequences into a `RaggedArray`."""
     seqs = list(sequences)
     offsets = np.zeros(len(seqs) + 1, dtype=np.int64)
     if not seqs:
@@ -174,7 +174,7 @@ class RaggedArray:
 
   @classmethod
   def from_lengths(cls, values, lengths) -> RaggedArray:
-    """Build a :class:`RaggedArray` from flat ``values`` and per-segment ``lengths``."""
+    """Build a `RaggedArray` from flat `values` and per-segment `lengths`."""
     lens = np.asarray(lengths, dtype=np.int64)
     if lens.ndim != 1:
       raise ValueError(f"lengths must be 1D, got shape {lens.shape}")
@@ -250,7 +250,7 @@ class RaggedArray:
       yield self[i]
 
   def to_padded(self, fill=0, *, return_mask: bool = False):
-    """Materialize a dense padded array of shape ``(num_segments, max_len, *trailing)``."""
+    """Materialize a dense padded array of shape `(num_segments, max_len, *trailing)`."""
     vals = (
       self.values.numpy() if getattr(type(self.values), "__parakeet_device_array__", False) else np.asarray(self.values)
     )
@@ -273,10 +273,10 @@ class RaggedArray:
     return (out, mask) if return_mask else out
 
   def __arrow_c_array__(self, requested_schema=None):
-    """Export this :class:`RaggedArray` zero-copy via the Arrow PyCapsule Interface.
+    """Export this `RaggedArray` zero-copy via the Arrow PyCapsule Interface.
 
-    ``uint8`` payloads export as ``LargeBinary`` (``Z``) / ``Binary`` (``z``);
-    numeric payloads export as ``LargeList`` (``+L``) / ``List`` (``+l``).
+    `uint8` payloads export as `LargeBinary` (`Z`) / `Binary` (`z`);
+    numeric payloads export as `LargeList` (`+L`) / `List` (`+l`).
     """
     from .arrow import to_arrow
 
@@ -284,7 +284,7 @@ class RaggedArray:
 
   @classmethod
   def from_arrow(cls, obj) -> RaggedArray:
-    """Import a non-null Arrow Binary/Utf8/List array zero-copy as a :class:`RaggedArray`."""
+    """Import a non-null Arrow Binary/Utf8/List array zero-copy as a `RaggedArray`."""
     from .arrow import MaskedArray, from_arrow
 
     res = from_arrow(obj)

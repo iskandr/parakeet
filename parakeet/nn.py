@@ -2,10 +2,10 @@
 
 Every functional helper is plain NumPy so Parakeet's algebraic passes
 (monoidal FlashAttention, cut cross-entropy, warp-row LayerNorm, and fused
-elementwise loops) trigger automatically.  Every :class:`Module` subclass is a
-normal Python object with a standard ``__init__`` that crosses ``@par.jit``,
-``par.value_and_grad``, ``par.to_device``, and ``par.tree_map`` with zero
-``PyObject`` overhead.
+elementwise loops) trigger automatically.  Every `Module` subclass is a
+normal Python object with a standard `__init__` that crosses `@par.jit`,
+`par.value_and_grad`, `par.to_device`, and `par.tree_map` with zero
+`PyObject` overhead.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from .tree import tree_floating_leaves
 
 
 def relu(x):
-  """Rectified linear unit: ``np.maximum(x, 0)``."""
+  """Rectified linear unit: `np.maximum(x, 0)`."""
   return np.maximum(x, 0)
 
 
@@ -34,26 +34,26 @@ def gelu(x):
 
 
 def silu(x):
-  """SiLU / Swish activation: ``x / (1 + exp(-x))``."""
+  """SiLU / Swish activation: `x / (1 + exp(-x))`."""
   one = np.float32(1.0) if x.dtype == np.float32 else 1.0
   return x / (one + np.exp(-x))
 
 
 def softmax(x, axis: int = -1):
-  """Numerically stable softmax along ``axis`` (compiles to fused 1-pass online rescaled reduction)."""
+  """Numerically stable softmax along `axis` (compiles to fused 1-pass online rescaled reduction)."""
   shifted = x - np.max(x, axis=axis, keepdims=True)
   exps = np.exp(shifted)
   return exps / np.sum(exps, axis=axis, keepdims=True)
 
 
 def log_softmax(x, axis: int = -1):
-  """Numerically stable log-softmax along ``axis``."""
+  """Numerically stable log-softmax along `axis`."""
   shifted = x - np.max(x, axis=axis, keepdims=True)
   return shifted - np.log(np.sum(np.exp(shifted), axis=axis, keepdims=True))
 
 
 def layer_norm(x, gain, bias, eps=1e-5, axis: int = -1):
-  """Layer normalization along ``axis`` with affine ``gain`` and ``bias``."""
+  """Layer normalization along `axis` with affine `gain` and `bias`."""
   mu = np.mean(x, axis=axis, keepdims=True)
   diff = x - mu
   var = np.mean(diff * diff, axis=axis, keepdims=True)
@@ -62,20 +62,20 @@ def layer_norm(x, gain, bias, eps=1e-5, axis: int = -1):
 
 
 def rms_norm(x, gain, eps=1e-5, axis: int = -1):
-  """Root-mean-square normalization along ``axis`` with scale ``gain``."""
+  """Root-mean-square normalization along `axis` with scale `gain`."""
   ms = np.mean(x * x, axis=axis, keepdims=True)
   eps_v = np.float32(eps) if x.dtype == np.float32 else eps
   return x / np.sqrt(ms + eps_v) * gain
 
 
 def causal_mask(seq_len: int):
-  """Lower-triangular boolean mask of shape ``(seq_len, seq_len)``."""
+  """Lower-triangular boolean mask of shape `(seq_len, seq_len)`."""
   idx = np.arange(seq_len)
   return idx[:, None] >= idx[None, :]
 
 
 def scaled_dot_product_attention(q, k, v, *, causal: bool = False, mask=None):
-  """Scaled dot-product attention over ``(..., T_q, D)``, ``(..., T_kv, D)``, ``(..., T_kv, D_v)``."""
+  """Scaled dot-product attention over `(..., T_q, D)`, `(..., T_kv, D)`, `(..., T_kv, D_v)`."""
   head_dim = q.shape[-1]
   scale = np.float32(1.0 / np.sqrt(np.float32(head_dim))) if q.dtype == np.float32 else (1.0 / np.sqrt(head_dim))
   scores = np.matmul(q, np.swapaxes(k, -1, -2)) * scale
@@ -88,7 +88,7 @@ def scaled_dot_product_attention(q, k, v, *, causal: bool = False, mask=None):
 
 
 def cross_entropy(logits, targets):
-  """Mean cross-entropy loss for ``(N, V)`` or ``(B, T, V)`` logits and integer targets."""
+  """Mean cross-entropy loss for `(N, V)` or `(B, T, V)` logits and integer targets."""
   if logits.ndim == 3:
     b, t, v = logits.shape
     flat_logits = logits.reshape((b * t, v))
@@ -112,7 +112,7 @@ def _default_rng(rng):
 
 
 class Module:
-  """Base class for trainable Parakeet modules with ordinary Python ``__init__``."""
+  """Base class for trainable Parakeet modules with ordinary Python `__init__`."""
 
   __parakeet_record__ = True
 
@@ -129,7 +129,7 @@ class Module:
 
 
 class Linear(Module):
-  """Affine linear projection ``x @ weight (+ bias)``."""
+  """Affine linear projection `x @ weight (+ bias)`."""
 
   def __init__(
     self,
@@ -154,7 +154,7 @@ class Linear(Module):
 
 
 class LayerNorm(Module):
-  """Learnable last-axis layer normalization module (``gain``, ``bias``, ``eps``)."""
+  """Learnable last-axis layer normalization module (`gain`, `bias`, `eps`)."""
 
   def __init__(self, width: int, *, eps: float = 1e-5, dtype=np.float32):
     self.gain = np.ones(width, dtype=dtype)
@@ -166,7 +166,7 @@ class LayerNorm(Module):
 
 
 class Embedding(Module):
-  """Lookup table mapping integer token indices to dense vectors of size ``width``."""
+  """Lookup table mapping integer token indices to dense vectors of size `width`."""
 
   def __init__(self, num_embeddings: int, width: int, *, rng=None, dtype=np.float32, std: float = 0.02):
     g = _default_rng(rng)
@@ -180,7 +180,7 @@ class Embedding(Module):
 
 
 class MLP(Module):
-  """Two-layer feed-forward network ``fc2(act(fc1(x)))`` with ``tanh``/``gelu``/``silu``/``relu`` activation."""
+  """Two-layer feed-forward network `fc2(act(fc1(x)))` with `tanh`/`gelu`/`silu`/`relu` activation."""
 
   def __init__(
     self,
@@ -245,7 +245,7 @@ class CausalSelfAttention(Module):
 
 
 class TransformerBlock(Module):
-  """Pre-norm Transformer block combining :class:`LayerNorm`, :class:`CausalSelfAttention`, and :class:`MLP`."""
+  """Pre-norm Transformer block combining `LayerNorm`, `CausalSelfAttention`, and `MLP`."""
 
   def __init__(
     self,

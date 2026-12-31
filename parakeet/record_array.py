@@ -1,17 +1,19 @@
-"""Transparent structure-of-arrays (SoA) container :class:`RecordArray`.
+"""Transparent structure-of-arrays (SoA) container `RecordArray`.
 
-Implements the recursive product-type isomorphism::
+Implements the recursive product-type isomorphism:
 
-    Array[Record(f1: T1, ..., fk: Tk), D]  ≅  Record(f1: Array[T1, D], ..., fk: Array[T1, D])
+```text
+Array[Record(f1: T1, ..., fk: Tk), D]  ≅  Record(f1: Array[T1, D], ..., fk: Array[T1, D])
+```
 
-for ``@par.record`` classes, ``@dataclass`` types, ``NamedTuple`` types,
-``SimpleNamespace``, and ordinary user-defined Python record classes —
-including arbitrarily nested records (e.g. ``Edge(src=Point(x, y), dst=Point(x, y), w=...)``).
+for `@par.record` classes, `@dataclass` types, `NamedTuple` types,
+`SimpleNamespace`, and ordinary user-defined Python record classes —
+including arbitrarily nested records (e.g. `Edge(src=Point(x, y), dst=Point(x, y), w=...)`).
 
-Field buffers stay contiguous and device-resident (CPU ``np.ndarray`` or GPU
-``DeviceArray``) across ``@par.jit`` boundaries with zero copies, zero AoS↔SoA
+Field buffers stay contiguous and device-resident (CPU `np.ndarray` or GPU
+`DeviceArray`) across `@par.jit` boundaries with zero copies, zero AoS↔SoA
 transposes, and zero host synchronizations. External non-Parakeet code calling
-``np.asarray(arr)`` materializes a structured NumPy AoS array lazily on demand.
+`np.asarray(arr)` materializes a structured NumPy AoS array lazily on demand.
 """
 
 from __future__ import annotations
@@ -92,7 +94,7 @@ class _DomainIndexInfo:
 
 
 def _classify_index_token(item: Any) -> tuple[int, str, int]:
-  """Return ``(consumed_domain_axes, kind, adv_rank)`` for a single index token."""
+  """Return `(consumed_domain_axes, kind, adv_rank)` for a single index token."""
   if item is None:
     return (0, "newaxis", 0)
   if item is Ellipsis:
@@ -131,7 +133,7 @@ def _classify_index_token(item: Any) -> tuple[int, str, int]:
 def _analyze_domain_index(index: Any, ndim: int) -> _DomainIndexInfo:
   """Validate domain axis consumption and compute result rank while preserving raw tokens.
 
-  Keeping the original tokens intact ensures an explicit ``Ellipsis`` remains a
+  Keeping the original tokens intact ensures an explicit `Ellipsis` remains a
   separator between advanced indices even when it spans zero domain axes.
   """
   items = index if isinstance(index, tuple) else (index,)
@@ -216,11 +218,11 @@ def _index_field(v: Any, info: _DomainIndexInfo, domain_ndim: int) -> Any:
 
 
 class RecordArray:
-  """Contiguous, device-resident structure-of-arrays (SoA) container for ``Array[Record, D]``.
+  """Contiguous, device-resident structure-of-arrays (SoA) container for `Array[Record, D]`.
 
-  Stores each field of ``cls`` in a separate contiguous array (``np.ndarray``,
-  :class:`~parakeet.DeviceArray`, or recursively nested :class:`RecordArray`)
-  sharing a leading domain shape ``shape``.
+  Stores each field of `cls` in a separate contiguous array (`np.ndarray`,
+  `DeviceArray`, or recursively nested `RecordArray`)
+  sharing a leading domain shape `shape`.
 
   Examples:
       >>> from dataclasses import dataclass
@@ -320,7 +322,7 @@ class RecordArray:
     dtype: np.dtype | None = None,
     **kw_fields: Any,
   ) -> RecordArray:
-    """Construct a :class:`RecordArray` from already-separated SoA field buffers."""
+    """Construct a `RecordArray` from already-separated SoA field buffers."""
     return cls(record_cls, fields, shape=shape, dtype=dtype, **kw_fields)
 
   @classmethod
@@ -441,7 +443,7 @@ class RecordArray:
     return _walk(self)
 
   def to_device(self, backend: str | None = None) -> RecordArray:
-    """Move all leaf field buffers onto a GPU device as :class:`~parakeet.DeviceArray`s."""
+    """Move all leaf field buffers onto a GPU device as `DeviceArray`s."""
     from .api import to_device
 
     return to_device(self, backend=backend)

@@ -1,25 +1,25 @@
 """Law 3: Bilinear Contraction Reassociation & MLA Weight Absorption.
 
-Exploits associativity and distributivity of ``(+, *)`` over chained bilinear
+Exploits associativity and distributivity of `(+, *)` over chained bilinear
 tensor contractions::
 
     (U @ V^T) @ W^T  ==  U @ (V^T @ W^T)
 
 Two general forms are rewritten using an exact FLOP-and-footprint cost model:
 
-1. **General Bilinear Contraction Chains** (LoRA ``(X @ A) @ B`` vs
-   ``X @ (A @ B)``, MLP projections, Kronecker chains):
-   When producer contraction ``T = contract(U, V)`` feeds a single consumer
-   contraction ``Y = contract(T, W)``, compare the cost of the original
-   parenthesization against ``M = contract(W, V); Y = contract(M, U)``.
+1. **General Bilinear Contraction Chains** (LoRA `(X @ A) @ B` vs
+   `X @ (A @ B)`, MLP projections, Kronecker chains):
+   When producer contraction `T = contract(U, V)` feeds a single consumer
+   contraction `Y = contract(T, W)`, compare the cost of the original
+   parenthesization against `M = contract(W, V); Y = contract(M, U)`.
    Statically picks the winner when dimensions are constant, or emits a
-   zero-overhead runtime guard ``if reassoc_cost < orig_cost`` so the same
+   zero-overhead runtime guard `if reassoc_cost < orig_cost` so the same
    compiled kernel automatically picks the optimal order for both small-batch
    and large-batch calls.
 
 2. **Latent-Space Attention Absorption (DeepSeek MLA / FlashMLA)**:
-   When ``K = C_kv @ W_uk`` and/or ``V = C_kv @ W_uv`` feed an attention block
-   ``S = score_mod(Q @ K^T) -> P = softmax(S) -> O = P @ V``, reassociating
+   When `K = C_kv @ W_uk` and/or `V = C_kv @ W_uv` feed an attention block
+   `S = score_mod(Q @ K^T) -> P = softmax(S) -> O = P @ V`, reassociating
    both contractions yields::
 
        Q_abs = Q @ W_uk^T
@@ -28,11 +28,11 @@ Two general forms are rewritten using an exact FLOP-and-footprint cost model:
        O_lat = P @ C_kv
        O     = O_lat @ W_uv
 
-   Because this pass runs immediately before ``monoidal tiling`` (Law 1),
-   ``monoidal tiling`` recurses into the absorbed branch and automatically
-   fuses ``(Q_abs @ C_kv^T) -> softmax -> (P @ C_kv)`` into FlashAttention /
-   FlashDecoding directly over the compressed latent ``C_kv`` — never
-   decompressing ``K`` or ``V`` into HBM during autoregressive decode.
+   Because this pass runs immediately before `monoidal tiling` (Law 1),
+   `monoidal tiling` recurses into the absorbed branch and automatically
+   fuses `(Q_abs @ C_kv^T) -> softmax -> (P @ C_kv)` into FlashAttention /
+   FlashDecoding directly over the compressed latent `C_kv` — never
+   decompressing `K` or `V` into HBM during autoregressive decode.
 """
 
 from __future__ import annotations
@@ -167,7 +167,7 @@ def _infer_semiring_cached(
 
 @dataclass
 class _BilinearContraction:
-  """A dense row-major semiring contraction ``Y[batch..., r, c] = [scale *] (+) _k A(r, k) (*) B(c, k)``."""
+  """A dense row-major semiring contraction `Y[batch..., r, c] = [scale *] (+) _k A(r, k) (*) B(c, k)`."""
 
   stmt_idx: int
   stmt: IndexMap
@@ -244,8 +244,8 @@ def _extract_reduce_semiring_stages(
   red: IndexReduce,
   before_assigns: list[Assign],
 ) -> tuple[TileStage, TileStage, SemiringLaw, Fold, ScalarType, BinaryOpSpec] | None:
-  """Extract separable ``(a_stage, b_stage, semiring, fold, elt, mul_spec)`` from a 1D ``IndexReduce``
-  inside a rank >= 2 ``IndexMap`` using ``infer_semiring_ir`` on the complete pairwise expression."""
+  """Extract separable `(a_stage, b_stage, semiring, fold, elt, mul_spec)` from a 1D `IndexReduce`
+  inside a rank >= 2 `IndexMap` using `infer_semiring_ir` on the complete pairwise expression."""
   if red.where is not None or red.scope.owned or len(red.shape) != 1 or len(red.folds) != 1:
     return None
   fold = red.folds[0]
@@ -306,7 +306,7 @@ def _extract_reduce_semiring_stages(
 
 
 def _extract_semiring_contraction(s: Stmt, idx: int, facts: IndexFacts) -> _BilinearContraction | None:
-  """Extract any associative distributive semiring contraction from ``IndexMap`` ``s``."""
+  """Extract any associative distributive semiring contraction from `IndexMap` `s`."""
   if not isinstance(s, IndexMap) or s.ordered or len(s.shape) < 2 or s.scope.owned:
     return None
   body = [
@@ -408,11 +408,11 @@ def _match_stage_direct_load(
   dim1: Expr,
   facts: IndexFacts,
 ) -> tuple[bool, tuple[Var, ...]] | None:
-  """Check if ``stage(p, k)`` is a direct load of dense row-major ``buf``.
+  """Check if `stage(p, k)` is a direct load of dense row-major `buf`.
 
-  Returns ``(transposed, matched_batch)`` where:
-  - ``transposed=False`` means ``buf[batch..., p, k]`` (``p`` is axis 0 of ``buf``, ``k`` is axis 1);
-  - ``transposed=True`` means ``buf[batch..., k, p]`` (``k`` is axis 0 of ``buf``, ``p`` is axis 1).
+  Returns `(transposed, matched_batch)` where:
+  - `transposed=False` means `buf[batch..., p, k]` (`p` is axis 0 of `buf`, `k` is axis 1);
+  - `transposed=True` means `buf[batch..., k, p]` (`k` is axis 0 of `buf`, `p` is axis 1).
   """
   val_map = {t.var.uid: t.value for t in stage.body if isinstance(t, Assign)}
   ev = _resolve_local(stage.value, val_map)
@@ -534,7 +534,7 @@ def _emit_contraction_map(
   mul_spec: BinaryOpSpec | None = None,
   loc=None,
 ) -> IndexMap:
-  """Build a clean ``IndexMap`` computing ``out[batch..., i, j] = [mod(](+)_k lhs(i,k) (*) rhs(j,k)[)]``."""
+  """Build a clean `IndexMap` computing `out[batch..., i, j] = [mod(](+)_k lhs(i,k) (*) rhs(j,k)[)]`."""
   b_vars = tuple(Var("rb", I) for _ in batch_shape)
   i_var = Var("ri", I)
   j_var = Var("rj", I)
@@ -594,7 +594,7 @@ def _emit_contraction_map(
 
 
 def _clone_stmt_list(stmts: list[Stmt]) -> list[Stmt]:
-  """Deep-clone statements so each branch of an ``If`` has fresh SSA vars/scopes."""
+  """Deep-clone statements so each branch of an `If` has fresh SSA vars/scopes."""
   cl = Cloner()
   return [cl.stmt(s) for s in stmts]
 
@@ -608,7 +608,7 @@ def _make_buf_stage(
   transposed: bool = False,
   prefix: str = "rs",
 ) -> TileStage:
-  """Create a ``TileStage`` reading dense row-major ``buf`` at ``(i, k)`` or ``(k, i)``."""
+  """Create a `TileStage` reading dense row-major `buf` at `(i, k)` or `(k, i)`."""
   i_v = Var(f"{prefix}_i", I)
   k_v = Var(f"{prefix}_k", I)
   if transposed:
@@ -643,17 +643,17 @@ def _analyze_chain(
   cons_fold_template: Fold | None = None,
   cons_mul_spec: BinaryOpSpec | None = None,
 ):
-  """Analyze ``prod -> cons`` where ``cons`` reads ``prod.out_buf`` in one operand.
+  """Analyze `prod -> cons` where `cons` reads `prod.out_buf` in one operand.
 
-  Returns a dict describing the three operands ``(U, V, W)`` and exact sizes
-  ``(U_dim, K_dim, R_dim, P_dim)`` so::
+  Returns a dict describing the three operands `(U, V, W)` and exact sizes
+  `(U_dim, K_dim, R_dim, P_dim)` so::
 
       Original:     T[u, k] = (+)_r U(u, r) (*) V(k, r)
                     Y[p, u] (or Y[u, p]) = (+)_k W(p, k) (*) T[u, k]
       Reassociated: M[p, r] = (+)_k W(p, k) (*) V(k, r)
                     Y[p, u] (or Y[u, p]) = (+)_r M[p, r] (*) U(u, r)
 
-  Returns ``None`` if ``prod`` and ``cons`` do not form a valid semiring contraction chain.
+  Returns `None` if `prod` and `cons` do not form a valid semiring contraction chain.
   """
   t_buf = prod.out_buf
   if prod.elt is not cons_a_stage.buf.type.elt or prod.scale is not None:
@@ -732,7 +732,7 @@ def _analyze_chain(
 
 
 def _reassoc_cost_exprs(info: dict) -> tuple[Expr, Expr]:
-  """Return ``(orig_cost, reassoc_cost)`` MAC counts for a single contraction chain."""
+  """Return `(orig_cost, reassoc_cost)` MAC counts for a single contraction chain."""
   b_p = iprod(info["prod_batch_shape"]) if info["prod_batch_shape"] else Const(1, I)
   b_c = iprod(info["batch_shape"]) if info["batch_shape"] else Const(1, I)
   # M[batch_c, p, r] = sum_k W(p, k) * V(k, r)
@@ -756,7 +756,7 @@ def _build_reassoc_pair(
   bias_stage: TileStage | None = None,
   loc=None,
 ) -> list[Stmt]:
-  """Emit ``M = contract(W, V); Y = contract(M, U); release(M)``."""
+  """Emit `M = contract(W, V); Y = contract(M, U); release(M)`."""
   elt: ScalarType = info["elt"]
   b_shape: tuple[Expr, ...] = info["batch_shape"]
   b_idx: tuple[Var, ...] = info["batch_index"]
@@ -867,7 +867,7 @@ def _stmt_uses_uid(stmt: Stmt, uid: int) -> bool:
 
 
 def _buf_used_outside(stmts: list[Stmt], buf_uid: int, allowed: set[int]) -> bool:
-  """Return True if ``buf_uid`` is referenced in any statement index outside ``allowed``."""
+  """Return True if `buf_uid` is referenced in any statement index outside `allowed`."""
   for i, s in enumerate(stmts):
     if i in allowed:
       continue
@@ -881,7 +881,7 @@ def _buf_used_outside(stmts: list[Stmt], buf_uid: int, allowed: set[int]) -> boo
 
 
 def _buf_read_count_in_range(stmts: list[Stmt], buf_uid: int, indices: list[int]) -> bool:
-  """Check ``buf_uid`` is not read in any statement outside ``indices`` (ignoring Alloc/Release)."""
+  """Check `buf_uid` is not read in any statement outside `indices` (ignoring Alloc/Release)."""
   return _buf_used_outside(stmts, buf_uid, set(indices))
 
 
@@ -909,9 +909,9 @@ def _scan_next_map(stmts: list[Stmt], pos: int, f: IndexFacts) -> int | None:
 def _match_softmax_chain(
   stmts: list[Stmt], start: int, sc: _ScoreContraction, facts: IndexFacts
 ) -> tuple[Var, int] | None:
-  """Match either fused 2-map or unfused 4-map softmax after score contraction ``sc``.
+  """Match either fused 2-map or unfused 4-map softmax after score contraction `sc`.
 
-  Returns ``(p_buf, last_map_idx)`` or ``None``.
+  Returns `(p_buf, last_map_idx)` or `None`.
   """
   f1 = facts.fork()
   p1 = _scan_next_map(stmts, start, f1)
@@ -968,11 +968,11 @@ def _match_attention_chain_defuse(
   *,
   forbidden_reads: set[int] = frozenset(),
 ) -> tuple[Var, int, list[_BilinearContraction], set[int]] | None:
-  """Generalized def-use matcher from score buffer ``s_out_buf`` across arbitrary
+  """Generalized def-use matcher from score buffer `s_out_buf` across arbitrary
   non-interfering elementwise/rowwise nonlinearities (softmax, sigmoid, ReLU^2,
-  tanh softcap, ALiBi bias, RoPE sum, etc.) to a downstream contraction ``O = P @ V``.
+  tanh softcap, ALiBi bias, RoPE sum, etc.) to a downstream contraction `O = P @ V`.
 
-  Returns ``(p_buf, o_idx, mid_contractions, chain_bufs)`` or ``None``.
+  Returns `(p_buf, o_idx, mid_contractions, chain_bufs)` or `None`.
   """
   score_shape = (*batch_shape, m_dim, n_dim)
   row_shape = (*batch_shape, m_dim)
@@ -1030,14 +1030,14 @@ def _try_mla_absorb_at(
   owner: Scope,
   contractions: dict[int, _BilinearContraction],
 ) -> tuple[int, int, list[Stmt]] | None:
-  """Match MLA attention block ``[K = C@W_uk] -> S = Q@K^T -> nonlin(S) -> [V = C@W_uv] -> O = P@V``.
+  """Match MLA attention block `[K = C@W_uk] -> S = Q@K^T -> nonlin(S) -> [V = C@W_uv] -> O = P@V`.
 
   Supports softmax MLA (fast path) as well as generalized non-interfering elementwise/rowwise
   nonlinearities (sigmoid, ReLU^2, tanh softcap, ALiBi, RoPE) via def-use analysis.
-  Reassociates K-projection into Q (``Q_abs = Q @ W_uk^T; S = Q_abs @ C^T``)
-  and/or V-projection after attention (``O_lat = P @ C; O = O_lat @ W_uv``)
-  guarded by the exact FLOP cost model so Law 1 (``monoidal tiling``) fuses
-  the absorbed branch directly into FlashAttention/FlashDecoding over ``C``.
+  Reassociates K-projection into Q (`Q_abs = Q @ W_uk^T; S = Q_abs @ C^T`)
+  and/or V-projection after attention (`O_lat = P @ C; O = O_lat @ W_uv`)
+  guarded by the exact FLOP cost model so Law 1 (`monoidal tiling`) fuses
+  the absorbed branch directly into FlashAttention/FlashDecoding over `C`.
   """
   if sc.score_op != "dot" or sc.ipa_xq_stage is not None:
     return None
@@ -1307,8 +1307,8 @@ def _build_epilogue_reassoc_stmts(
   k_info: dict,
   owner: Scope | None,
 ) -> list[Stmt]:
-  """Reassociate a single ``IndexReduce`` inside ``s_map`` (preserving arbitrary epilogue
-  and sibling reductions such as sigmoid, ReLU^2, tanh softcap, ALiBi, or RoPE ``Q_pe @ K_pe.T``)."""
+  """Reassociate a single `IndexReduce` inside `s_map` (preserving arbitrary epilogue
+  and sibling reductions such as sigmoid, ReLU^2, tanh softcap, ALiBi, or RoPE `Q_pe @ K_pe.T`)."""
   elt: ScalarType = k_info["elt"]
   b_shape: tuple[Expr, ...] = k_info["batch_shape"]
   b_idx: tuple[Var, ...] = k_info["batch_index"]
@@ -1403,8 +1403,8 @@ def _try_epilogue_mla_absorb_at(
   contractions: dict[int, _BilinearContraction],
 ) -> tuple[int, int, list[Stmt]] | None:
   """Absorb low-rank K-projection (and optional downstream V-projection) into an attention
-  score ``IndexMap`` with fused elementwise/multi-reduce epilogues (sigmoid, ReLU^2,
-  tanh softcap, ALiBi, or decoupled RoPE ``Q_nope @ K_nope.T + Q_pe @ K_pe.T``)."""
+  score `IndexMap` with fused elementwise/multi-reduce epilogues (sigmoid, ReLU^2,
+  tanh softcap, ALiBi, or decoupled RoPE `Q_nope @ K_nope.T + Q_pe @ K_pe.T`)."""
   if s_map.ordered or len(s_map.shape) < 2 or s_map.scope.owned:
     return None
   clean_body = [
@@ -1656,7 +1656,7 @@ def _try_3d_semiring_chain_at(
       map(M, R) { [if N > 0:] red(K, A(i, k) (*) B(k, r)); map(N) { tmp[i, r, j] = red (*) C(r, j) } }
       map(M, N) { red(R, tmp[i, r, j]); out[i, j] = red2 }
 
-  into ``M[j, k] = (+)_r C(r, j) (*) B(k, r); out[i, j] = (+)_k A(i, k) (*) M[j, k]``,
+  into `M[j, k] = (+)_r C(r, j) (*) B(k, r); out[i, j] = (+)_k A(i, k) (*) M[j, k]`,
   eliminating the O(M * R * N) 3D temporary buffer.
   """
   if cons_map.ordered or len(cons_map.shape) != 2 or cons_map.scope.owned:
@@ -1865,7 +1865,7 @@ def _try_general_chain_at(
   owner: Scope,
   contractions: dict[int, _BilinearContraction],
 ) -> tuple[int, int, list[Stmt]] | None:
-  """Rewrite a general 2-contraction semiring chain ``T = U (*) V^T; Y = W (*) T^T`` when cheaper."""
+  """Rewrite a general 2-contraction semiring chain `T = U (*) V^T; Y = W (*) T^T` when cheaper."""
   for p_uid, prod in contractions.items():
     if prod.stmt_idx >= c_idx:
       continue
@@ -1940,9 +1940,9 @@ def _hoist_preserves_deps(
   hoisted_indices: set[int],
   binfo: BufferInfo,
 ) -> bool:
-  """Return True iff hoisting ``hoisted_indices`` ahead of non-hoisted statements in
-  ``[start_idx, end_idx]`` preserves all SSA variable definitions (via ``ir.stmt_defs``)
-  and alias-aware buffer RAW/WAR/WAW dependencies (via ``BufferInfo.may_alias``)."""
+  """Return True iff hoisting `hoisted_indices` ahead of non-hoisted statements in
+  `[start_idx, end_idx]` preserves all SSA variable definitions (via `ir.stmt_defs`)
+  and alias-aware buffer RAW/WAR/WAW dependencies (via `BufferInfo.may_alias`)."""
   inner_defs: set[int] = set()
   inner_writes: set[int] = set()
   inner_reads: set[int] = set()

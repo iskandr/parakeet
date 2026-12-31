@@ -1,21 +1,21 @@
-"""Algebraic rewrites powered by :mod:`parakeet.transforms.algebraic_graph`.
+"""Algebraic rewrites powered by `parakeet.transforms.algebraic_graph`.
 
-Applies cross-statement algebraic identities directly on Parakeet's ``Index*``
+Applies cross-statement algebraic identities directly on Parakeet's `Index*`
 operator IR before loop lowering:
 
-* **Contraction-marginal pushdown:** ``Y = A @ B; Y.sum(axis=0)`` -> ``A.sum(axis=0) @ B``,
-  ``Y.sum(axis=1)`` -> ``A @ B.sum(axis=1)``, and ``Y.sum()`` -> ``A.sum(0) @ B.sum(1)``
-  (reducing :math:`O(MNK)` to :math:`O(MK + NK)` across statement and helper boundaries).
-* **Contraction-scan pushdown:** ``Y = A @ B; np.cumsum(Y, axis=0)`` ->
-  ``np.cumsum(A, axis=0) @ B`` (and symmetrically for ``axis=1``).
-* **Terminal scan elimination:** ``s = scan(⊕, x); s[-1]`` -> ``reduce(⊕, x)``
-  (eliminates the :math:`O(N)` scan output buffer and turns a 2-pass scan into a
+* **Contraction-marginal pushdown:** `Y = A @ B; Y.sum(axis=0)` -> `A.sum(axis=0) @ B`,
+  `Y.sum(axis=1)` -> `A @ B.sum(axis=1)`, and `Y.sum()` -> `A.sum(0) @ B.sum(1)`
+  (reducing `O(MNK)` to `O(MK + NK)` across statement and helper boundaries).
+* **Contraction-scan pushdown:** `Y = A @ B; np.cumsum(Y, axis=0)` ->
+  `np.cumsum(A, axis=0) @ B` (and symmetrically for `axis=1`).
+* **Terminal scan elimination:** `s = scan(⊕, x); s[-1]` -> `reduce(⊕, x)`
+  (eliminates the `O(N)` scan output buffer and turns a 2-pass scan into a
   single-pass reduction).
-* **Equal total-reduction deduplication:** ``a = X.sum(0); b = X.sum(1); a.sum(), b.sum()``
+* **Equal total-reduction deduplication:** `a = X.sum(0); b = X.sum(1); a.sum(), b.sum()`
   reuses the first total scalar instead of reducing twice.
-* **Single-pass dual-marginal fusion:** ``a = f(i, j).sum(0); b = f(i, j).sum(1)``
+* **Single-pass dual-marginal fusion:** `a = f(i, j).sum(0); b = f(i, j).sum(1)`
   fuses both reductions into one cache-friendly row-major strip-tiled pass that
-  evaluates ``f(i, j)`` once per element instead of twice.
+  evaluates `f(i, j)` once per element instead of twice.
 """
 
 from __future__ import annotations
@@ -93,7 +93,7 @@ def _expr_free_uids(e: ir.Expr, bound: set[int]) -> set[int]:
 
 
 def _is_exact_identity(expr: ir.Expr | None, op: str) -> bool:
-  """True iff ``expr`` is None or a constant equal to the exact algebraic identity of ``op``."""
+  """True iff `expr` is None or a constant equal to the exact algebraic identity of `op`."""
   if expr is None:
     return True
   if not isinstance(expr, ir.Const):
@@ -131,7 +131,7 @@ def _is_exact_identity(expr: ir.Expr | None, op: str) -> bool:
 
 
 def _stmts_mutate_any(fn: ir.Function, stmts: list[ir.Stmt], tracked_uids: set[int]) -> bool:
-  """Conservatively True if any statement in ``stmts`` may mutate a buffer or variable in ``tracked_uids``."""
+  """Conservatively True if any statement in `stmts` may mutate a buffer or variable in `tracked_uids`."""
   if not stmts or not tracked_uids:
     return False
   alias_uids = set(tracked_uids)
@@ -181,7 +181,7 @@ def _stmts_mutate_any(fn: ir.Function, stmts: list[ir.Stmt], tracked_uids: set[i
 
 
 def _live_buf_uses(fn: ir.Function, ignore_stmt_indices: set[int]) -> set[int]:
-  """Return all buffer Var UIDs read/returned/stored outside ``ignore_stmt_indices``."""
+  """Return all buffer Var UIDs read/returned/stored outside `ignore_stmt_indices`."""
   used: set[int] = set()
   for r in fn.results:
     if isinstance(r, ir.ArrayResult) and isinstance(r.buf, ir.Var):
@@ -243,7 +243,7 @@ def _clone_fold_with_value(
 
 
 def _collect_producer_folds(fn: ir.Function) -> dict[int, ir.Fold]:
-  """Map buffer UID -> single scalar Fold for IndexMap(IndexReduce) producers in ``fn.body``."""
+  """Map buffer UID -> single scalar Fold for IndexMap(IndexReduce) producers in `fn.body`."""
   out: dict[int, ir.Fold] = {}
   for s in fn.body:
     if not isinstance(s, ir.IndexMap) or s.ordered or s.scope.owned:
@@ -261,8 +261,8 @@ def _collect_producer_folds(fn: ir.Function) -> dict[int, ir.Fold]:
 
 
 def _extract_unary_hom_wrapper(val: ir.Expr) -> tuple[ir.Expr, ir.Var, ir.Expr] | None:
-  """Extract ``(f_expr, y_var, inner_expr)`` from a unary wrapper such as ``-x``, ``not x``,
-  ``exp(x)``, ``exp2(x)``, or ``1.0 / x``."""
+  """Extract `(f_expr, y_var, inner_expr)` from a unary wrapper such as `-x`, `not x`,
+  `exp(x)`, `exp2(x)`, or `1.0 / x`."""
   if isinstance(val, ir.Prim):
     if len(val.args) == 1 and val.op in ("neg", "not", "exp", "exp2"):
       arg = val.args[0]
@@ -284,8 +284,8 @@ def _extract_unary_hom_wrapper(val: ir.Expr) -> tuple[ir.Expr, ir.Var, ir.Expr] 
 
 
 def _ir_hom_needs_nonempty_guard(f_expr: ir.Expr, y_var: ir.Var, elt: ScalarType) -> bool:
-  """True if applying ``f_expr`` to a floating-point monoid identity on an
-  empty reduction could yield ``NaN`` (e.g. ``0.0 * inf`` or ``-inf + inf``)."""
+  """True if applying `f_expr` to a floating-point monoid identity on an
+  empty reduction could yield `NaN` (e.g. `0.0 * inf` or `-inf + inf`)."""
   if elt.kind != "f":
     return False
   for n in ir.walk_expr(f_expr):
@@ -359,7 +359,7 @@ def _expr_alpha_equal(a: ir.Expr, b: ir.Expr, var_map: dict[int, int]) -> bool:
 
 
 def _fold_combiner_alpha_equal(expected: ir.Fold, actual: ir.Fold) -> bool:
-  """Verify ``actual`` has the exact same combiner body and operand order as ``expected``."""
+  """Verify `actual` has the exact same combiner body and operand order as `expected`."""
   if expected.a.type is not actual.a.type or expected.b.type is not actual.b.type:
     return False
   if expected.combined.type is not actual.combined.type:
@@ -380,7 +380,7 @@ def _fold_combiner_alpha_equal(expected: ir.Fold, actual: ir.Fold) -> bool:
 
 
 def _stmt_exported_def_uids(st: ir.Stmt) -> set[int]:
-  """Variable uids defined by ``st`` that are visible to subsequent statements in its block."""
+  """Variable uids defined by `st` that are visible to subsequent statements in its block."""
   if isinstance(st, (ir.Assign, ir.Alloc, ir.ForRange)):
     return {st.var.uid}
   if isinstance(st, ir.IndexReduce):
@@ -394,7 +394,7 @@ def _stmt_exported_def_uids(st: ir.Stmt) -> set[int]:
 
 
 def _stmt_free_var_uids(st: ir.Stmt) -> set[int]:
-  """Variable uids referenced inside ``st`` that are not defined within ``st`` itself."""
+  """Variable uids referenced inside `st` that are not defined within `st` itself."""
   used: set[int] = set()
   internal_defs: set[int] = set()
   for sub in ir.walk_stmts([st]):
@@ -408,7 +408,7 @@ def _stmt_free_var_uids(st: ir.Stmt) -> set[int]:
 
 
 def _stmt_is_pure_and_nonfailing(st: ir.Stmt) -> bool:
-  """True iff discarding ``st`` is provably free of observable effects or runtime errors (#887, #889)."""
+  """True iff discarding `st` is provably free of observable effects or runtime errors (#887, #889)."""
   for sub in ir.walk_stmts([st]):
     if isinstance(sub, ir.Comment):
       continue
@@ -439,7 +439,7 @@ def check_homomorphism_rewrite(
 ) -> HomomorphismRewriteCheck:
   """Check rewrite legality against the original region, reused laws, and proposed IR.
 
-  Consumes already-inferred ``src_law``, ``dst_law``, and ``hom`` with zero
+  Consumes already-inferred `src_law`, `dst_law`, and `hom` with zero
   additional law-cache lookups. Catches stale epochs, disallowed exactness modes,
   swapped combiner operands, mutated initializers, mismatched result/input
   bindings, dropped dependencies or observable errors, introduced checks/effects,
@@ -652,9 +652,9 @@ def _rewrite_reduce_homomorphism(
   producer_folds: dict[int, ir.Fold],
   fast_math: bool,
 ) -> tuple[ir.IndexReduce, ir.Assign] | None:
-  """If ``red`` computes ``⊕_out f(inner)`` and ``f`` is proven homomorphic from a
-  cheaper/producer-matching monoid ``⊕_in`` to ``⊕_out`` (respecting exactness & empty-axis
-  soundness), rewrite to ``⊕_in inner`` followed by ``res_out = f(res_in)``."""
+  """If `red` computes `⊕_out f(inner)` and `f` is proven homomorphic from a
+  cheaper/producer-matching monoid `⊕_in` to `⊕_out` (respecting exactness & empty-axis
+  soundness), rewrite to `⊕_in inner` followed by `res_out = f(res_in)`."""
   if red.where is not None or red.pre or red.scope.owned or len(red.folds) != 1:
     return None
   fold_out = red.folds[0]
@@ -763,7 +763,7 @@ def _rewrite_reduce_homomorphism(
 
 
 def _push_homomorphisms(fn: ir.Function, options) -> bool:
-  """Push proven unary homomorphisms out of reductions: ``⊕_out f(x) -> f(⊕_in x)``."""
+  """Push proven unary homomorphisms out of reductions: `⊕_out f(x) -> f(⊕_in x)`."""
   fast_math = bool(getattr(options, "fast_math", False))
   producer_folds = _collect_producer_folds(fn)
 
@@ -787,8 +787,8 @@ def _push_homomorphisms(fn: ir.Function, options) -> bool:
 
 
 def _try_flatten_reduce(red: ir.IndexReduce) -> ir.IndexReduce | None:
-  """Flatten a nested ``IndexReduce(⊕_1)`` inside ``IndexReduce(⊕_2)`` when ``⊕_1 ≡ ⊕_2``
-  and the outer body is proven homomorphic/distributive over ``⊕_1``."""
+  """Flatten a nested `IndexReduce(⊕_1)` inside `IndexReduce(⊕_2)` when `⊕_1 ≡ ⊕_2`
+  and the outer body is proven homomorphic/distributive over `⊕_1`."""
   if red.where is not None or red.pre or red.scope.owned or len(red.folds) != 1:
     return None
   fold_out = red.folds[0]
@@ -876,7 +876,7 @@ def _try_flatten_reduce(red: ir.IndexReduce) -> ir.IndexReduce | None:
 
 
 def _flatten_nested_reduces(fn: ir.Function) -> bool:
-  """Flatten nested distributive ``IndexReduce`` pairs into unified multi-axis hypergraphs."""
+  """Flatten nested distributive `IndexReduce` pairs into unified multi-axis hypergraphs."""
   for idx, s in enumerate(fn.body):
     if isinstance(s, ir.IndexReduce):
       flat = _try_flatten_reduce(s)
@@ -913,7 +913,7 @@ def _match_reduction_producer(
   allocated: set[int],
   facts: IndexFacts,
 ) -> _ReductionProducer | None:
-  """Match any rank >= 1 ``S[coords] = ep(⊕_r body(coords, r))`` into a freshly allocated buffer."""
+  """Match any rank >= 1 `S[coords] = ep(⊕_r body(coords, r))` into a freshly allocated buffer."""
   if not isinstance(s, ir.IndexMap) or s.ordered or not s.shape or s.scope.owned:
     return None
   stores = [t for t in s.body if isinstance(t, ir.Store)]
@@ -1011,8 +1011,8 @@ def _match_any_reduction_consumer(
   s: ir.Stmt,
   facts: IndexFacts,
 ) -> _ReductionConsumer | None:
-  """Match any ``IndexMap(IndexReduce)`` (with optional pure post-reduction epilogue) or
-  top-level ``IndexReduce`` that may consume upstream reduction buffers."""
+  """Match any `IndexMap(IndexReduce)` (with optional pure post-reduction epilogue) or
+  top-level `IndexReduce` that may consume upstream reduction buffers."""
   if isinstance(s, ir.IndexMap) and not s.ordered and not s.scope.owned:
     stores = [t for t in s.body if isinstance(t, ir.Store)]
     reds = [t for t in s.body if isinstance(t, ir.IndexReduce)]
@@ -1147,8 +1147,8 @@ def _push_general_contractions(fn: ir.Function, options=None, ctx=None) -> bool:
 
   Walks root consumers in reverse and recursively pulls in arbitrarily deep chains of
   single-use upstream reduction producers into ONE unified hypergraph before calling
-  GVE planning (so 2-tensor marginals, cross-monoid homomorphisms like ``(-min_plus).max(1)``,
-  3-tensor mixed-rank custom ``lse``, and 5-tensor chains are all globally optimized through
+  GVE planning (so 2-tensor marginals, cross-monoid homomorphisms like `(-min_plus).max(1)`,
+  3-tensor mixed-rank custom `lse`, and 5-tensor chains are all globally optimized through
   a single zero-hardcoded-operator mechanism).
   """
   fast_math = bool(getattr(options, "fast_math", False))
@@ -1436,7 +1436,7 @@ class _MatMul2D:
 
 
 def _match_2d_matmul(stmt_idx: int, s: ir.Stmt, allocated: set[int], facts: IndexFacts) -> _MatMul2D | None:
-  """Match ``Y[i, j] = sum_k a_expr(i, k) * b_expr(j, k)`` into a freshly allocated 2D buffer."""
+  """Match `Y[i, j] = sum_k a_expr(i, k) * b_expr(j, k)` into a freshly allocated 2D buffer."""
   if not isinstance(s, ir.IndexMap) or s.ordered or len(s.shape) != 2 or s.scope.owned:
     return None
   stores = [t for t in s.body if isinstance(t, ir.Store)]
@@ -1507,7 +1507,7 @@ def _match_2d_buf_cumsum(
   n_dim: ir.Expr,
   facts: IndexFacts,
 ) -> tuple[str, ir.Var] | None:
-  """Match ``out = np.cumsum(Y, axis=0)`` or ``axis=1`` on a 2D buffer ``Y``."""
+  """Match `out = np.cumsum(Y, axis=0)` or `axis=1` on a 2D buffer `Y`."""
   if not isinstance(s, ir.IndexMap) or s.ordered or len(s.shape) != 1 or s.scope.owned:
     return None
   scans = [t for t in s.body if isinstance(t, ir.IndexScan)]
@@ -1545,7 +1545,7 @@ def _match_2d_buf_cumsum(
 
 
 def _push_contraction_scans(fn: ir.Function) -> bool:
-  """Rewrite ``Y = A @ B; cumsum(Y, axis=0)`` -> ``cumsum(A, axis=0) @ B`` (and ``axis=1``)."""
+  """Rewrite `Y = A @ B; cumsum(Y, axis=0)` -> `cumsum(A, axis=0) @ B` (and `axis=1`)."""
   facts = IndexFacts()
   for s in fn.body:
     facts.record_stmt(s)
@@ -1682,7 +1682,7 @@ def _push_contraction_scans(fn: ir.Function) -> bool:
 
 
 def _is_last_index(idx_expr: ir.Expr, n_expr: ir.Expr, defs: dict[int, ir.Expr], facts: IndexFacts) -> bool:
-  """True if ``idx_expr`` statically evaluates to ``n_expr - 1`` (handling negative-index wrap ``select``)."""
+  """True if `idx_expr` statically evaluates to `n_expr - 1` (handling negative-index wrap `select`)."""
   e = _inline_local(idx_expr, defs)
   while isinstance(e, ir.Cast) and is_lossless_int_cast(e.arg.type, e.type):
     e = e.arg
@@ -1704,7 +1704,7 @@ def _is_last_index(idx_expr: ir.Expr, n_expr: ir.Expr, defs: dict[int, ir.Expr],
 
 
 def _eliminate_terminal_scan(fn: ir.Function) -> bool:
-  """Replace ``s = scan(⊕, x); s[-1]`` (when ``s`` has no other uses) with an O(1)-memory ``IndexReduce``."""
+  """Replace `s = scan(⊕, x); s[-1]` (when `s` has no other uses) with an O(1)-memory `IndexReduce`."""
   facts = IndexFacts()
   defs: dict[int, ir.Expr] = {}
   for s in fn.body:
@@ -1963,7 +1963,7 @@ def _match_general_marginal(stmt_idx: int, s: ir.Stmt, facts: IndexFacts) -> _Ma
 
 
 def _fuse_dual_marginals(fn: ir.Function) -> bool:
-  """Fuse dual 2D marginals ``a[j] = op_i f(i, j)`` and ``b[i] = op_j f(i, j)`` into one row-major strip pass."""
+  """Fuse dual 2D marginals `a[j] = op_i f(i, j)` and `b[i] = op_j f(i, j)` into one row-major strip pass."""
   facts = IndexFacts()
   for s in fn.body:
     facts.record_stmt(s)

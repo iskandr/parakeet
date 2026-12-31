@@ -1,14 +1,14 @@
 """Unified typed structured GPU KernelIR (#761).
 
 Models GPU kernels at the tile, subgroup, warpgroup, cluster, and persistent-grid
-levels, parameterized strictly by :class:`~parakeet.target.TargetProfile`,
-:class:`~parakeet.backends.gpu_layout.StageLayout`,
-:class:`~parakeet.backends.gpu_layout.SwizzleSpec`, and declarative hardware
-``Atom`` contracts — with zero hardcoded scalar operator allowlists.
+levels, parameterized strictly by `TargetProfile`,
+`StageLayout`,
+`SwizzleSpec`, and declarative hardware
+`Atom` contracts — with zero hardcoded scalar operator allowlists.
 
-All CUDA C++, C++17 ``PARAKEET_CUDA_SIMULATE=1``, Direct PTX (#763), and Metal
-emitters consume verified :class:`KernelFn` trees produced by backend lowering
-passes and checked in ``O(nodes)`` by :mod:`parakeet.backends.kernel_verify`.
+All CUDA C++, C++17 `PARAKEET_CUDA_SIMULATE=1`, Direct PTX (#763), and Metal
+emitters consume verified `KernelFn` trees produced by backend lowering
+passes and checked in `O(nodes)` by `parakeet.backends.kernel_verify`.
 """
 
 from __future__ import annotations
@@ -72,7 +72,7 @@ class ScalarArg(KernelParam):
 
 @dataclass(frozen=True)
 class BufferArg(KernelParam):
-  """Typed global device buffer pointer argument (``<name>_d`` in CUDA C++)."""
+  """Typed global device buffer pointer argument (`<name>_d` in CUDA C++)."""
 
   elt_type: ScalarType
   var: ir.Var | None = None
@@ -90,7 +90,7 @@ class BufferArg(KernelParam):
 
 @dataclass(frozen=True)
 class TensorMapArg(KernelParam):
-  """By-value 128-byte ``CUtensorMap`` TMA descriptor argument."""
+  """By-value 128-byte `CUtensorMap` TMA descriptor argument."""
 
   buf_name: str
   elem_type: ScalarType
@@ -135,10 +135,10 @@ class ErrorFlagArg(KernelParam):
 
 @dataclass(frozen=True)
 class LaunchContract:
-  """Launch geometry, resource, and ABI contract derived 1-to-1 from :attr:`KernelFn.params`.
+  """Launch geometry, resource, and ABI contract derived 1-to-1 from `KernelFn.params`.
 
-  Deriving ``param_names`` and ``tma_param_names`` directly from ``KernelFn.params``
-  makes missing TMA ``CUtensorMap`` arguments or Split-K stride mismatches
+  Deriving `param_names` and `tma_param_names` directly from `KernelFn.params`
+  makes missing TMA `CUtensorMap` arguments or Split-K stride mismatches
   statically catchable before emitting any backend code.
   """
 
@@ -194,7 +194,7 @@ class LaunchContract:
     grid_shape_meta: tuple[tuple[str, object], ...] = (),
     extra_meta: dict[str, object] | None = None,
   ) -> LaunchContract:
-    """Derive a 1-to-1 :class:`LaunchContract` from typed kernel parameters."""
+    """Derive a 1-to-1 `LaunchContract` from typed kernel parameters."""
     needs_optin = (dynamic_smem_bytes > 48 * 1024) if optin_smem_required is None else bool(optin_smem_required)
     max_dyn = max(max_dynamic_smem_bytes, dynamic_smem_bytes) if needs_optin else max_dynamic_smem_bytes
     return cls(
@@ -321,12 +321,12 @@ class L2PinHint:
 
 
 class KernelStmt:
-  """Base class for all structured statements in :class:`KernelFn`."""
+  """Base class for all structured statements in `KernelFn`."""
 
 
 @dataclass(frozen=True)
 class IRStmtBlock(KernelStmt):
-  """Embedded Parakeet scalar/buffer :mod:`parakeet.syntax.ir` statements."""
+  """Embedded Parakeet scalar/buffer `parakeet.syntax.ir` statements."""
 
   stmts: tuple[ir.Stmt, ...]
 
@@ -344,7 +344,7 @@ class ScalarDecl(KernelStmt):
 
 @dataclass(frozen=True)
 class SmemSliceDecl(KernelStmt):
-  """Dynamic shared-memory slice carved from ``parakeet_smem_ptr`` with optional zero-init."""
+  """Dynamic shared-memory slice carved from `parakeet_smem_ptr` with optional zero-init."""
 
   buf: ir.Var
   count_expr: ir.Expr
@@ -361,14 +361,14 @@ class SyncThreads(KernelStmt):
 
 @dataclass(frozen=True)
 class ReturnGuard(KernelStmt):
-  """Early kernel exit guard (``if (<cond>) return;``)."""
+  """Early kernel exit guard (`if (<cond>) return;`)."""
 
   cond_expr: str | ir.Expr
 
 
 @dataclass(frozen=True)
 class ScopeGuard(KernelStmt):
-  """Predicated execution block restricted to an :class:`IssueScope`."""
+  """Predicated execution block restricted to an `IssueScope`."""
 
   scope: IssueScope
   body: tuple[KernelStmt, ...]
@@ -378,7 +378,7 @@ class ScopeGuard(KernelStmt):
 
 @dataclass(frozen=True)
 class BlockScope(KernelStmt):
-  """Lexical ``{ ... }`` block scoping local temporaries."""
+  """Lexical `{ ... }` block scoping local temporaries."""
 
   body: tuple[KernelStmt, ...]
 
@@ -411,7 +411,7 @@ class ForLoop(KernelStmt):
 
 @dataclass(frozen=True)
 class WhileLoop(KernelStmt):
-  """Structured unbounded loop (terminated by ``ir.Break`` inside ``body``)."""
+  """Structured unbounded loop (terminated by `ir.Break` inside `body`)."""
 
   body: tuple[KernelStmt, ...]
 
@@ -432,7 +432,7 @@ class GridStrideLoop(KernelStmt):
 
 @dataclass(frozen=True)
 class CoopIndexMap(KernelStmt):
-  """CTA-cooperative 1-D or N-D parallel ``IndexMap`` strided across all block threads."""
+  """CTA-cooperative 1-D or N-D parallel `IndexMap` strided across all block threads."""
 
   shape: tuple[ir.Expr, ...]
   index_vars: tuple[ir.Var, ...]
@@ -466,7 +466,7 @@ class AntiDiagonalWavefront(KernelStmt):
 
 @dataclass(frozen=True)
 class TmemAlloc(KernelStmt):
-  """Allocate Blackwell Tensor Memory columns (must be balanced by :class:`TmemDealloc`)."""
+  """Allocate Blackwell Tensor Memory columns (must be balanced by `TmemDealloc`)."""
 
   alloc_name: str
   cols: int
@@ -477,7 +477,7 @@ class TmemAlloc(KernelStmt):
 
 @dataclass(frozen=True)
 class TmemLoad(KernelStmt):
-  """Load accumulator registers from a :class:`TmemSlice`."""
+  """Load accumulator registers from a `TmemSlice`."""
 
   dst_regs: str
   tmem_slice: TmemSlice
@@ -487,7 +487,7 @@ class TmemLoad(KernelStmt):
 
 @dataclass(frozen=True)
 class TmemStore(KernelStmt):
-  """Store register values into a :class:`TmemSlice`."""
+  """Store register values into a `TmemSlice`."""
 
   tmem_slice: TmemSlice
   src_regs: str
@@ -602,7 +602,7 @@ class MbarrierWait(KernelStmt):
 
 @dataclass(frozen=True)
 class WarpRole:
-  """One specialized warp role inside a :class:`WarpSpecialize` region."""
+  """One specialized warp role inside a `WarpSpecialize` region."""
 
   name: str
   warp_range: tuple[int, int]  # half-open [start_warp, end_warp)
@@ -649,7 +649,7 @@ class ClcQueryCancel(KernelStmt):
 
 @dataclass(frozen=True)
 class CpAsyncCopy(KernelStmt):
-  """Single ``cp.async`` global-to-shared async copy instruction."""
+  """Single `cp.async` global-to-shared async copy instruction."""
 
   dst_smem: str
   src_global: str
@@ -660,14 +660,14 @@ class CpAsyncCopy(KernelStmt):
 
 @dataclass(frozen=True)
 class CpAsyncCommit(KernelStmt):
-  """``cp.async.commit_group`` barrier (must be dominated by a non-empty copy)."""
+  """`cp.async.commit_group` barrier (must be dominated by a non-empty copy)."""
 
   non_empty_proven: bool = True
 
 
 @dataclass(frozen=True)
 class CpAsyncWait(KernelStmt):
-  """``cp.async.wait_group <wait_group>`` synchronization."""
+  """`cp.async.wait_group <wait_group>` synchronization."""
 
   wait_group: int = 0
 
@@ -753,7 +753,7 @@ class BlockReduce(CollectiveOp):
 
 @dataclass(frozen=True)
 class WarpBallotCompact(CollectiveOp):
-  """Subgroup ballot prefix-count compaction primitive for ``BlockFilter``/``Expand``."""
+  """Subgroup ballot prefix-count compaction primitive for `BlockFilter`/`Expand`."""
 
   pred_expr: str | ir.Expr
   out_lane_offset: str
@@ -789,7 +789,7 @@ class PrivatizedScatter(CollectiveOp):
 
 @dataclass(frozen=True)
 class SharedArrayDecl(KernelStmt):
-  """Static CTA ``__shared__`` array or scalar declaration."""
+  """Static CTA `__shared__` array or scalar declaration."""
 
   name: str
   elt_type: ScalarType
@@ -838,7 +838,7 @@ class BuiltinThreadIds(KernelStmt):
 
 @dataclass(frozen=True)
 class LocalDeclsForIR(KernelStmt):
-  """Declare local scalar variables defined by ``stmts`` not in ``declared_uids``."""
+  """Declare local scalar variables defined by `stmts` not in `declared_uids`."""
 
   stmts: tuple[ir.Stmt, ...]
   declared_uids: frozenset[int] = frozenset()
@@ -856,7 +856,7 @@ class UnravelCoordsStmt(KernelStmt):
 
 @dataclass(frozen=True)
 class AtomicStoreStmt(KernelStmt):
-  """Typed atomic store (native hardware atomic or lock-free CAS for arbitrary ``ir.Fold``)."""
+  """Typed atomic store (native hardware atomic or lock-free CAS for arbitrary `ir.Fold`)."""
 
   store: ir.Store
   value_expr: str | ir.Expr | None = None
@@ -864,7 +864,7 @@ class AtomicStoreStmt(KernelStmt):
 
 @dataclass(frozen=True)
 class FoldCombineStmt(KernelStmt):
-  """Combine ``rhs_vars`` into ``acc_vars`` via arbitrary ``ir.Fold``+``Carry`` monoid IR."""
+  """Combine `rhs_vars` into `acc_vars` via arbitrary `ir.Fold`+`Carry` monoid IR."""
 
   fold: ir.Fold
   info: object
@@ -876,7 +876,7 @@ class FoldCombineStmt(KernelStmt):
 
 @dataclass(frozen=True)
 class CheckGuardBlock(KernelStmt):
-  """Deadlock-free ``ir.Check`` redirect block guaranteeing uniform CTA synchronization."""
+  """Deadlock-free `ir.Check` redirect block guaranteeing uniform CTA synchronization."""
 
   fail_label: str
   fail_flag_var: str
@@ -902,7 +902,7 @@ class FailCheckStmt(KernelStmt):
 
 @dataclass(frozen=True)
 class WarpShuffleReduce(CollectiveOp):
-  """Portable subgroup shuffle-down tree reduction for multi-fold ``Fold``+``Carry`` state."""
+  """Portable subgroup shuffle-down tree reduction for multi-fold `Fold`+`Carry` state."""
 
   folds: tuple[ir.Fold, ...]
   infos: tuple[object, ...]
@@ -920,7 +920,7 @@ class WarpShuffleReduce(CollectiveOp):
 
 @dataclass(frozen=True)
 class WarpShuffleBroadcast(CollectiveOp):
-  """Broadcast scalar variables from ``src_lane`` across the subgroup."""
+  """Broadcast scalar variables from `src_lane` across the subgroup."""
 
   vars: tuple[ir.Var, ...]
   src_lane: int = 0
@@ -928,7 +928,7 @@ class WarpShuffleBroadcast(CollectiveOp):
 
 @dataclass(frozen=True)
 class WarpInclusiveScan(CollectiveOp):
-  """Order-preserving intra-subgroup inclusive scan via ``shfl_up`` with optional exclusive output."""
+  """Order-preserving intra-subgroup inclusive scan via `shfl_up` with optional exclusive output."""
 
   acc_names: tuple[str, ...]
   valid_var: str
@@ -945,7 +945,7 @@ class WarpInclusiveScan(CollectiveOp):
 
 @dataclass(frozen=True)
 class DecoupledLookbackStep(CollectiveOp):
-  """Single-pass CTA decoupled look-back prefix synchronization step for :class:`ChainedScan`."""
+  """Single-pass CTA decoupled look-back prefix synchronization step for `ChainedScan`."""
 
   fold: ir.Fold
   info: object
@@ -964,7 +964,7 @@ class DecoupledLookbackStep(CollectiveOp):
 
 @dataclass(frozen=True)
 class WarpBallotStep(CollectiveOp):
-  """Warp-ballot + popcount + warp-0 prefix compaction step for ``BlockFilter``."""
+  """Warp-ballot + popcount + warp-0 prefix compaction step for `BlockFilter`."""
 
   keep_var: str
   out_loff_var: str
@@ -975,7 +975,7 @@ class WarpBallotStep(CollectiveOp):
 
 @dataclass(frozen=True)
 class SmemPtrCast(KernelStmt):
-  """Carve an aligned typed pointer from a static ``unsigned long long`` SMEM backing array."""
+  """Carve an aligned typed pointer from a static `unsigned long long` SMEM backing array."""
 
   buf: ir.Var
   raw_buf_name: str
@@ -986,7 +986,7 @@ class SmemPtrCast(KernelStmt):
 
 @dataclass(frozen=True)
 class FloatBitNeIf(KernelStmt):
-  """Bit-exact float inequality guard (safe for NaNs/-0.0) around ``body``."""
+  """Bit-exact float inequality guard (safe for NaNs/-0.0) around `body`."""
 
   val_var: ir.Var
   id_var: ir.Var
@@ -1010,7 +1010,7 @@ class EpochBarrier(KernelStmt):
 
 @dataclass(frozen=True)
 class MegakernelStage(KernelStmt):
-  """Bulk-synchronous persistent megakernel stage followed by optional :class:`EpochBarrier`."""
+  """Bulk-synchronous persistent megakernel stage followed by optional `EpochBarrier`."""
 
   stage_id: int
   name: str
@@ -1033,7 +1033,7 @@ class PageCounterBarrier(KernelStmt):
 
 @dataclass(frozen=True)
 class MegakernelTask:
-  """One fine-grained task entry inside a :class:`MegakernelTaskTape`."""
+  """One fine-grained task entry inside a `MegakernelTaskTape`."""
 
   task_id: str
   wait_deps: tuple[PageCounterBarrier, ...] = ()
@@ -1078,7 +1078,7 @@ class KernelFn:
 
 
 def child_stmt_blocks(stmt: KernelStmt) -> tuple[tuple[KernelStmt, ...], ...]:
-  """Return all nested child statement sequences owned by ``stmt``."""
+  """Return all nested child statement sequences owned by `stmt`."""
   if isinstance(
     stmt,
     (ScopeGuard, BlockScope, WhileLoop, ForLoop, GridStrideLoop, FloatBitNeIf),
@@ -1110,7 +1110,7 @@ def child_stmt_blocks(stmt: KernelStmt) -> tuple[tuple[KernelStmt, ...], ...]:
 
 
 def walk_kernel_stmts(stmts: Sequence[KernelStmt]) -> Iterator[KernelStmt]:
-  """Pre-order traversal of all :class:`KernelStmt` nodes in ``stmts``."""
+  """Pre-order traversal of all `KernelStmt` nodes in `stmts`."""
   stack: list[KernelStmt] = list(reversed(stmts))
   while stack:
     st = stack.pop()

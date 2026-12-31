@@ -1,5 +1,5 @@
-"""Staged implementations of ``np.searchsorted``, ``np.sort``, ``np.argsort``, ``np.unique``,
-and read-only lookup indices (:class:`~parakeet.SortedIndex`, :class:`~parakeet.FrozenHashTable`)."""
+"""Staged implementations of `np.searchsorted`, `np.sort`, `np.argsort`, `np.unique`,
+and read-only lookup indices (`SortedIndex`, `FrozenHashTable`)."""
 
 from __future__ import annotations
 
@@ -142,7 +142,7 @@ def _argsort_1d(el, lane: ArrayVal) -> ArrayVal:
 
 
 def scatter_permutation(order, values):
-  """Write ``values[k]`` into ``out[order[k]]`` where ``order`` is a permutation of ``0..n-1``."""
+  """Write `values[k]` into `out[order[k]]` where `order` is a permutation of `0..n-1`."""
   ord_arr = np.asarray(order, dtype=np.intp)
   val_arr = np.asarray(values)
   if ord_arr.ndim != 1 or val_arr.ndim != 1:
@@ -352,7 +352,7 @@ def _sorted_index_range(el, idx_obj: SortedIndex, lo, hi):
 
 
 def _hashtable_probe(el, ht: FrozenHashTable, key) -> tuple[Expr, Expr]:
-  """Linear probe returning ``(found: Bool, slot: I)``."""
+  """Linear probe returning `(found: Bool, slot: I)`."""
   keys = ht.keys
   cap = keys.shape[0]
   mask = el.tmp(isub(cap, ONE), "ht_mask")

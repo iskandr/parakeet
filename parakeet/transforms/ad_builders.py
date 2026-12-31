@@ -19,7 +19,7 @@ from .derivatives import is_float
 
 
 def flatten_tree(v) -> tuple[list[Any], Any]:
-  """Flatten a nested value (tuples, records, ``RaggedArray``) into ``(leaves, spec)``."""
+  """Flatten a nested value (tuples, records, `RaggedArray`) into `(leaves, spec)`."""
   if isinstance(v, RaggedArray):
     v_leaves, v_spec = flatten_tree(v.values)
     o_leaves, o_spec = flatten_tree(v.offsets)
@@ -41,7 +41,7 @@ def flatten_tree(v) -> tuple[list[Any], Any]:
 
 
 def unflatten_tree(leaves: list[Any], spec: Any):
-  """Reconstruct a nested value from ``(leaves, spec)``."""
+  """Reconstruct a nested value from `(leaves, spec)`."""
   tag = spec[0]
   if tag == "leaf":
     return leaves[0]
@@ -63,7 +63,7 @@ def unflatten_tree(leaves: list[Any], spec: Any):
 
 
 def is_float_leaf(v) -> bool:
-  """Return ``True`` when leaf ``v`` is a floating-point scalar ``Expr`` or ``ArrayVal``."""
+  """Return `True` when leaf `v` is a floating-point scalar `Expr` or `ArrayVal`."""
   if isinstance(v, Expr):
     return is_float(v)
   if isinstance(v, ArrayVal):
@@ -72,7 +72,7 @@ def is_float_leaf(v) -> bool:
 
 
 def zero_like_leaf(el, v):
-  """Allocate a zero cotangent/tangent matching floating-point leaf ``v``, passing discrete leaves through."""
+  """Allocate a zero cotangent/tangent matching floating-point leaf `v`, passing discrete leaves through."""
   if isinstance(v, Expr):
     if is_float(v):
       return Const(0.0, v.type.strong)
@@ -85,7 +85,7 @@ def zero_like_leaf(el, v):
 
 
 def zero_like_tree(el, v):
-  """Map :func:`zero_like_leaf` over every leaf of a nested value tree."""
+  """Map `zero_like_leaf` over every leaf of a nested value tree."""
   leaves, spec = flatten_tree(v)
   return unflatten_tree([zero_like_leaf(el, x) for x in leaves], spec)
 
@@ -96,7 +96,7 @@ def zero_like_tree(el, v):
 
 
 def emit_row_dot(el, a: ArrayVal, b: ArrayVal) -> ArrayVal:
-  """Compute ``D = sum(a * b, axis=-1)`` as a concrete array via ``IndexReduce``."""
+  """Compute `D = sum(a * b, axis=-1)` as a concrete array via `IndexReduce`."""
   from ..lib.numpy_lib import UF
   from ..lib.numpy_lib import _reduce_prim as reduce_plain
 
@@ -106,7 +106,7 @@ def emit_row_dot(el, a: ArrayVal, b: ArrayVal) -> ArrayVal:
 
 
 def emit_dot_loop(el, dim: Expr, load_a, load_b, elt: ScalarType, name: str = "dot") -> Var:
-  """Emit ``acc = sum_{k=0..dim-1} load_a(k) * load_b(k)`` into the active block."""
+  """Emit `acc = sum_{k=0..dim-1} load_a(k) * load_b(k)` into the active block."""
   acc = Var(name, elt)
   el.mutables.add(acc.uid)
   el.emit(Assign(acc, Const(0.0, elt)))
@@ -121,7 +121,7 @@ def emit_dot_loop(el, dim: Expr, load_a, load_b, elt: ScalarType, name: str = "d
 
 
 def emit_axpy_loop(el, dim: Expr, dest: ArrayVal, coord_fn, coeff: Expr, load_x, elt: ScalarType, name: str = "k"):
-  """Emit ``for k in 0..dim: dest[coord_fn(k)] += coeff * load_x(k)`` into the active block."""
+  """Emit `for k in 0..dim: dest[coord_fn(k)] += coeff * load_x(k)` into the active block."""
   k = Var(name, I)
   el.nonneg.add(k.uid)
   sc = el.new_scope("loop")
@@ -148,7 +148,7 @@ def emit_flash_dq_pair(
   d_dim: Expr,
   elt: ScalarType,
 ) -> None:
-  """Inner FlashAttention ``dQ`` recomputation step for a single ``(q_row, kv_row)`` pair."""
+  """Inner FlashAttention `dQ` recomputation step for a single `(q_row, kv_row)` pair."""
   dot = emit_dot_loop(
     el, k_dim, lambda c: el.elem(q3, (*q_prefix, c)), lambda c: el.elem(k3, (*kv_prefix, c)), elt, "dot"
   )
@@ -175,7 +175,7 @@ def emit_flash_dkv_pair(
   d_dim: Expr,
   elt: ScalarType,
 ) -> None:
-  """Inner FlashAttention ``dK`` & ``dV`` recomputation step for a single ``(q_row, kv_row)`` pair."""
+  """Inner FlashAttention `dK` & `dV` recomputation step for a single `(q_row, kv_row)` pair."""
   dot = emit_dot_loop(
     el, k_dim, lambda c: el.elem(q3, (*q_prefix, c)), lambda c: el.elem(k3, (*kv_prefix, c)), elt, "dot"
   )
@@ -203,7 +203,7 @@ def emit_stage_dot(
   prefix: str,
   inline_stage,
 ) -> Var:
-  """Emit a SIMD-marked ``ForRange`` dot product between two 2D ``TileStage`` rows into ``blk``."""
+  """Emit a SIMD-marked `ForRange` dot product between two 2D `TileStage` rows into `blk`."""
   acc = Var(f"{prefix}_acc", elt)
   blk.append(Assign(acc, Const(0.0, elt)))
   k = Var(f"{prefix}_k", I)
@@ -227,7 +227,7 @@ def emit_stage_axpy(
   prefix: str,
   inline_stage,
 ) -> None:
-  """Emit ``dest[dest_row, d] += coeff * src_st[src_row, d]`` as a SIMD ``ForRange`` into ``blk``."""
+  """Emit `dest[dest_row, d] += coeff * src_st[src_row, d]` as a SIMD `ForRange` into `blk`."""
   base = Var(f"{prefix}_b", I)
   blk.append(Assign(base, imul(dest_row, dim)))
   d = Var(f"{prefix}_d", I)
@@ -258,7 +258,7 @@ def emit_stage_axpy_pair(
   act_k: bool,
   inline_stage,
 ) -> None:
-  """Emit paired ``dK[j, k] += coeff * Q[i, k]`` and ``dQ[i, k] += coeff * K[j, k]`` in one SIMD loop."""
+  """Emit paired `dK[j, k] += coeff * Q[i, k]` and `dQ[i, k] += coeff * K[j, k]` in one SIMD loop."""
   dk_base = Var(f"{prefix}_dkb", I)
   dq_base = Var(f"{prefix}_dqb", I)
   blk.append(Assign(dk_base, imul(row_j, dim)))
@@ -288,7 +288,7 @@ def build_stage(
   order_map: dict[int, int],
   name_prefix: str,
 ):
-  """Package pure expression ``e`` (with any needed local assigns) into a ``TileStage``."""
+  """Package pure expression `e` (with any needed local assigns) into a `TileStage`."""
   from ..ndtypes import BufType
   from ..syntax import ir
   from ..syntax.clone import Cloner
@@ -314,7 +314,7 @@ def build_stage(
 
 
 def rebind_stage_batch(st, old_batch: tuple[Var, ...], new_batch: tuple[Var, ...]):
-  """Rebind batch index variables inside ``st`` to ``new_batch`` with fresh local/index vars."""
+  """Rebind batch index variables inside `st` to `new_batch` with fresh local/index vars."""
   from ..syntax.clone import Cloner, defined
   from ..syntax.ir import TileStage
 
@@ -328,7 +328,7 @@ def rebind_stage_batch(st, old_batch: tuple[Var, ...], new_batch: tuple[Var, ...
 
 
 def inline_stage(st, coords: tuple[Expr, ...], out_stmts: list[Stmt]) -> Expr:
-  """Clone a ``TileStage`` body at ``coords`` into ``out_stmts`` and return its scalar value."""
+  """Clone a `TileStage` body at `coords` into `out_stmts` and return its scalar value."""
   from ..syntax.clone import Cloner, defined
 
   cl = Cloner({v.uid: c for v, c in zip(st.index, coords)})
@@ -339,7 +339,7 @@ def inline_stage(st, coords: tuple[Expr, ...], out_stmts: list[Stmt]) -> Expr:
 
 
 def stage_from_array(el, arr: ArrayVal, batch_vars: tuple[Var, ...], prefix: str, transposed_last2: bool = False):
-  """Build a 2D ``TileStage`` reading ``arr`` at ``(*batch_vars, r, c)`` (or transposed)."""
+  """Build a 2D `TileStage` reading `arr` at `(*batch_vars, r, c)` (or transposed)."""
   from ..ndtypes import BufType
   from ..syntax.ir import TileStage
 
@@ -357,7 +357,7 @@ def stage_from_array(el, arr: ArrayVal, batch_vars: tuple[Var, ...], prefix: str
 def stage_from_broadcast_array(
   el, arr: ArrayVal, batch_vars: tuple[Var, ...], batch_shape: tuple[Expr, ...], prefix: str
 ):
-  """Build a 2D ``TileStage`` indexed by ``(r, c)`` over ``arr`` supporting static and runtime size-1 broadcast dims."""
+  """Build a 2D `TileStage` indexed by `(r, c)` over `arr` supporting static and runtime size-1 broadcast dims."""
   from ..ndtypes import BufType
   from ..syntax.ir import TileStage
   from ..syntax.ops import cmp
@@ -399,7 +399,7 @@ def stage_from_broadcast_array(
 
 
 def reduce_broadcast_grad(el, full_grad: ArrayVal, target: ArrayVal) -> ArrayVal:
-  """Reduce ``full_grad`` over any leading or size-1 broadcast axes to match ``target.shape``."""
+  """Reduce `full_grad` over any leading or size-1 broadcast axes to match `target.shape`."""
   from ..lib.numpy_lib import _reduce_prim as reduce_plain
 
   g = full_grad

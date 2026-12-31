@@ -2,7 +2,7 @@
 
 All three backends print the same IR; they differ in type names, math function
 spellings, how failures are reported and which statements are allowed.  Those
-differences are hooks on :class:`CFamilyEmitter`.
+differences are hooks on `CFamilyEmitter`.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ class Unsupported(Exception):
 class CFamilyEmitter:
   """Prints IR expressions and statements as C-like source."""
 
-  #: suffix appended to libm names for float32 (``sinf``); Metal overloads instead
+  #: suffix appended to libm names for float32 (`sinf`); Metal overloads instead
   float32_suffix = "f"
   int64_name = "int64_t"
 
@@ -48,7 +48,7 @@ class CFamilyEmitter:
     return t.ctype
 
   def buf_ctype(self, t: ScalarType) -> str:
-    """C element type used for buffer data pointers (``<buf>_d``)."""
+    """C element type used for buffer data pointers (`<buf>_d`)."""
     return self.ctype(t)
 
   def unpack(self, value, t):
@@ -407,7 +407,7 @@ class CFamilyEmitter:
 
 
 def defined_vars(block: list[ir.Stmt], into_parloops: bool = False) -> dict[int, ir.Var]:
-  """Variables assigned in ``block`` (not descending into ParLoop bodies)."""
+  """Variables assigned in `block` (not descending into ParLoop bodies)."""
   out: dict[int, ir.Var] = {}
   stack: list[list[ir.Stmt]] = [block]
   while stack:
@@ -428,7 +428,7 @@ def defined_vars(block: list[ir.Stmt], into_parloops: bool = False) -> dict[int,
 
 
 def used_vars(block: list[ir.Stmt]) -> dict[int, ir.Var]:
-  """Variables read anywhere in ``block`` (including nested blocks)."""
+  """Variables read anywhere in `block` (including nested blocks)."""
   out: dict[int, ir.Var] = {}
   for s in ir.walk_stmts(block):
     for e in ir.stmt_exprs(s):
@@ -472,7 +472,7 @@ def loop_depth(block: list[ir.Stmt]) -> int:
 
 
 def expr_types(block: list[ir.Stmt]) -> set[ScalarType]:
-  """Every scalar type appearing in ``block`` (for device capability checks)."""
+  """Every scalar type appearing in `block` (for device capability checks)."""
   out: set[ScalarType] = set()
   for s in ir.walk_stmts(block):
     for e in ir.stmt_exprs(s):

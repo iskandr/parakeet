@@ -1,9 +1,9 @@
 """Algebraic index simplification for lowered loop bodies.
 
 Eliminates redundant integer floor-divisions and div-mod round-trips introduced
-by lowering reshaped/transposed operators (e.g. ``(row * W + j) // W -> row``
-for ``0 <= j < W``, ``q * T + (x - q * T) -> x``, and collapsing degenerate
-chunk-unravel loops into flat ``ForRange(start, stop)`` when only the flat
+by lowering reshaped/transposed operators (e.g. `(row * W + j) // W -> row`
+for `0 <= j < W`, `q * T + (x - q * T) -> x`, and collapsing degenerate
+chunk-unravel loops into flat `ForRange(start, stop)` when only the flat
 index survives).
 """
 
@@ -327,7 +327,7 @@ def _mul_no_overflow(
   with_rem: bool,
   rem: Expr | None = None,
 ) -> bool:
-  """Return True only when ``q_part * den (+ rem)`` is proven free of signed int64 overflow."""
+  """Return True only when `q_part * den (+ rem)` is proven free of signed int64 overflow."""
   q_c = _strip_i64_cast(q_part)
   d_c = _strip_i64_cast(den)
   d_key = _ekey(d_c)
@@ -397,7 +397,7 @@ def _mul_no_overflow(
 
 
 def _upper_bounds(e: Expr, env: _IndexEnv, depth: int = 4) -> set[tuple]:
-  """Return keys ``ekey(d)`` for expressions ``d`` proven ``e <= d``."""
+  """Return keys `ekey(d)` for expressions `d` proven `e <= d`."""
   if depth <= 0:
     return set()
   e = _strip_i64_cast(e)
@@ -492,7 +492,7 @@ def _build_mul(factors: list[Expr]) -> Expr:
 
 
 def _cancel_sum(pos: list[Expr], neg: list[Expr], env: _IndexEnv) -> tuple[list[Expr], list[Expr], bool]:
-  """Cancel matching positive/negative terms and expand ``rem_defs`` when it triggers cancellation."""
+  """Cancel matching positive/negative terms and expand `rem_defs` when it triggers cancellation."""
   changed = False
   # Expand a remainder var r = x - q * d (or r * F = x * F - q * d * F) if +q*d(*F) or -x(*F) is present.
   for _ in range(8):
@@ -716,9 +716,9 @@ def _match_chunk_while_invariant(
   while_stmt: While,
   env: _IndexEnv,
 ) -> tuple[Var, Expr] | None:
-  """Recognize a ``Loops.chunk`` unravel loop of arbitrary rank >= 2:
+  """Recognize a `Loops.chunk` unravel loop of arbitrary rank >= 2:
 
-  ``flat = start`` (with ``start >= 0``) followed by::
+  `flat = start` (with `start >= 0`) followed by::
 
     while True:
       if flat >= stop: break
@@ -728,9 +728,9 @@ def _match_chunk_while_invariant(
       ... (body not mutating flat, row, j0, j1, stop, W) ...
       flat = j1 + row * W
 
-  When ``start >= 0``, ``stop >= 0``, and ``W > 0``, ``0 <= flat < stop`` is an
+  When `start >= 0`, `stop >= 0`, and `W > 0`, `0 <= flat < stop` is an
   inductive loop invariant on every iteration after the break guard.
-  Returns ``(flat_var, stop_expr)`` if proven, else ``None``.
+  Returns `(flat_var, stop_expr)` if proven, else `None`.
   """
   flat_v = prev_assign.var
   if not _is_int64(flat_v) or not _is_nonneg_expr(prev_assign.value, env):
@@ -958,12 +958,12 @@ def _dce_stmt_list(stmts: list) -> None:
 
 
 def _dce_parloop_body(pl: ParLoop) -> None:
-  """Drop dead pure local scalar assigns inside ``pl.body``."""
+  """Drop dead pure local scalar assigns inside `pl.body`."""
   _dce_stmt_list(pl.body)
 
 
 def _replace_flat_pair(e: Expr, row_uid: int, inner_key: tuple, j_uid: int, flat_var: Var) -> Expr:
-  """Replace ``row * inner + j`` (or ``j + row * inner``) with ``flat_var``."""
+  """Replace `row * inner + j` (or `j + row * inner`) with `flat_var`."""
   if isinstance(e, (Const, Var)):
     return e
   if isinstance(e, Cast):
@@ -989,7 +989,7 @@ def _replace_flat_pair(e: Expr, row_uid: int, inner_key: tuple, j_uid: int, flat
 
 
 def _rewrite_stmts_flat(blk: list, row_uid: int, inner_key: tuple, j_uid: int, flat_var: Var) -> list:
-  """Return a cloned block with ``row * inner + j`` rewritten to ``flat_var``."""
+  """Return a cloned block with `row * inner + j` rewritten to `flat_var`."""
   out: list = []
   for s in blk:
     if isinstance(s, Assign):
@@ -1041,9 +1041,9 @@ def _rewrite_stmts_flat(blk: list, row_uid: int, inner_key: tuple, j_uid: int, f
 
 
 def _collapse_cpu_fast_chunk(body: list, i: int) -> bool:
-  """Collapse ``if start < stop and inner > 0: row = start // inner; j0 = start - row * inner; rem = stop - start; while ...``
-  (emitted by ``Loops.chunk(..., cpu_fast=True)``) into ``for flat_i in [start, stop): body'``
-  whenever only ``row * inner + j`` survives in ``body``."""
+  """Collapse `if start < stop and inner > 0: row = start // inner; j0 = start - row * inner; rem = stop - start; while ...`
+  (emitted by `Loops.chunk(..., cpu_fast=True)`) into `for flat_i in [start, stop): body'`
+  whenever only `row * inner + j` survives in `body`."""
   st_if = body[i]
   if not (isinstance(st_if, If) and not st_if.orelse and len(st_if.then) == 4):
     return False
@@ -1119,9 +1119,9 @@ def _collapse_cpu_fast_chunk(body: list, i: int) -> bool:
 
 
 def _collapse_chunk_while(pl: ParLoop) -> None:
-  """Collapse ``flat = start_e; while flat < stop: row = flat // W; j0 = ...; j1 = ...; for j in [j0, j1): body``
-  (or the division-free CPU ``if start < stop and W > 0: ... while ...`` form)
-  into ``for flat_i in [start_e, stop): body'`` whenever only ``row * W + j`` survives in ``body``."""
+  """Collapse `flat = start_e; while flat < stop: row = flat // W; j0 = ...; j1 = ...; for j in [j0, j1): body`
+  (or the division-free CPU `if start < stop and W > 0: ... while ...` form)
+  into `for flat_i in [start_e, stop): body'` whenever only `row * W + j` survives in `body`."""
   body = pl.body
   i = 0
   while i < len(body):
@@ -1203,7 +1203,7 @@ def _collapse_chunk_while(pl: ParLoop) -> None:
 
 
 def simplify_lowered_indices(fn: ir.Function) -> None:
-  """Simplify redundant integer div-mod index arithmetic in lowered ``fn``."""
+  """Simplify redundant integer div-mod index arithmetic in lowered `fn`."""
   env = _IndexEnv()
   for p in fn.params:
     if isinstance(p, ArrayParam):

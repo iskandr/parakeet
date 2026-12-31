@@ -3,15 +3,15 @@
 Provides composable, operator-agnostic abstractions shared across CUDA, PTX, and
 Metal tiled GPU kernel generators:
 
-* :class:`SwizzleSpec` — parametric CuTe-style ``(bits, base, shift)`` XOR
+* `SwizzleSpec` — parametric CuTe-style `(bits, base, shift)` XOR
   swizzle descriptor supporting 1B/2B/4B/8B element types across 32B/64B/128B
   shared-memory bank cycles, offline Python bijectivity and bank-conflict
   verification, C/CUDA/Metal expression emission, and direct PTX virtual-register
   emission.
-* :class:`StageLayout` — physical shared-memory tile descriptor decoupling how
+* `StageLayout` — physical shared-memory tile descriptor decoupling how
   an operand is staged and swizzled from how it is produced (bulk DMA via
-  ``cp.async`` / TMA vs. arbitrary fused user-defined elementwise prologues).
-* :class:`LoadAtom`, :class:`MmaAtom`, :class:`StoreAtom` — declarative hardware
+  `cp.async` / TMA vs. arbitrary fused user-defined elementwise prologues).
+* `LoadAtom`, `MmaAtom`, `StoreAtom` — declarative hardware
   instruction contracts describing warp/CTA data movement and matrix-multiply
   register/TMEM accumulator ownership for arbitrary fused epilogues.
 """
@@ -37,10 +37,10 @@ def _phase_bank_conflicts(
 ) -> int:
   """Return the worst-case bank-conflict multiplicity for one concurrent phase.
 
-  Multiple lanes reading the exact same ``bank_width_bytes``-aligned word are
-  satisfied via hardware broadcast and do not conflict.  Returns ``0`` when
-  conflict-free (at most one distinct word per bank), or ``k >= 2`` for a
-  ``k``-way conflict.
+  Multiple lanes reading the exact same `bank_width_bytes`-aligned word are
+  satisfied via hardware broadcast and do not conflict.  Returns `0` when
+  conflict-free (at most one distinct word per bank), or `k >= 2` for a
+  `k`-way conflict.
   """
   bank_words: dict[int, set[int]] = {}
   for byte_addr, nbytes in accesses:
@@ -57,17 +57,17 @@ def _phase_bank_conflicts(
 class SwizzleSpec:
   """Parametric XOR swizzle specification for 2D shared-memory tiles.
 
-  Follows the CuTe ``Swizzle<bits, base, shift>`` algebra over 2D ``(row, col)``
+  Follows the CuTe `Swizzle<bits, base, shift>` algebra over 2D `(row, col)`
   element coordinates:
 
-  * ``bits``: number of XOR swizzle bits (``0`` = identity / unswizzled).
-  * ``base``: number of low column bits kept contiguous (``1 << base`` elements
-    per vector chunk, e.g. 16 bytes for ``cp.async.cg`` / ``ldmatrix``).
-  * ``shift``: bit distance between the target chunk bits and the bank-cycle
+  * `bits`: number of XOR swizzle bits (`0` = identity / unswizzled).
+  * `base`: number of low column bits kept contiguous (`1 << base` elements
+    per vector chunk, e.g. 16 bytes for `cp.async.cg` / `ldmatrix`).
+  * `shift`: bit distance between the target chunk bits and the bank-cycle
     row bits in linear element offsets.
-  * ``mode_tag``: human-readable swizzle family tag (``"identity"``,
-    ``"K_SW32"``, ``"K_SW64"``, ``"K_SW64_TF32"``, ``"K_SW128"``,
-    ``"K_SW128_TF32"``, ``"K_SW_V"``).
+  * `mode_tag`: human-readable swizzle family tag (`"identity"`,
+    `"K_SW32"`, `"K_SW64"`, `"K_SW64_TF32"`, `"K_SW128"`,
+    `"K_SW128_TF32"`, `"K_SW_V"`).
   """
 
   bits: int = 0
@@ -99,7 +99,7 @@ class SwizzleSpec:
     bank_count: int = 32,
     bank_width_bytes: int = 4,
   ) -> SwizzleSpec:
-    """Return an unswizzled identity :class:`SwizzleSpec`."""
+    """Return an unswizzled identity `SwizzleSpec`."""
     eff_vec = max(vec_bytes, elem_bytes)
     vec_elts = max(eff_vec // elem_bytes, 1)
     base = vec_elts.bit_length() - 1 if _is_power_of_two(vec_elts) else 0
@@ -116,7 +116,7 @@ class SwizzleSpec:
 
   @classmethod
   def from_legacy_mode(cls, swiz_mode: int) -> SwizzleSpec:
-    """Map legacy integer swizzle mode codes (``0``, ``1``, ``32``, ``64``) to :class:`SwizzleSpec`."""
+    """Map legacy integer swizzle mode codes (`0`, `1`, `32`, `64`) to `SwizzleSpec`."""
     if swiz_mode == 0:
       return cls.identity(elem_bytes=4, fast_dim=0)
     if swiz_mode == 1:
@@ -221,24 +221,24 @@ class SwizzleSpec:
   ) -> SwizzleSpec:
     """Analytically derive a 0-way bank-conflict XOR swizzle for a 2D SMEM tile.
 
-    Supports 1B, 2B, 4B, and 8B element types across arbitrary ``fast_dim``
+    Supports 1B, 2B, 4B, and 8B element types across arbitrary `fast_dim`
     widths, producing:
 
-    * ``K_SW128_TF32`` for 4B elements with ``row_bytes % 128 == 0`` (exact
+    * `K_SW128_TF32` for 4B elements with `row_bytes % 128 == 0` (exact
       compatibility with Parakeet's 32-bit TF32 mode-1 swizzle
-      ``col ^ (((row & 3) << 3) | (row & 4))``, conflict-free for both
-      row-major and col-major ``mma.sync.m16n8k8`` as well as ``ldmatrix``).
-    * ``K_SW64_TF32`` for 4B elements with ``span_bytes == 64`` (e.g.
-      ``fast_dim == 16``), using ``col ^ (((row & 2) << 2) | (row & 4))`` so
-      both row-major and col-major ``mma.sync.m16n8k8`` as well as ``ldmatrix``
+      `col ^ (((row & 3) << 3) | (row & 4))`, conflict-free for both
+      row-major and col-major `mma.sync.m16n8k8` as well as `ldmatrix`).
+    * `K_SW64_TF32` for 4B elements with `span_bytes == 64` (e.g.
+      `fast_dim == 16`), using `col ^ (((row & 2) << 2) | (row & 4))` so
+      both row-major and col-major `mma.sync.m16n8k8` as well as `ldmatrix`
       achieve 0-way bank conflicts.
-    * ``K_SW128`` (128B swizzle, ``bits=3``) for 1B/2B/8B tiles with
-      ``row_bytes % 128 == 0`` (exact match for 16-bit ``swiz_mode=64``).
-    * ``K_SW64`` (64B swizzle, ``bits=2``) when ``row_bytes % 64 == 0`` (exact
-      match for 16-bit ``swiz_mode=32``).
-    * ``K_SW32`` (32B swizzle, ``bits=1``) when ``row_bytes % 32 == 0``.
-    * ``identity`` when ``row_bytes <= vec_bytes`` (already conflict-free with
-      zero padding for 16B rows) or when ``row_bytes`` is not vector-aligned.
+    * `K_SW128` (128B swizzle, `bits=3`) for 1B/2B/8B tiles with
+      `row_bytes % 128 == 0` (exact match for 16-bit `swiz_mode=64`).
+    * `K_SW64` (64B swizzle, `bits=2`) when `row_bytes % 64 == 0` (exact
+      match for 16-bit `swiz_mode=32`).
+    * `K_SW32` (32B swizzle, `bits=1`) when `row_bytes % 32 == 0`.
+    * `identity` when `row_bytes <= vec_bytes` (already conflict-free with
+      zero padding for 16B rows) or when `row_bytes` is not vector-aligned.
     """
     if not _is_power_of_two(elem_bytes):
       raise ValueError(f"elem_bytes must be a positive power of two, got {elem_bytes}")
@@ -314,7 +314,7 @@ class SwizzleSpec:
 
   @property
   def row_shift(self) -> int:
-    """Right shift applied to ``row`` before masking ``bits`` swizzle bits."""
+    """Right shift applied to `row` before masking `bits` swizzle bits."""
     if self.bits == 0 or self.mode_tag in ("K_SW128_TF32", "K_SW64_TF32"):
       return 0
     if self.row_stride_elts > 0:
@@ -429,9 +429,9 @@ class SwizzleSpec:
   def smem_stride(self, fast_dim: int) -> int:
     """Return a 16-byte-aligned, conflict-free SMEM row stride in elements.
 
-    Always aligns the stride up to a multiple of ``max(16, vec_bytes) // elem_bytes``
-    so every SMEM row starts on a 16-byte boundary for ``cp.async`` and ``ldmatrix``.
-    When swizzled (``bits > 0``), returns the aligned ``fast_dim`` with zero
+    Always aligns the stride up to a multiple of `max(16, vec_bytes) // elem_bytes`
+    so every SMEM row starts on a 16-byte boundary for `cp.async` and `ldmatrix`.
+    When swizzled (`bits > 0`), returns the aligned `fast_dim` with zero
     extra bank-conflict padding; when unswizzled, adds minimal aligned padding
     until 16B-vectorized column accesses are 0-way conflict-free.
     """
@@ -458,21 +458,21 @@ class SwizzleSpec:
   ) -> int:
     """Return worst-case bank-conflict multiplicity across SMEM transactions.
 
-    Returns ``0`` when conflict-free (0-way bank conflicts, at most one distinct
-    ``bank_width_bytes`` word per bank per phase) or ``k >= 2`` for a ``k``-way
+    Returns `0` when conflict-free (0-way bank conflicts, at most one distinct
+    `bank_width_bytes` word per bank per phase) or `k >= 2` for a `k`-way
     conflict.
 
-    Supported ``access_pattern`` values:
+    Supported `access_pattern` values:
 
-    * ``"col_vector"``: 16B (or ``vec_elts * elem_bytes``) vectorized column
-      access across consecutive rows (models ``ldmatrix`` and transposed vector
+    * `"col_vector"`: 16B (or `vec_elts * elem_bytes`) vectorized column
+      access across consecutive rows (models `ldmatrix` and transposed vector
       SMEM reads).
-    * ``"row_vector"``: cooperative vectorized row-major writes (models
-      ``cp.async.cg`` / ``float4`` tile staging).
-    * ``"ldmatrix"``: NVIDIA ``ldmatrix.sync.aligned.m8n8.x4`` 8-row × 16B phases.
-    * ``"mma_tf32_row"``: 32-lane row-major ``mma.sync.m16n8k8`` fragment reads.
-    * ``"mma_tf32_col"``: 32-lane col-major ``mma.sync.m16n8k8`` fragment reads.
-    * ``"col_scalar"``: scalar element reads down each column across a phase of
+    * `"row_vector"`: cooperative vectorized row-major writes (models
+      `cp.async.cg` / `float4` tile staging).
+    * `"ldmatrix"`: NVIDIA `ldmatrix.sync.aligned.m8n8.x4` 8-row × 16B phases.
+    * `"mma_tf32_row"`: 32-lane row-major `mma.sync.m16n8k8` fragment reads.
+    * `"mma_tf32_col"`: 32-lane col-major `mma.sync.m16n8k8` fragment reads.
+    * `"col_scalar"`: scalar element reads down each column across a phase of
       consecutive rows.
     """
     eff_stride = stride if stride is not None else (self.row_stride_elts if self.row_stride_elts >= cols else cols)
@@ -557,7 +557,7 @@ class StageLayout:
   """Physical shared-memory staging layout for one 2D tile operand.
 
   Decouples physical SMEM placement and XOR swizzling from whether the tile
-  producer uses bulk DMA (``cp_async_16`` / ``tma_load``) or arbitrary fused
+  producer uses bulk DMA (`cp_async_16` / `tma_load`) or arbitrary fused
   user-defined elementwise prologue expressions.
   """
 
@@ -582,7 +582,7 @@ class StageLayout:
     use_swizzle: bool = True,
     vec_bytes: int = 16,
   ) -> StageLayout:
-    """Build a :class:`StageLayout` with analytically derived swizzle and stride."""
+    """Build a `StageLayout` with analytically derived swizzle and stride."""
     if swizzle is None:
       if use_swizzle:
         swizzle = SwizzleSpec.for_tile(elem_bytes, fast_dim, vec_bytes=vec_bytes)
@@ -677,8 +677,8 @@ class StoreAtom:
 class MmaAtom:
   """Declarative contract for one hardware matrix multiply-accumulate instruction.
 
-  Provides both exact Python coordinate evaluation (:meth:`c_coord_py`) and
-  C/CUDA/Metal expression emission (:meth:`c_coord_exprs`) for accumulator
+  Provides both exact Python coordinate evaluation (`c_coord_py`) and
+  C/CUDA/Metal expression emission (`c_coord_exprs`) for accumulator
   element ownership, enabling arbitrary fused epilogues without hard-coding
   per-architecture lane formulas across emitters.
   """
@@ -717,16 +717,16 @@ class MmaAtom:
     )
 
   def c_coord_py(self, lane: int, elem_idx: int, *, cta_rank: int | None = None) -> tuple[int, int] | None:
-    """Return the exact ``(row, col)`` accumulator coordinate owned by ``(lane, elem_idx)``.
+    """Return the exact `(row, col)` accumulator coordinate owned by `(lane, elem_idx)`.
 
-    Returns ``None`` when :attr:`opaque_lane_layout` is ``True`` (e.g. Apple
-    Metal ``simdgroup_matrix``, whose register-fragment lane ownership is
-    hardware-opaque and must be materialized via ``simdgroup_store``).
+    Returns `None` when `opaque_lane_layout` is `True` (e.g. Apple
+    Metal `simdgroup_matrix`, whose register-fragment lane ownership is
+    hardware-opaque and must be materialized via `simdgroup_store`).
 
-    For ``tcgen05_2cta`` (``cta_group == 2``), pass either the CTA-pair logical
-    thread index ``lane`` in ``[0, 256)`` with ``cta_rank=None``, or the
-    CTA-local thread index ``lane`` in ``[0, 128)`` with ``cta_rank`` in
-    ``(0, 1)``; within each CTA, TMEM datapath ownership is ``warp * 32 + lane``.
+    For `tcgen05_2cta` (`cta_group == 2`), pass either the CTA-pair logical
+    thread index `lane` in `[0, 256)` with `cta_rank=None`, or the
+    CTA-local thread index `lane` in `[0, 128)` with `cta_rank` in
+    `(0, 1)`; within each CTA, TMEM datapath ownership is `warp * 32 + lane`.
     """
     if self.opaque_lane_layout:
       return None
@@ -794,11 +794,11 @@ class MmaAtom:
     tid_expr: str = "parakeet_tid",
     cta_rank_expr: str = "parakeet_cta_rank",
   ) -> tuple[str, str] | None:
-    """Return ``(row_expr, col_expr)`` C/CUDA expressions for accumulator element ownership.
+    """Return `(row_expr, col_expr)` C/CUDA expressions for accumulator element ownership.
 
-    Returns ``None`` when :attr:`opaque_lane_layout` is ``True`` (e.g. Apple
-    Metal ``simdgroup_matrix``, which must be stored through threadgroup memory
-    with ``simdgroup_store``).
+    Returns `None` when `opaque_lane_layout` is `True` (e.g. Apple
+    Metal `simdgroup_matrix`, which must be stored through threadgroup memory
+    with `simdgroup_store`).
     """
     if self.opaque_lane_layout:
       return None
@@ -976,7 +976,7 @@ def select_mma_atom(
   *,
   shape: tuple[int, int, int] | None = None,
 ) -> MmaAtom:
-  """Select the declarative :class:`MmaAtom` contract for ``(kind, dtype)`` and optional ``(m, n, k)`` shape."""
+  """Select the declarative `MmaAtom` contract for `(kind, dtype)` and optional `(m, n, k)` shape."""
   norm_dt = _normalize_dtype(dtype)
   k = kind.strip()
 
@@ -1081,7 +1081,7 @@ def select_mma_atom(
 
 
 def select_load_atom(kind: str, elem_bytes: int = 4) -> LoadAtom:
-  """Return a canonical :class:`LoadAtom` descriptor for ``(kind, elem_bytes)``."""
+  """Return a canonical `LoadAtom` descriptor for `(kind, elem_bytes)`."""
   if not _is_power_of_two(elem_bytes):
     raise ValueError(f"elem_bytes must be a positive power of two, got {elem_bytes}")
   if kind == "cp_async_16":
@@ -1128,7 +1128,7 @@ def select_load_atom(kind: str, elem_bytes: int = 4) -> LoadAtom:
 
 
 def select_store_atom(kind: str, elem_bytes: int = 4) -> StoreAtom:
-  """Return a canonical :class:`StoreAtom` descriptor for ``(kind, elem_bytes)``."""
+  """Return a canonical `StoreAtom` descriptor for `(kind, elem_bytes)`."""
   if not _is_power_of_two(elem_bytes):
     raise ValueError(f"elem_bytes must be a positive power of two, got {elem_bytes}")
   if kind == "st_global_v2":

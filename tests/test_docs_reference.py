@@ -163,3 +163,47 @@ def test_reference_entries_resolve_source_links_and_no_split_support_tables():
         if has_sup and has_unsup:
           bad_tables.append(f"{md.relative_to(DOCS)}:{i + 1}: {line}")
   assert not bad_tables, f"Found combined Supported/Unsupported table(s): {bad_tables}"
+
+
+def test_parakeet_docstrings_use_markdown_not_rst():
+  """Docstrings under parakeet/ must use Markdown (single backticks), not Sphinx
+  roles or rST double-backticks, because mkdocstrings renders them as Markdown."""
+  import ast
+
+  role_re = re.compile(r":(?:py:|c:)?(?:mod|class|func|meth|attr|data|exc|obj|const|math):`[^`\n]+`")
+  dbt_re = re.compile(r"(?<!`)``[^`\n]+``(?!`)")
+  directive_re = re.compile(r"(?m)^\s*\.\.\s+code-block::")
+  fence_re = re.compile(r"```[\s\S]*?```")
+
+  offenders: list[str] = []
+  pkg_root = DOCS.parent / "parakeet"
+  for py in sorted(pkg_root.rglob("*.py")):
+    src = py.read_text(encoding="utf-8")
+    if "``" not in src and ":`" not in src and "code-block::" not in src:
+      continue
+    tree = ast.parse(src, filename=str(py))
+    for node in ast.walk(tree):
+      body = getattr(node, "body", None)
+      if not isinstance(body, list):
+        continue
+      for idx, stmt in enumerate(body):
+        if (
+          isinstance(stmt, ast.Expr)
+          and isinstance(stmt.value, ast.Constant)
+          and isinstance(stmt.value.value, str)
+          and (
+            (idx == 0 and isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)))
+            or (idx > 0 and isinstance(body[idx - 1], (ast.Assign, ast.AnnAssign)))
+          )
+        ):
+          doc = fence_re.sub("", stmt.value.value)
+          for label, pat in (
+            ("Sphinx role", role_re),
+            ("rST double-backticks", dbt_re),
+            ("rST directive", directive_re),
+          ):
+            m = pat.search(doc)
+            if m:
+              offenders.append(f"{py.relative_to(DOCS.parent)}:{stmt.lineno} ({label}): {m.group(0)!r}")
+              break
+  assert not offenders, "Non-Markdown rST markup in parakeet/ docstrings:\n" + "\n".join(offenders[:30])

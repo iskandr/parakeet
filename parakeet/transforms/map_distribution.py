@@ -319,11 +319,11 @@ def _bounded_distribution(m, owner, info, promoted, budget, *, private=False):
 
 
 def _try_block_resident(m: ir.IndexMap, owner: ir.Scope, info: BufferInfo) -> tuple[ir.Expr, ir.IndexMap] | None:
-  """Attempt to build a 1-CTA-per-lane SMEM-resident cooperative ``IndexMap`` for ``m``.
+  """Attempt to build a 1-CTA-per-lane SMEM-resident cooperative `IndexMap` for `m`.
 
-  Returns ``(smem_bytes_expr, coop_map)`` when ``m`` is a 1-D parallel map whose
-  lane-private ``Alloc``s are uniform and safe to promote into CTA ``__shared__``
-  memory, else ``None``.
+  Returns `(smem_bytes_expr, coop_map)` when `m` is a 1-D parallel map whose
+  lane-private `Alloc`s are uniform and safe to promote into CTA `__shared__`
+  memory, else `None`.
   """
   from ..backends.kernel_lower_coop import find_wavefront_extra_bufs
 

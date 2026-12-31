@@ -12,7 +12,7 @@ from .lib.ragged_lib import segment_ids
 
 @dataclass(eq=False)
 class CompressedMatrix:
-  """Zero-copy CSR/CSC sparse matrix view (``data``, ``indices``, ``indptr``, ``shape``, ``format``) supporting ``@`` and AD."""
+  """Zero-copy CSR/CSC sparse matrix view (`data`, `indices`, `indptr`, `shape`, `format`) supporting `@` and AD."""
 
   __parakeet_record__ = True
   __parakeet_ad_fields__ = ("data",)
@@ -93,7 +93,7 @@ def from_scipy(matrix):
 
 @dataclass(eq=False)
 class AnnotatedMatrix:
-  """In-memory single-cell expression matrix (dense or :class:`CompressedMatrix`) paired with observation and variable metadata tables."""
+  """In-memory single-cell expression matrix (dense or `CompressedMatrix`) paired with observation and variable metadata tables."""
 
   __parakeet_record__ = True
   __parakeet_ad_fields__ = ("X",)
@@ -105,7 +105,7 @@ class AnnotatedMatrix:
 
 
 def from_anndata(obj):
-  """Adapt an in-memory ``AnnData`` object into an :class:`AnnotatedMatrix` for ``@par.jit``."""
+  """Adapt an in-memory `AnnData` object into an `AnnotatedMatrix` for `@par.jit`."""
   from .pandas import from_pandas
   from .ragged import RaggedArray
 

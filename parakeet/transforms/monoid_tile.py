@@ -1,29 +1,29 @@
 """Law 1 + Law 5: 2-Level Rescaled Semiring Monoid Tile Fusion.
 
-Eliminates ``O(N^2)`` and ``O(N * V)`` HBM materialization by fusing tiled
+Eliminates `O(N^2)` and `O(N * V)` HBM materialization by fusing tiled
 contractions (dot products or pairwise distances) directly into associative
 rescaled-monoid reductions over tiles:
 
 * **FlashAttention & FlashDecoding & Pairwise Kernel Smoothing**
-  (``kind="flash_monoid"``)::
+  (`kind="flash_monoid"`)::
 
       S = score_mod(contract_k(Q, K), mask)      # O(B * H * M * N)  -- eliminated!
       P = softmax(S, axis=-1)                    # O(B * H * M * N)  -- eliminated!
       O = contract_j(P, V)                       # O(B * H * M * D)
 
-  Fused into a single ``IndexTile`` carrying the online rescaled monoid
-  ``(m, l, O)`` with Law 5 affine tile-interval mask pruning (causal, sliding
+  Fused into a single `IndexTile` carrying the online rescaled monoid
+  `(m, l, O)` with Law 5 affine tile-interval mask pruning (causal, sliding
   window, spatial cutoff, or boolean-mask ballot skip) and automatic Split-K
   FlashDecoding when the query grid is small relative to device SMs.
 
-* **Cut Cross-Entropy & Pairwise LogSumExp** (``kind="monoid_lse"``)::
+* **Cut Cross-Entropy & Pairwise LogSumExp** (`kind="monoid_lse"`)::
 
       S = contract_k(H, W)                       # O(M * V)  -- eliminated!
       lse = logsumexp(S, axis=-1)                # O(M)
       picked = S[arange(M), targets]             # optional O(M) target gather
 
-  Fused into a single ``IndexTile`` carrying the online ``(m, l)`` monoid and
-  target dot product without materializing the ``M x V`` score matrix.
+  Fused into a single `IndexTile` carrying the online `(m, l)` monoid and
+  target dot product without materializing the `M x V` score matrix.
 """
 
 from __future__ import annotations
@@ -82,7 +82,7 @@ CPU_DISTANCE_BLAS_MIN_K = 256
 
 @dataclass
 class _ScoreContraction:
-  """Extracted contraction ``S[batch..., i, j] = score_mod(reduce_k f(Q[i,k], K[j,k]))``."""
+  """Extracted contraction `S[batch..., i, j] = score_mod(reduce_k f(Q[i,k], K[j,k]))`."""
 
   stmt_idx: int
   stmt: IndexMap
@@ -132,7 +132,7 @@ def _resolve_local(e: Expr, locals_map: dict[int, Expr], budget: int = 16) -> Ex
 
 
 def _parse_scaled_var(e: Expr, target: Var, inner_uids: set[int], elt: ScalarType) -> tuple[bool, Expr | None]:
-  """Match ``target``, ``target * s``, ``s * target``, ``target / s``, or ``-target``."""
+  """Match `target`, `target * s`, `s * target`, `target / s`, or `-target`."""
   if e is target:
     return True, None
   bad_uids = inner_uids | {target.uid}
@@ -156,7 +156,7 @@ def _analyze_red_contraction(
   s_index_uids: set[int],
   base_assigns: list[Assign],
 ) -> tuple[str, Expr, TileStage, TileStage, Var, dict[int, Assign], dict[int, int]] | None:
-  """Extract ``(score_op, k_dim, q_stage, k_stage, result_var, assign_map, order_map)``
+  """Extract `(score_op, k_dim, q_stage, k_stage, result_var, assign_map, order_map)`
   from a 1D float add-reduction computing a dot product or squared distance."""
   if len(red.shape) != 1 or len(red.folds) != 1 or red.where is not None or red.scope.owned:
     return None
@@ -241,9 +241,9 @@ def _analyze_red_contraction(
 
 
 def _match_gemm_score_contraction(s: Stmt, idx: int) -> _ScoreContraction | None:
-  """Recognize an eager CPU BLAS ``@gemm`` call as a 2D score contraction so downstream
+  """Recognize an eager CPU BLAS `@gemm` call as a 2D score contraction so downstream
   Cut Cross-Entropy / LogSumExp chains fuse into bounded-memory BLAS-tiled monoids
-  instead of materializing an ``M x N`` logits matrix."""
+  instead of materializing an `M x N` logits matrix."""
   if not (isinstance(s, Assign) and isinstance(s.value, ir.RtCall) and s.value.name == "gemm"):
     return None
   args = s.value.args
@@ -300,9 +300,9 @@ def _match_gemm_score_contraction(s: Stmt, idx: int) -> _ScoreContraction | None
 
 
 def _match_score_contraction(s: Stmt, idx: int, facts: IndexFacts) -> _ScoreContraction | None:
-  """Recognize an ``IndexMap`` over ``(*batch, M, N)`` computing a 1D contraction
+  """Recognize an `IndexMap` over `(*batch, M, N)` computing a 1D contraction
   (dot product or squared distance), optional 3D IPA squared-distance bias,
-  optional additive pair bias ``B(i, j)``, optional scale, and optional mask."""
+  optional additive pair bias `B(i, j)`, optional scale, and optional mask."""
   gemm_sc = _match_gemm_score_contraction(s, idx)
   if gemm_sc is not None:
     return gemm_sc
@@ -537,7 +537,7 @@ def _match_score_contraction(s: Stmt, idx: int, facts: IndexFacts) -> _ScoreCont
 
 
 def _unwrap_nonempty_if(stmts: list[Stmt], n_dim: Expr, facts: IndexFacts) -> list[Stmt]:
-  """Unwrap ``if (N > 0): body`` wrapper emitted by ``max``/``exp`` fusion."""
+  """Unwrap `if (N > 0): body` wrapper emitted by `max`/`exp` fusion."""
   clean = [t for t in stmts if not isinstance(t, (ir.Comment, ReleaseScope))]
   if len(clean) == 1 and isinstance(clean[0], If) and not clean[0].orelse:
     c = clean[0].cond
@@ -562,10 +562,10 @@ def _match_row_max_transform_map(
   facts: IndexFacts,
   want_exp: bool,
 ) -> tuple[Var, Var | None, Check | None] | None:
-  """Match ``IndexMap(*batch, M)`` doing:
-  ``m = reduce(max, in_buf[b.., i, j]); [m_buf[b..,i] = m]; map j: out_buf[b..,i,j] = exp(in_buf - m)``
-  (when ``want_exp=True``) or ``out_buf[b..,i,j] = in_buf - m`` (when ``want_exp=False``).
-  Returns ``(out_buf, m_buf_or_None, max_check_or_None)``."""
+  """Match `IndexMap(*batch, M)` doing:
+  `m = reduce(max, in_buf[b.., i, j]); [m_buf[b..,i] = m]; map j: out_buf[b..,i,j] = exp(in_buf - m)`
+  (when `want_exp=True`) or `out_buf[b..,i,j] = in_buf - m` (when `want_exp=False`).
+  Returns `(out_buf, m_buf_or_None, max_check_or_None)`."""
   if not isinstance(s, IndexMap) or s.ordered or len(s.shape) != len(batch_shape) + 1 or s.scope.owned:
     return None
   if not facts.same_shape(s.shape, (*batch_shape, m_dim)):
@@ -654,8 +654,8 @@ def _match_row_sum_div_map(
   n_dim: Expr,
   facts: IndexFacts,
 ) -> tuple[Var, Var | None] | None:
-  """Match ``IndexMap(*batch, M)`` doing:
-  ``l = reduce(add, e_buf[b.., i, j]); [l_buf[b..,i] = l]; map j: p_buf[b..,i,j] = e_buf / l``."""
+  """Match `IndexMap(*batch, M)` doing:
+  `l = reduce(add, e_buf[b.., i, j]); [l_buf[b..,i] = l]; map j: p_buf[b..,i,j] = e_buf / l`."""
   if not isinstance(s, IndexMap) or s.ordered or len(s.shape) != len(batch_shape) + 1 or s.scope.owned:
     return None
   if not facts.same_shape(s.shape, (*batch_shape, m_dim)):
@@ -731,8 +731,8 @@ def _extract_buf_score_mod(
   facts: IndexFacts,
   inner_uids: set[int],
 ) -> tuple[bool, Expr | None, Expr | None, Var | None, Expr | None, Expr | None, Expr | None]:
-  """Match ``e == [select(mask, ] in_buf[expected_idx] [* scale | / denom | neg] [+ bias | - bias] [, fill)]``.
-  Returns ``(ok, scale, mask_cond, mask_buf, mask_index, mask_fill, bias_expr)``."""
+  """Match `e == [select(mask, ] in_buf[expected_idx] [* scale | / denom | neg] [+ bias | - bias] [, fill)]`.
+  Returns `(ok, scale, mask_cond, mask_buf, mask_index, mask_fill, bias_expr)`."""
   mask_cond: Expr | None = None
   mask_buf: Var | None = None
   mask_index: Expr | None = None
@@ -814,9 +814,9 @@ def _match_row_max_score_mod_map(
   n_dim: Expr,
   facts: IndexFacts,
 ):
-  """Match ``m_buf[b.., i] = reduce_j(max, score_mod(in_buf[b.., i, j]))`` (training form
-  where ``scale`` + ``where(mask, ...)`` fused into the ``max`` reduction rather than ``S_map``).
-  Returns ``(m_buf, scale, mask_cond, mask_buf, mask_index, mask_fill, row_idx, j_var)`` or ``None``."""
+  """Match `m_buf[b.., i] = reduce_j(max, score_mod(in_buf[b.., i, j]))` (training form
+  where `scale` + `where(mask, ...)` fused into the `max` reduction rather than `S_map`).
+  Returns `(m_buf, scale, mask_cond, mask_buf, mask_index, mask_fill, row_idx, j_var)` or `None`."""
   if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
     return None
   if facts.same_shape(s.shape, (*batch_shape, m_dim)):
@@ -872,7 +872,7 @@ def _match_row_sum_exp_score_mod_map(
   *,
   plain_only: bool = False,
 ) -> Var | None:
-  """Match ``l_buf[b.., i] = reduce_j(add, exp(score_mod(in_buf[b.., i, j]) - m_buf[b.., i]))``."""
+  """Match `l_buf[b.., i] = reduce_j(add, exp(score_mod(in_buf[b.., i, j]) - m_buf[b.., i]))`."""
   if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
     return None
   if facts.same_shape(s.shape, (*batch_shape, m_dim)):
@@ -939,7 +939,7 @@ def _match_ew_softmax_prob_map(
   *,
   plain_only: bool = False,
 ) -> Var | None:
-  """Match ``p_buf[b.., i, j] = exp(score_mod(in_buf[b.., i, j]) - m_buf[b.., i]) / l_buf[b.., i]``."""
+  """Match `p_buf[b.., i, j] = exp(score_mod(in_buf[b.., i, j]) - m_buf[b.., i]) / l_buf[b.., i]`."""
   if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
     return None
   if not facts.same_shape(s.shape, (*batch_shape, m_dim, n_dim)):
@@ -990,10 +990,10 @@ def _match_online_lse_map(
   n_dim: Expr,
   facts: IndexFacts,
 ) -> tuple[Var | None, Var | None, Var | None] | None:
-  """Match a 1-pass ``online_lse`` ``IndexMap`` over ``(*batch, M)`` reducing ``in_buf`` over ``N``,
-  optionally with a vertically-fused nested ``IndexMap`` computing ``p_buf = exp(in_buf - m) / l``.
+  """Match a 1-pass `online_lse` `IndexMap` over `(*batch, M)` reducing `in_buf` over `N`,
+  optionally with a vertically-fused nested `IndexMap` computing `p_buf = exp(in_buf - m) / l`.
 
-  Returns ``(m_buf, l_buf, p_buf)`` (any of which may be ``None`` if not stored)."""
+  Returns `(m_buf, l_buf, p_buf)` (any of which may be `None` if not stored)."""
   if not isinstance(s, IndexMap) or s.ordered or len(s.shape) != len(batch_shape) + 1 or s.scope.owned:
     return None
   if not facts.same_shape(s.shape, (*batch_shape, m_dim)):
@@ -1119,8 +1119,8 @@ def _match_row_reduce_map(
   want_op: str,
   want_exp_input: bool = False,
 ) -> Var | None:
-  """Match a standalone row reduction ``IndexMap(*batch, M)`` (or with trailing 1-dim
-  ``keepdims=True``) storing ``out_buf[b.., i] = reduce(want_op, [exp(]in_buf[b.., i, j][)])``."""
+  """Match a standalone row reduction `IndexMap(*batch, M)` (or with trailing 1-dim
+  `keepdims=True`) storing `out_buf[b.., i] = reduce(want_op, [exp(]in_buf[b.., i, j][)])`."""
   if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
     return None
   # Allow keepdims trailing 1-axis (squeezed or unsqueezed)
@@ -1182,7 +1182,7 @@ def _match_ew_row_transform_map(
   facts: IndexFacts,
   kind: str,  # "exp_sub" | "sub" | "div"
 ) -> Var | None:
-  """Match ``IndexMap(*batch, M, N)`` storing ``out[b..,i,j] = exp(in - stat)`` / ``in - stat`` / ``in / stat``."""
+  """Match `IndexMap(*batch, M, N)` storing `out[b..,i,j] = exp(in - stat)` / `in - stat` / `in / stat`."""
   if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
     return None
   if not facts.same_shape(s.shape, (*batch_shape, m_dim, n_dim)):
@@ -1232,11 +1232,11 @@ def _is_identity_row_index(
   facts: IndexFacts,
   _depth: int = 0,
 ) -> bool:
-  """Return True iff ``expr`` is provably identical to ``row_var`` (for ``0 <= row_var < m_dim``).
+  """Return True iff `expr` is provably identical to `row_var` (for `0 <= row_var < m_dim`).
 
-  Allows ``Cast``, trivial ``+ 0`` / ``* 1``, and negative-index wraparound
-  ``select(lt(x, 0), add(x, m_dim), x)`` when ``x`` itself resolves to ``row_var``.
-  Explicitly rejects any memory ``Load`` (e.g. ``rows[i]``), offsets, or permutations.
+  Allows `Cast`, trivial `+ 0` / `* 1`, and negative-index wraparound
+  `select(lt(x, 0), add(x, m_dim), x)` when `x` itself resolves to `row_var`.
+  Explicitly rejects any memory `Load` (e.g. `rows[i]`), offsets, or permutations.
   """
   if _depth > 16:
     return False
@@ -1319,7 +1319,7 @@ def _match_cce_picked_map(
   facts: IndexFacts,
   allow_dim_eq_check: bool = False,
 ) -> tuple[Var, list[Stmt], Expr] | None:
-  """Match ``IndexMap(M,)`` doing ``picked_buf[i] = z_buf[i, idx_j]``."""
+  """Match `IndexMap(M,)` doing `picked_buf[i] = z_buf[i, idx_j]`."""
   if not isinstance(s, IndexMap) or s.ordered or len(s.shape) != 1 or s.scope.owned:
     return None
   if not allow_dim_eq_check and not facts.same_shape(s.shape, (m_dim,)):
@@ -1371,9 +1371,9 @@ def _match_cce_picked_reduce(
   facts: IndexFacts,
   forbidden_bufs: set[int],
 ) -> tuple[int, Var, list[Stmt], Expr] | None:
-  """Match ``IndexReduce(M,)`` whose body contains a single ``z_buf[i, idx_j]``
-  load (produced when vertical fusion merges ``picked = z[arange(M), tgt]`` into
-  a downstream reduction such as ``sum(picked - log(s_exp))``)."""
+  """Match `IndexReduce(M,)` whose body contains a single `z_buf[i, idx_j]`
+  load (produced when vertical fusion merges `picked = z[arange(M), tgt]` into
+  a downstream reduction such as `sum(picked - log(s_exp))`)."""
   if not isinstance(s, IndexReduce) or len(s.shape) != 1 or s.where is not None or s.pre or s.scope.owned:
     return None
   if not facts.same_shape(s.shape, (m_dim,)):
@@ -1436,8 +1436,8 @@ def _match_cce_gather_only_out_map(
   n_dim: Expr,
   facts: IndexFacts,
 ) -> tuple[Var, list[Stmt], Expr] | None:
-  """Match ``IndexMap(M,)`` doing ``out[i] = z_buf[i, idx_j] - log(s_buf[i])``
-  when ``s_buf = sum(exp(z_buf))`` was kept in a separate buffer for AD backward."""
+  """Match `IndexMap(M,)` doing `out[i] = z_buf[i, idx_j] - log(s_buf[i])`
+  when `s_buf = sum(exp(z_buf))` was kept in a separate buffer for AD backward."""
   if len(batch_shape) != 0 or not isinstance(s, IndexMap) or s.ordered or len(s.shape) != 1 or s.scope.owned:
     return None
   if not facts.same_shape(s.shape, (m_dim,)):
@@ -1490,8 +1490,8 @@ def _match_value_contraction(
   elt: ScalarType,
   facts: IndexFacts,
 ) -> tuple[Var, Expr, TileStage, tuple[Var, ...]] | None:
-  """Match ``IndexMap(*batch, M, D)`` doing ``O[b.., i, d] = reduce_j P[b.., i, j] * V[b.., j, d]``.
-  Returns ``(out_buf, d_dim, v_stage, o_batch_index)``."""
+  """Match `IndexMap(*batch, M, D)` doing `O[b.., i, d] = reduce_j P[b.., i, j] * V[b.., j, d]`.
+  Returns `(out_buf, d_dim, v_stage, o_batch_index)`."""
   if not isinstance(s, IndexMap) or s.ordered or len(s.shape) != len(batch_shape) + 2 or s.scope.owned:
     return None
   if not facts.same_shape(s.shape[:-1], (*batch_shape, m_dim)):
@@ -1565,7 +1565,7 @@ def _derive_law5_guards(
   bm: int = 32,
   bn: int = 32,
 ) -> tuple[Expr | None, Expr | None, tuple[Var, Var] | None]:
-  """Run Law 5 affine tile-interval analysis on symbolic ``mask_cond(i, j)``."""
+  """Run Law 5 affine tile-interval analysis on symbolic `mask_cond(i, j)`."""
   if mask_cond is None:
     return None, None, None
   i0 = Var("parakeet_ti0", I)
@@ -1597,15 +1597,15 @@ def _maybe_fold_gqa_group(
 ) -> tuple[_ScoreContraction, TileStage, tuple[Var, ...], list[Stmt]]:
   """Law 3 (GQA / Shared-KV Head-Group Tiling):
 
-  When the trailing batch axis ``g`` of ``Q`` (extent ``G``) does not appear in
-  ``K`` or ``V`` (e.g. Grouped-Query Attention ``Q: (B, H_kv, G, T_q, D)``,
-  ``K, V: (B, H_kv, 1, T_kv, D)``), fold ``g`` into the query row axis::
+  When the trailing batch axis `g` of `Q` (extent `G`) does not appear in
+  `K` or `V` (e.g. Grouped-Query Attention `Q: (B, H_kv, G, T_q, D)`,
+  `K, V: (B, H_kv, 1, T_kv, D)`), fold `g` into the query row axis::
 
       i_eff = g * M + i    (extent G * M)
 
-  so a single SRAM load of ``K`` and ``V`` serves all ``G`` query heads
-  simultaneously (cutting KV cache HBM traffic by ``G``).  Row-major layouts of
-  ``O``, ``m``, and ``l`` are bit-for-bit unchanged.
+  so a single SRAM load of `K` and `V` serves all `G` query heads
+  simultaneously (cutting KV cache HBM traffic by `G`).  Row-major layouts of
+  `O`, `m`, and `l` are bit-for-bit unchanged.
   """
   if not sc.batch_shape or len(v_batch) != len(sc.batch_index):
     return sc, v_stage, v_batch, []
@@ -1687,9 +1687,9 @@ def _unwrap_copy_stage(
   binfo: BufferInfo,
   facts: IndexFacts,
 ) -> tuple[TileStage, int | None, Stmt | None]:
-  """If ``stage`` reads from a single-use local buffer produced by a pure copy/transpose
-  ``IndexMap`` in ``hoist_stmts`` (e.g. a 2D matmul ``bt`` transpose copy inside ``par.map``),
-  inline the source load directly into ``stage`` so the copy buffer and kernel can be eliminated."""
+  """If `stage` reads from a single-use local buffer produced by a pure copy/transpose
+  `IndexMap` in `hoist_stmts` (e.g. a 2D matmul `bt` transpose copy inside `par.map`),
+  inline the source load directly into `stage` so the copy buffer and kernel can be eliminated."""
   if len(stage.index) != 2:
     return stage, None, None
   if any(not isinstance(t, (Assign, ir.Comment)) for t in stage.body):
@@ -1770,7 +1770,7 @@ def _extract_dense_batched_blas(
   *,
   transpose_semantic: bool,
 ) -> tuple[Var, Expr, tuple[Expr, ...], Expr, int] | None:
-  """Extract ``(buf, base_off, batch_strides, ld, trans)`` for a pure dense batched 2D matrix load stage."""
+  """Extract `(buf, base_off, batch_strides, ld, trans)` for a pure dense batched 2D matrix load stage."""
   if len(stage.index) != 2:
     return None
   if any(not isinstance(t, (Assign, ir.Comment)) for t in stage.body):
@@ -1824,7 +1824,7 @@ def _extract_dense_batched_blas(
 
 
 def _ld_is_valid_static(ld: Expr, min_cols: Expr, facts: IndexFacts) -> bool:
-  """Return True when ``ld`` is statically known to be a non-negative stride ``>= min_cols``."""
+  """Return True when `ld` is statically known to be a non-negative stride `>= min_cols`."""
   if facts.same_expr(ld, min_cols):
     return True
   if isinstance(ld, Const) and isinstance(ld.value, int) and ld.value > 0:
@@ -1850,7 +1850,7 @@ def _attach_cpu_flash_dense_aux(
   *,
   cpu_blas: bool,
 ) -> bool:
-  """Extract dense batched 2D matrix descriptors for CPU tiled ``flash_monoid`` lowering."""
+  """Extract dense batched 2D matrix descriptors for CPU tiled `flash_monoid` lowering."""
   qb = _extract_dense_batched_blas(q_st, b_vars, facts, transpose_semantic=False)
   kb = _extract_dense_batched_blas(k_st, b_vars, facts, transpose_semantic=True)
   vb = _extract_dense_batched_blas(v_st, b_vars, facts, transpose_semantic=False)
@@ -1892,7 +1892,7 @@ def _attach_cpu_lse_dense_aux(
   *,
   cpu_blas: bool,
 ) -> bool:
-  """Extract dense 2D matrix descriptors for CPU tiled ``monoid_lse`` lowering."""
+  """Extract dense 2D matrix descriptors for CPU tiled `monoid_lse` lowering."""
   ha = _extract_dense_2d_blas(h_st, facts, transpose_semantic=False)
   wb = _extract_dense_2d_blas(w_st, facts, transpose_semantic=True)
   if ha is None or wb is None:
@@ -1929,8 +1929,8 @@ def _build_flash_monoid_tile(
   cpu_blas: bool = False,
   cpu_tiled: bool = False,
 ) -> IndexTile:
-  """Build ONE :class:`IndexTile` with 1-pass rescaled ``(m, l, O)`` monoid
-  CPU fallback AND :class:`MonoidalTilePlan` (``kind="flash_monoid"``) for GPU."""
+  """Build ONE `IndexTile` with 1-pass rescaled `(m, l, O)` monoid
+  CPU fallback AND `MonoidalTilePlan` (`kind="flash_monoid"`) for GPU."""
   elt = sc.elt
   shape = (*sc.batch_shape, sc.m_dim)
   tile_shape: tuple[Expr | None, ...] = (ONE,) * len(shape)
@@ -2148,10 +2148,10 @@ def _maybe_wrap_flash_decoding(
   owner: Scope,
   target,
 ) -> list[Stmt]:
-  """FlashDecoding (Law 1 associativity): when ``target`` is a GPU and the query
-  grid is small (e.g. autoregressive decode ``M <= 16``, ``N >= 128``), split
-  ``N`` across ``S`` parallel blocks computing partial ``(m_p, l_p, O_p)`` and
-  combine them via the exact same rescaled monoid ``(+)``."""
+  """FlashDecoding (Law 1 associativity): when `target` is a GPU and the query
+  grid is small (e.g. autoregressive decode `M <= 16`, `N >= 128`), split
+  `N` across `S` parallel blocks computing partial `(m_p, l_p, O_p)` and
+  combine them via the exact same rescaled monoid `(+)`."""
   if target is None or not target.is_gpu or sc.bias_stage is not None or sc.ipa_xq_stage is not None:
     return [single_tile]
   sm_count = max(int(getattr(target, "num_compute_units", 0)), 4)
@@ -2460,15 +2460,15 @@ def _match_cce_out_map(
   *,
   fused_sub_m: bool = False,
 ) -> tuple[Var, Var | None, list[Stmt], Expr | None, str] | None:
-  """Match the final Cut Cross-Entropy / LogSumExp consumer ``IndexMap(*batch, M)``:
+  """Match the final Cut Cross-Entropy / LogSumExp consumer `IndexMap(*batch, M)`:
 
-  * ``sum_exp = reduce(add, exp(z_buf[b.., i, j]))`` (or ``exp(S[b.., i, j] - m_buf[b.., i])``
-    when ``fused_sub_m=True``)
-  * ``out[b.., i] = picked - log(sum_exp)`` (mode ``"picked_minus_lse"``),
-    ``out[b.., i] = log(sum_exp) - picked`` (mode ``"lse_minus_picked"``),
-    OR ``out[b.., i] = log(sum_exp) + m_buf[b.., i]`` (mode ``"lse"``).
+  * `sum_exp = reduce(add, exp(z_buf[b.., i, j]))` (or `exp(S[b.., i, j] - m_buf[b.., i])`
+    when `fused_sub_m=True`)
+  * `out[b.., i] = picked - log(sum_exp)` (mode `"picked_minus_lse"`),
+    `out[b.., i] = log(sum_exp) - picked` (mode `"lse_minus_picked"`),
+    OR `out[b.., i] = log(sum_exp) + m_buf[b.., i]` (mode `"lse"`).
 
-  Returns ``(out_buf, s_buf, idx_prefix_stmts, idx_j_expr, mode)``."""
+  Returns `(out_buf, s_buf, idx_prefix_stmts, idx_j_expr, mode)`."""
   if not isinstance(s, IndexMap) or s.ordered or len(s.shape) != len(batch_shape) + 1 or s.scope.owned:
     return None
   if not facts.same_shape(s.shape, (*batch_shape, m_dim)):
@@ -2630,7 +2630,7 @@ def _match_cce_out_map(
 
 
 def _symbolic_linear_coeff(e: Expr, target: Var, facts: IndexFacts) -> Expr | None:
-  """Return symbolic coefficient ``c`` of ``target`` in ``e`` if ``e`` is affine in ``target``, else ``None``."""
+  """Return symbolic coefficient `c` of `target` in `e` if `e` is affine in `target`, else `None`."""
   if not _expr_uses_uids(e, {target.uid}):
     return ZERO
   if isinstance(e, Var):
@@ -2673,7 +2673,7 @@ def _extract_dense_2d_blas(
   *,
   transpose_semantic: bool,
 ) -> tuple[Var, Expr, Expr, int] | None:
-  """Extract ``(buf, base_off, ld, trans)`` for a pure dense 2D matrix load stage."""
+  """Extract `(buf, base_off, ld, trans)` for a pure dense 2D matrix load stage."""
   if len(stage.index) != 2:
     return None
   if any(not isinstance(t, (Assign, ir.Comment)) for t in stage.body):
@@ -2732,9 +2732,9 @@ def _build_monoid_lse_tile(
   cpu_blas: bool = False,
   cpu_tiled: bool = False,
 ) -> IndexTile:
-  """Build ONE :class:`IndexTile` with 1-pass online ``(m, l)`` (+ optional
-  target dot product ``picked``) CPU fallback AND :class:`MonoidalTilePlan`
-  (``kind="monoid_lse"``) for GPU."""
+  """Build ONE `IndexTile` with 1-pass online `(m, l)` (+ optional
+  target dot product `picked`) CPU fallback AND `MonoidalTilePlan`
+  (`kind="monoid_lse"`) for GPU."""
   elt = sc.elt
   shape = (*sc.batch_shape, sc.m_dim)
   tile_shape: tuple[Expr | None, ...] = (ONE,) * len(shape)
@@ -3107,7 +3107,7 @@ def _replace_buf_loads_stmt(s: Stmt, target_buf: Var, repl: Expr) -> Stmt:
 
 
 def _all_buf_loads_at(stmts: list[Stmt], target_buf: Var, expected_idx: Expr, facts: IndexFacts) -> bool:
-  """Return True if ``stmts`` reads ``target_buf`` at least once and EVERY load uses ``expected_idx``."""
+  """Return True if `stmts` reads `target_buf` at least once and EVERY load uses `expected_idx`."""
   saw = False
   f = facts.fork()
   vals: dict[int, Expr] = {}
@@ -3126,9 +3126,9 @@ def _all_buf_loads_at(stmts: list[Stmt], target_buf: Var, expected_idx: Expr, fa
 
 @dataclass
 class _GeneralScoreProducer:
-  """Arbitrary pure pairwise score producer ``S[b..., i, j]`` composed from a
-  feature-contraction ``IndexMap`` (or ``@gemm``) plus 0+ chained pointwise
-  ``(*batch, M, N)`` transforms (softcap, bias, mask, sigmoid, RBF, L1, cosine, Cauchy)."""
+  """Arbitrary pure pairwise score producer `S[b..., i, j]` composed from a
+  feature-contraction `IndexMap` (or `@gemm`) plus 0+ chained pointwise
+  `(*batch, M, N)` transforms (softcap, bias, mask, sigmoid, RBF, L1, cosine, Cauchy)."""
 
   out_buf: Var
   elt: ScalarType
@@ -3164,7 +3164,7 @@ class _GeneralScoreProducer:
 
 
 def _is_pure_general_score_body(stmts: list[Stmt], index_uids: set[int]) -> bool:
-  """Verify ``stmts`` contains only pure scalar code and pure feature ``IndexReduce``s."""
+  """Verify `stmts` contains only pure scalar code and pure feature `IndexReduce`s."""
   for s in stmts:
     if isinstance(s, (ir.Comment, ReleaseScope)):
       continue
@@ -3198,8 +3198,8 @@ def _is_pure_general_score_body(stmts: list[Stmt], index_uids: set[int]) -> bool
 
 
 def _has_dot_contraction_reduce(body: list[Stmt], i_var: Var, j_var: Var) -> bool:
-  """Return True if ``body`` contains an inner bilinear dot-product contraction
-  ``sum_k A(i, k) * B(j, k)`` (eligible for BLAS / 2D shared-factor GEMM tiling)."""
+  """Return True if `body` contains an inner bilinear dot-product contraction
+  `sum_k A(i, k) * B(j, k)` (eligible for BLAS / 2D shared-factor GEMM tiling)."""
   vals: dict[int, Expr] = {}
   for t in body:
     if isinstance(t, Assign):
@@ -3240,8 +3240,8 @@ def _match_general_score_producer(
   facts: IndexFacts,
   binfo: BufferInfo,
 ) -> tuple[_GeneralScoreProducer, int, list[Stmt], IndexFacts] | None:
-  """Match a general pairwise score producer ``(*batch, M, N)`` and compose any
-  single-consumer pointwise ``(*batch, M, N)`` transform chain onto it."""
+  """Match a general pairwise score producer `(*batch, M, N)` and compose any
+  single-consumer pointwise `(*batch, M, N)` transform chain onto it."""
   s = block[k]
   gsc: _GeneralScoreProducer | None = None
   gemm_sc = _match_gemm_score_contraction(s, k)
@@ -3431,8 +3431,8 @@ _SCORE_RED_OP_CODES = {"add": 0, "max": 1, "min": 2, "mul": 3}
 
 
 def _lower_pure_reduce_stmts_to_for_range(stmts: list[Stmt]) -> list[Stmt] | None:
-  """Lower pure primitive ``IndexReduce`` statements into scalar ``ForRange`` loops
-  so an arbitrary score body can live inside a GPU ``TileStage``."""
+  """Lower pure primitive `IndexReduce` statements into scalar `ForRange` loops
+  so an arbitrary score body can live inside a GPU `TileStage`."""
   out: list[Stmt] = []
   for s in stmts:
     if isinstance(s, (ir.Comment, ReleaseScope)):
@@ -3487,16 +3487,16 @@ def _extract_general_gpu_score_stages(
   q_key: str = "q",
   k_key: str = "k",
 ) -> tuple[str, Expr, dict[str, TileStage], dict[str, Expr]] | None:
-  """Extract GPU SRAM-tiled :class:`MonoidalTilePlan` score stages from ``gsc``.
+  """Extract GPU SRAM-tiled `MonoidalTilePlan` score stages from `gsc`.
 
-  1. When ``gsc`` factors into a 1D feature reduction over ``(Q[i, k], K[j, k])``
-     (e.g. dot, sqdist, L1 ``|q - k|``, weighted dot, cosine, Cauchy, softcap,
+  1. When `gsc` factors into a 1D feature reduction over `(Q[i, k], K[j, k])`
+     (e.g. dot, sqdist, L1 `|q - k|`, weighted dot, cosine, Cauchy, softcap,
      or any custom pairwise feature combiner + post-score transform), stages
-     ``q`` and ``k`` into cooperative shared memory and attaches optional
-     ``score_elem`` and ``score_post`` stages.
-  2. Otherwise, lowers the entire pure score body into a ``TileStage`` under
-     ``stages["score"]`` so GPU kernels still run cooperative SMEM tiling over
-     ``V`` and warp/block online-monoid reductions with zero ``O(M*N)`` HBM.
+     `q` and `k` into cooperative shared memory and attaches optional
+     `score_elem` and `score_post` stages.
+  2. Otherwise, lowers the entire pure score body into a `TileStage` under
+     `stages["score"]` so GPU kernels still run cooperative SMEM tiling over
+     `V` and warp/block online-monoid reductions with zero `O(M*N)` HBM.
   """
   elt = gsc.elt
   gi_v = Var("gsc_gi", I)
@@ -3731,8 +3731,8 @@ def _build_general_softmax_attn_tile(
   cpu_blas: bool = False,
   cpu_tiled: bool = False,
 ) -> IndexTile:
-  """Build a portable CPU streaming + GPU SRAM-tiled 1-pass online ``(m, l, O)``
-  ``IndexTile`` for arbitrary pairwise score producers & post-score transforms."""
+  """Build a portable CPU streaming + GPU SRAM-tiled 1-pass online `(m, l, O)`
+  `IndexTile` for arbitrary pairwise score producers & post-score transforms."""
   elt = gsc.elt
   shape = (*gsc.batch_shape, gsc.m_dim)
   tile_shape: tuple[Expr | None, ...] = (ONE,) * len(shape)
@@ -3867,8 +3867,8 @@ def _build_general_direct_attn_tile(
   v_stage: TileStage,
   v_batch: tuple[Var, ...],
 ) -> IndexTile:
-  """Build a portable CPU streaming + GPU SRAM-tiled ``O[b.., i, d] = sum_j W(i, j) * V[b.., j, d]``
-  ``IndexTile`` (e.g. sigmoid attention, unnormalized RBF / Cauchy kernel smoothing) with zero ``O(M*N)`` HBM."""
+  """Build a portable CPU streaming + GPU SRAM-tiled `O[b.., i, d] = sum_j W(i, j) * V[b.., j, d]`
+  `IndexTile` (e.g. sigmoid attention, unnormalized RBF / Cauchy kernel smoothing) with zero `O(M*N)` HBM."""
   elt = gsc.elt
   shape = (*gsc.batch_shape, gsc.m_dim)
   tile_shape: tuple[Expr | None, ...] = (ONE,) * len(shape)
@@ -3940,7 +3940,7 @@ def _build_general_direct_attn_tile(
 
 
 def _is_lse_nan_fix_assign(st: Stmt, m_uids: set[int], s_uids: set[int]) -> bool:
-  """Recognize the ``nan_fix`` select ``s_var = select(isinf(m) or (m != m), nan, s_raw)`` emitted by online LSE."""
+  """Recognize the `nan_fix` select `s_var = select(isinf(m) or (m != m), nan, s_raw)` emitted by online LSE."""
   if not isinstance(st, Assign) or not isinstance(st.value, Prim) or st.value.op != "select" or len(st.value.args) != 3:
     return False
   cond, t_br, f_br = st.value.args
@@ -3961,9 +3961,9 @@ def _match_single_map_lse(
   *,
   fast_math: bool = False,
 ) -> tuple[Var, list[Stmt], Expr | None, tuple[Var, ...], Var] | None:
-  """Match a single vertically-fused ``IndexMap(*batch, M)`` doing either:
-  * 2-pass: ``m = reduce_j(max, S[b.., i, j]); l = reduce_j(add, [w *] exp(S[b.., i, j] - m)); out[b.., i] = m + log(l)``, OR
-  * 1-pass: ``(m, l) = reduce_j(online_lse, (S[b.., i, j], [w])); out[b.., i] = m + log(l)``."""
+  """Match a single vertically-fused `IndexMap(*batch, M)` doing either:
+  * 2-pass: `m = reduce_j(max, S[b.., i, j]); l = reduce_j(add, [w *] exp(S[b.., i, j] - m)); out[b.., i] = m + log(l)`, OR
+  * 1-pass: `(m, l) = reduce_j(online_lse, (S[b.., i, j], [w])); out[b.., i] = m + log(l)`."""
   if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
     return None
   if facts.same_shape(s.shape, (*batch_shape, m_dim)):
@@ -4160,8 +4160,8 @@ def _match_row_weighted_sum_exp_map(
   fused_sub_m: bool,
   fast_math: bool = False,
 ) -> tuple[Var, Var | None, list[Stmt], Expr | None, tuple[Var, ...], Var] | None:
-  """Match ``out[b.., i] = [m + log(] reduce_j(add, [w_expr *] exp(in_buf[b..,i,j] [- m_buf[b..,i]])) [)]``.
-  Returns ``(out_buf, s_buf_or_None, weight_prefix_stmts, weight_expr_or_None, row_idx, j_var)`` or ``None``."""
+  """Match `out[b.., i] = [m + log(] reduce_j(add, [w_expr *] exp(in_buf[b..,i,j] [- m_buf[b..,i]])) [)]`.
+  Returns `(out_buf, s_buf_or_None, weight_prefix_stmts, weight_expr_or_None, row_idx, j_var)` or `None`."""
   if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
     return None
   if facts.same_shape(s.shape, (*batch_shape, m_dim)):
@@ -4324,9 +4324,9 @@ def _build_general_lse_cluster_tile(
   cpu_blas: bool = False,
   cpu_tiled: bool = False,
 ) -> IndexTile:
-  """Build ONE portable streaming ``IndexTile`` computing any subset of online LSE
-  (optionally weighted), ``m``, ``l = sum(w * exp(S - m))``, target gather ``picked``,
-  and ``row_sum / row_mean`` in a single pass over ``j in [0, N)`` with zero ``O(M*N)`` HBM."""
+  """Build ONE portable streaming `IndexTile` computing any subset of online LSE
+  (optionally weighted), `m`, `l = sum(w * exp(S - m))`, target gather `picked`,
+  and `row_sum / row_mean` in a single pass over `j in [0, N)` with zero `O(M*N)` HBM."""
   elt = gsc.elt
   shape = (*gsc.batch_shape, gsc.m_dim)
   tile_shape: tuple[Expr | None, ...] = (ONE,) * len(shape)
@@ -4530,9 +4530,9 @@ def _try_fuse_general_row_monoid(
   facts: IndexFacts,
   binfo: BufferInfo,
 ) -> Stmt | None:
-  """Fuse ``gsc`` into a general associative row reduction ``IndexMap(*batch, M)``
-  (or ``If(N > 0, [IndexMap(*batch, M)], [empty_map])`` from ``dsl.fold``) proven
-  associative by :func:`analyze_combiner_ir`."""
+  """Fuse `gsc` into a general associative row reduction `IndexMap(*batch, M)`
+  (or `If(N > 0, [IndexMap(*batch, M)], [empty_map])` from `dsl.fold`) proven
+  associative by `analyze_combiner_ir`."""
   if isinstance(consumer, If) and len(consumer.then) == 1 and isinstance(consumer.then[0], IndexMap):
     inner = _try_fuse_general_row_monoid(gsc, consumer.then[0], facts, binfo)
     if inner is not None and _buf_read_counts(consumer.orelse, {gsc.out_buf.uid})[gsc.out_buf.uid] == 0:
@@ -4688,8 +4688,8 @@ def _compose_score_expr_onto_gsc(
   src_row_idx: tuple[Var, ...],
   src_j_var: Var,
 ) -> _GeneralScoreProducer:
-  """Compose a pure scalar transform ``expr`` (reading ``gsc.out_buf`` at ``(src_row_idx, src_j_var)``)
-  onto ``gsc``, returning an updated :class:`_GeneralScoreProducer`."""
+  """Compose a pure scalar transform `expr` (reading `gsc.out_buf` at `(src_row_idx, src_j_var)`)
+  onto `gsc`, returning an updated `_GeneralScoreProducer`."""
   prev_v = Var("gsc_m", gsc.elt)
   sub: dict[int, Expr] = {a.uid: b for a, b in zip(src_row_idx[:-1], gsc.batch_index)}
   sub[src_row_idx[-1].uid] = gsc.i_var
@@ -4713,9 +4713,9 @@ def _match_general_row_max_mod(
   n_dim: Expr,
   facts: IndexFacts,
 ) -> tuple[Var, Expr, list[Stmt], tuple[Var, ...], Var] | None:
-  """Match ``m_buf[b.., i] = reduce_j(max, F(in_buf[b.., i, j]))`` (or
-  homomorphism-rewritten ``-reduce_j(min, G(in_buf[b.., i, j]))`` as ``F = -G``)
-  for ANY pure scalar ``F``."""
+  """Match `m_buf[b.., i] = reduce_j(max, F(in_buf[b.., i, j]))` (or
+  homomorphism-rewritten `-reduce_j(min, G(in_buf[b.., i, j]))` as `F = -G`)
+  for ANY pure scalar `F`."""
   if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
     return None
   if facts.same_shape(s.shape, (*batch_shape, m_dim)):
@@ -4785,8 +4785,8 @@ def _match_general_row_sum_exp_mod(
   n_dim: Expr,
   facts: IndexFacts,
 ) -> Var | None:
-  """Match ``l_buf[b.., i] = reduce_j(add, exp(F(in_buf[b.., i, j]) - m_buf[b.., i]))``
-  verifying ``F`` matches ``ref_mod_expr``."""
+  """Match `l_buf[b.., i] = reduce_j(add, exp(F(in_buf[b.., i, j]) - m_buf[b.., i]))`
+  verifying `F` matches `ref_mod_expr`."""
   if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
     return None
   if facts.same_shape(s.shape, (*batch_shape, m_dim)):
@@ -4857,7 +4857,7 @@ def _match_general_ew_softmax_prob_mod(
   n_dim: Expr,
   facts: IndexFacts,
 ) -> Var | None:
-  """Match ``p_buf[b.., i, j] = exp(F(in_buf[b.., i, j]) - m_buf[b.., i]) / l_buf[b.., i]``."""
+  """Match `p_buf[b.., i, j] = exp(F(in_buf[b.., i, j]) - m_buf[b.., i]) / l_buf[b.., i]`."""
   if not isinstance(s, IndexMap) or s.ordered or s.scope.owned:
     return None
   if not facts.same_shape(s.shape, (*batch_shape, m_dim, n_dim)):
@@ -4913,8 +4913,8 @@ def _match_general_value_contraction(
   elt: ScalarType,
   facts: IndexFacts,
 ) -> tuple[Var, Expr, TileStage, tuple[Var, ...], Expr | None, tuple[Var, ...], Var] | None:
-  """Match ``O[b.., i, d] = reduce_j(add, F(in_buf[b.., i, j]) * V[b.., j, d])`` where ``F``
-  is any pure scalar transform (e.g. sigmoid, exp, Cauchy) independent of ``d``."""
+  """Match `O[b.., i, d] = reduce_j(add, F(in_buf[b.., i, j]) * V[b.., j, d])` where `F`
+  is any pure scalar transform (e.g. sigmoid, exp, Cauchy) independent of `d`."""
   if not isinstance(s, IndexMap) or s.ordered or len(s.shape) != len(batch_shape) + 2 or s.scope.owned:
     return None
   if not facts.same_shape(s.shape[:-1], (*batch_shape, m_dim)):
@@ -4998,7 +4998,7 @@ def _try_fuse_general_chain(
   """Tier 2 generalized monoidal tiling for non-dot/non-sqdist score producers,
   arbitrary pointwise post-score transforms (softcap, bias, mask, sigmoid, L1,
   cosine, Cauchy, RBF), weighted LSE, multi-summary CCE clusters, and general
-  associative row monoids verified by :func:`analyze_combiner_ir`."""
+  associative row monoids verified by `analyze_combiner_ir`."""
   prod = _match_general_score_producer(block, k, walk_facts, binfo)
   if prod is None:
     return None
@@ -5699,7 +5699,7 @@ def _fuse_block(
   *,
   fast_math: bool = False,
 ) -> tuple[list[Stmt], bool]:
-  """Walk ``block`` looking for 2-level FlashAttention / pairwise-monoid and
+  """Walk `block` looking for 2-level FlashAttention / pairwise-monoid and
   Cut Cross-Entropy / pairwise-LogSumExp chains."""
   changed = False
   for s in block:
@@ -6172,7 +6172,7 @@ def _fuse_block(
                       f_pk = f_z.fork()
                       p1d = _scan_to_next_map(p1c + 1, f_pk, hoist_pk)
                       if p1d is not None:
-                        # Check if a shape-equality check ``dim == m_dim`` appears right after p1d (from picked - log_s)
+                        # Check if a shape-equality check `dim == m_dim` appears right after p1d (from picked - log_s)
                         post_chks: list[Stmt] = []
                         f_post = f_pk.fork()
                         p_after = p1d + 1
@@ -6222,8 +6222,8 @@ def _fuse_block(
                             changed = True
                             continue
                       else:
-                        # Vertical fusion may have merged ``picked = Z[arange(M), tgt]``
-                        # directly into the downstream 1D reduction ``sum(picked - log(s_exp))``.
+                        # Vertical fusion may have merged `picked = Z[arange(M), tgt]`
+                        # directly into the downstream 1D reduction `sum(picked - log(s_exp))`.
                         hoist_red: list[Stmt] = []
                         f_red = f_z.fork()
                         p_red: int | None = None
@@ -6416,10 +6416,10 @@ def _extract_linear_load_expr(e: Expr, locals_map: dict[int, Expr], budget: int 
 
 
 def _match_dual_score_map(s: ir.Stmt, facts: IndexFacts):
-  """Match a dual primal+tangent Q@K^T score IndexMap produced by ``par.jvp`` / ``par.hvp``.
+  """Match a dual primal+tangent Q@K^T score IndexMap produced by `par.jvp` / `par.hvp`.
 
   Returns a dict with ``(batch_shape, batch_idx, m_dim, n_dim, k_dim, i_var, j_var, k_var,
-  elt, s_buf, ds_buf, scale, s_val_expr, ds_val_expr, k_stmts)`` or ``None``.
+  elt, s_buf, ds_buf, scale, s_val_expr, ds_val_expr, k_stmts)` or `None``.
   """
   if not isinstance(s, IndexMap) or len(s.shape) < 2 or s.ordered or s.scope.owned:
     return None
@@ -6535,7 +6535,7 @@ def _match_dual_score_map(s: ir.Stmt, facts: IndexFacts):
 def _match_dual_output_map(
   s: ir.Stmt, p_buf: Var, dp_buf: Var, batch_shape, m_dim, n_dim, elt: ScalarType, facts: IndexFacts
 ):
-  """Match dual primal+tangent ``O = P @ V, dO = dP @ V + P @ dV`` IndexMap."""
+  """Match dual primal+tangent `O = P @ V, dO = dP @ V + P @ dV` IndexMap."""
   if not isinstance(s, IndexMap) or len(s.shape) != len(batch_shape) + 2 or s.ordered or s.scope.owned:
     return None
   if not facts.same_shape(s.shape[:-1], (*batch_shape, m_dim)):
@@ -6640,8 +6640,8 @@ def _match_dual_output_map(
 
 
 def _try_fuse_flash_jvp(block: list[Stmt], k: int, facts: IndexFacts, binfo: BufferInfo):
-  """Fuse dual FlashAttention JVP chain ``(S, dS) -> softmax_jvp -> (O, dO)`` into a
-  single zero-O(T^2) streaming parallel ``IndexMap`` over ``(*batch, M)``."""
+  """Fuse dual FlashAttention JVP chain `(S, dS) -> softmax_jvp -> (O, dO)` into a
+  single zero-O(T^2) streaming parallel `IndexMap` over `(*batch, M)`."""
   sc = _match_dual_score_map(block[k], facts)
   if sc is None:
     return None
@@ -6909,7 +6909,7 @@ def _try_fuse_flash_jvp(block: list[Stmt], k: int, facts: IndexFacts, binfo: Buf
 def _match_dual_p_remat(
   s: Stmt, s_buf: Var, ds_buf: Var, batch_shape, m_dim, n_dim, elt: ScalarType, facts: IndexFacts
 ):
-  """Match dual rematerialized softmax ``(P, dP)`` from ``(S_remat, dS_remat, m, l, dm, dl)``."""
+  """Match dual rematerialized softmax `(P, dP)` from `(S_remat, dS_remat, m, l, dm, dl)`."""
   if not isinstance(s, IndexMap) or len(s.shape) != len(batch_shape) + 2 or s.ordered or s.scope.owned:
     return None
   if not facts.same_shape(s.shape, (*batch_shape, m_dim, n_dim)):
@@ -6968,10 +6968,10 @@ def _match_dual_bwd_contraction(
   elt: ScalarType,
   facts: IndexFacts,
 ):
-  """Match a dual primal+tangent contraction ``IndexMap`` reading ``(a_buf, da_buf)``.
+  """Match a dual primal+tangent contraction `IndexMap` reading `(a_buf, da_buf)`.
 
-  Handles ``(dV, ddV)``, ``(dP_cot, ddP_cot)``, ``(dK, ddK)``, and ``(dQ, ddQ)`` with
-  optional constant scalar scale multiplying ``(a_buf, da_buf)``.
+  Handles `(dV, ddV)`, `(dP_cot, ddP_cot)`, `(dK, ddK)`, and `(dQ, ddQ)` with
+  optional constant scalar scale multiplying `(a_buf, da_buf)`.
   """
   if not isinstance(s, IndexMap) or len(s.shape) != len(expected_batch) + 2 or s.ordered or s.scope.owned:
     return None
@@ -7102,7 +7102,7 @@ def _match_dual_ds_cot(
   elt: ScalarType,
   facts: IndexFacts,
 ):
-  """Match dual softmax backward ``dS_cot = P*(dP_cot - D)``, ``ddS_cot = dP*(dP_cot - D) + P*(ddP_cot - dD)``."""
+  """Match dual softmax backward `dS_cot = P*(dP_cot - D)`, `ddS_cot = dP*(dP_cot - D) + P*(ddP_cot - dD)`."""
   if not isinstance(s, IndexMap) or len(s.shape) != len(batch_shape) + 2 or s.ordered or s.scope.owned:
     return None
   if not facts.same_shape(s.shape, (*batch_shape, m_dim, n_dim)):
@@ -7160,7 +7160,7 @@ def _match_dual_ds_cot(
 
 
 def _try_fuse_flash_hvp(block: list[Stmt], k: int, facts: IndexFacts, binfo: BufferInfo, fn_scope: Scope):
-  """Fuse dual FlashAttention HVP backward chain into zero-``O(T^2)`` streaming passes."""
+  """Fuse dual FlashAttention HVP backward chain into zero-`O(T^2)` streaming passes."""
   sc = _match_dual_score_map(block[k], facts)
   if sc is None:
     return None
@@ -7679,9 +7679,9 @@ def _collect_pure_local_deps(
   root_stmts: list[Stmt],
   allowed_extra_uids: set[int],
 ) -> list[int] | None:
-  """Return sorted indices of pure ``Assign`` statements in ``body[:limit_idx]``
-  transitively required by ``root_stmts``, or ``None`` if any dependency comes
-  from a non-pure or non-``Assign`` statement in ``body[:limit_idx]``."""
+  """Return sorted indices of pure `Assign` statements in `body[:limit_idx]`
+  transitively required by `root_stmts`, or `None` if any dependency comes
+  from a non-pure or non-`Assign` statement in `body[:limit_idx]`."""
   def_idx: dict[int, int] = {}
   for i in range(limit_idx):
     for v in ir.stmt_defs(body[i]):
@@ -7724,10 +7724,10 @@ def _try_split_lse_from_consumer(
   *,
   fast_math: bool = False,
 ) -> tuple[ir.Alloc, IndexMap, IndexMap] | None:
-  """Fission a ``sum([w *] exp(S - m))`` (or ``max(S) + sum([w *] exp(S - m))``)
-  reduction out of a mixed consumer ``IndexMap(*batch, M)`` that also performs
-  independent reductions or post-processing (e.g. ``lse - correct`` in CCE
-  forward, or ``lse + reg``) so monoidal tiling can eliminate the 2D score matrix."""
+  """Fission a `sum([w *] exp(S - m))` (or `max(S) + sum([w *] exp(S - m))`)
+  reduction out of a mixed consumer `IndexMap(*batch, M)` that also performs
+  independent reductions or post-processing (e.g. `lse - correct` in CCE
+  forward, or `lse + reg`) so monoidal tiling can eliminate the 2D score matrix."""
   if consumer.ordered or consumer.scope.owned:
     return None
   row_shape = (*batch_shape, m_dim)
@@ -8194,7 +8194,7 @@ def _split_mixed_lse_consumers(
   fast_math: bool = False,
 ) -> tuple[list[Stmt], bool]:
   """Pre-pass before monoidal tiling that fissions LSE reductions out of mixed
-  consumer maps (such as CCE ``lse - correct``) reading a local 2D score matrix."""
+  consumer maps (such as CCE `lse - correct`) reading a local 2D score matrix."""
   changed = False
   for s in block:
     sub_facts = facts.fork()
@@ -8288,7 +8288,7 @@ def _split_mixed_lse_consumers(
 def _unravel_ref_exprs(
   flat: Expr, shape: tuple[Expr, ...], targets: tuple[Var, ...]
 ) -> tuple[dict[int, Expr], list[Stmt]]:
-  """Map ``targets`` to row-major coordinates of ``flat`` within ``shape``."""
+  """Map `targets` to row-major coordinates of `flat` within `shape`."""
   if len(shape) == 1:
     return {targets[0].uid: flat}, []
   strides: list[Expr] = [ONE] * len(shape)
@@ -8347,7 +8347,7 @@ def _is_pure_output_code(block) -> bool:
 
 @dataclass
 class _ScoreProgram:
-  """Pairwise score IR slice cached per ``(query, ref)`` tile, plus optional epilogue ``lift``."""
+  """Pairwise score IR slice cached per `(query, ref)` tile, plus optional epilogue `lift`."""
 
   body: list
   value: Expr
@@ -8469,7 +8469,7 @@ def _extract_pairwise_cpu_gemm_plan(
   bm: int,
   bn: int,
 ) -> MonoidalTilePlan | None:
-  """Recognize a dense ``dot`` or ``sqdist`` pairwise contraction for CPU tiled GEMM lowering."""
+  """Recognize a dense `dot` or `sqdist` pairwise contraction for CPU tiled GEMM lowering."""
   if facts is None or len(refs.shape) != 1 or program.lift is not None:
     return None
   red_pos = [idx for idx, st in enumerate(program.body) if isinstance(st, IndexReduce)]
@@ -8595,7 +8595,7 @@ def _tile_pairwise_cpu(
   cpu_tiled: bool = False,
   direct_rows: int | None = None,
 ):
-  """Build CPU cache/register-tiled ``IndexTile`` over query strips and reference column blocks."""
+  """Build CPU cache/register-tiled `IndexTile` over query strips and reference column blocks."""
   batch_shape = rows.shape[:-1]
   batch_idx = rows.index[:-1]
   row = rows.index[-1]
@@ -8911,14 +8911,14 @@ def _try_fuse_pairwise_producer(
   cpu_tiled: bool,
   only_uncarried: bool,
 ) -> tuple[list[int], list[int], list[Stmt]] | None:
-  """Fuse an upstream chain of single-consumer ``IndexMap``s (ending in a contraction
-  ``IndexMap``) into a pairwise row-fold ``IndexMap`` when the fused form tiles via
-  ``_match_pairwise_fold``.
+  """Fuse an upstream chain of single-consumer `IndexMap`s (ending in a contraction
+  `IndexMap`) into a pairwise row-fold `IndexMap` when the fused form tiles via
+  `_match_pairwise_fold`.
 
-  Handles multiple reads of a score/epilogue buffer at the same ``(*rows.index, *refs.index)``
-  coordinate (e.g. ``denom = pop_q + pop_l - inter; sim = where(denom > 0, inter / denom, 0)``)
-  by evaluating each producer once per pair inside ``refs.body`` and eliminating the
-  ``O(N * M)`` intermediate matrices altogether across CPU, CUDA, and Metal.
+  Handles multiple reads of a score/epilogue buffer at the same `(*rows.index, *refs.index)`
+  coordinate (e.g. `denom = pop_q + pop_l - inter; sim = where(denom > 0, inter / denom, 0)`)
+  by evaluating each producer once per pair inside `refs.body` and eliminating the
+  `O(N * M)` intermediate matrices altogether across CPU, CUDA, and Metal.
   """
   if len(s.shape) < 1 or s.ordered or s.scope.owned:
     return None
@@ -9158,7 +9158,7 @@ def tile_pairwise_folds(fn: ir.Function, options, *, only_uncarried: bool = Fals
 
 def fuse_monoidal_tiles(fn: ir.Function, options, ctx=None) -> None:
   """Fuse contraction + rescaled-monoid chains into 1-pass SRAM-tiled
-  :class:`~parakeet.syntax.ir.IndexTile` operators (Laws 1 & 5)."""
+  `IndexTile` operators (Laws 1 & 5)."""
   if not options.fusion or not options.tiling:
     return
   target = getattr(options, "target", None)

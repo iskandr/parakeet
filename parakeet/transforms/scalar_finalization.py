@@ -13,9 +13,9 @@ from .tiling import analyze_fold_monoid
 
 
 class _FinalBody(list):
-  """Kernel body list for :class:`Finalization` that routes top-level
-  ``ir.Release`` statements (e.g. carried-partial scratch buffers) into
-  ``Finalization.releases`` so they execute on the host after the 1-thread
+  """Kernel body list for `Finalization` that routes top-level
+  `ir.Release` statements (e.g. carried-partial scratch buffers) into
+  `Finalization.releases` so they execute on the host after the 1-thread
   finalization kernel."""
 
   def __init__(self, releases: list, items=()) -> None:
@@ -51,7 +51,7 @@ def _is_pure_scalar_expr(expr: ir.Expr) -> bool:
 
 
 def _is_finalizable_reduce(s: ir.IndexReduce, definitions: Counter) -> bool:
-  """True when ``s`` is a parallel associative reduction whose partial-combine
+  """True when `s` is a parallel associative reduction whose partial-combine
   finalization can run entirely inside a 1-thread CUDA kernel without host syncs."""
   if not s.parallel or not s.folds:
     return False
@@ -237,14 +237,14 @@ def _expr_uses_uid(expr: ir.Expr, uid: int) -> bool:
 
 
 def promote_gpu_loop_scalars(fn: ir.Function) -> bool:
-  """Promote loop-carried scalars updated by associative GPU ``IndexReduce``s
-  inside top-level ``ForRange`` loops into 1-element device-resident buffers.
+  """Promote loop-carried scalars updated by associative GPU `IndexReduce`s
+  inside top-level `ForRange` loops into 1-element device-resident buffers.
 
   When a loop body runs parallel GPU kernels and updates a loop-carried scalar
-  (such as bias ``b = b - lr * np.sum(diff)`` in iterative gradient descent or
+  (such as bias `b = b - lr * np.sum(diff)` in iterative gradient descent or
   any user-defined scalar fold carry) without reading that scalar on the host
   inside the loop, promoting the scalar to a 1-element device buffer lets
-  :func:`plan_scalar_results` lower the reduction finalization and scalar update
+  `plan_scalar_results` lower the reduction finalization and scalar update
   into a 1-thread GPU kernel—eliminating per-iteration host syncs so the entire
   loop captures as a single CUDA Graph."""
   changed = False
@@ -613,7 +613,7 @@ def _all_stmt_uses(stmt: ir.Stmt) -> set[int]:
 
 
 def _stmt_buf_writes(stmt: ir.Stmt) -> set[int] | None:
-  """Return buffer UIDs potentially written by ``stmt``, or None if conservatively unknown."""
+  """Return buffer UIDs potentially written by `stmt`, or None if conservatively unknown."""
   writes: set[int] = set()
   for sub in ir.walk_stmts([stmt]):
     if isinstance(sub, ir.Store):
@@ -637,8 +637,8 @@ def _stmt_has_gpu_launch(stmt: ir.Stmt) -> bool:
 
 
 def _pure_host_read_info(stmt: ir.Stmt) -> tuple[set[int], set[int]] | None:
-  """If ``stmt`` is a pure host statement reading one or more buffers without side
-  effects, return ``(read_buf_uids, mutated_outer_scalar_uids)``; else None."""
+  """If `stmt` is a pure host statement reading one or more buffers without side
+  effects, return `(read_buf_uids, mutated_outer_scalar_uids)`; else None."""
   if isinstance(stmt, ir.Assign):
     if isinstance(stmt.var.type, BufType) or not _expr_is_pure_host(stmt.value):
       return None
@@ -697,13 +697,13 @@ def _is_small_host_alloc(alloc: ir.Alloc, pure_assigns: dict[int, ir.Expr]) -> b
 def sink_deferred_host_reads(fn: ir.Function) -> bool:
   """Sink pure host buffer-read reductions/loads past independent GPU launches.
 
-  On GPU backends, a host ``ForRange`` or ``Assign`` that loads from a device
-  buffer (such as combining reduction ``partials`` for a returned scalar loss)
-  emits ``PARAKEET_DEV_SYNC_READ``, forcing a mid-step stream synchronization
+  On GPU backends, a host `ForRange` or `Assign` that loads from a device
+  buffer (such as combining reduction `partials` for a returned scalar loss)
+  emits `PARAKEET_DEV_SYNC_READ`, forcing a mid-step stream synchronization
   and splitting CUDA Graphs into multiple segments.  When the resulting scalar
-  values are not consumed until later (or only by ``fn.results``), sinking the
-  host read, its pure scalar post-processing, and any small-buffer ``Release``
-  past independent ``ParLoop`` / ``CallSub`` statements removes the mid-step
+  values are not consumed until later (or only by `fn.results`), sinking the
+  host read, its pure scalar post-processing, and any small-buffer `Release`
+  past independent `ParLoop` / `CallSub` statements removes the mid-step
   synchronization barrier with identical semantics.
   """
   body = fn.body
@@ -741,7 +741,7 @@ def sink_deferred_host_reads(fn: ir.Function) -> bool:
       read_bufs, mutated_scalars = info
 
       # Pull in clean preceding scalar initializers for accumulators mutated by seed
-      # (including unseeded reduction seeds such as ``acc = partials[0]``).
+      # (including unseeded reduction seeds such as `acc = partials[0]`).
       init_indices: set[int] = set()
       init_ok = True
       for v_uid in mutated_scalars:

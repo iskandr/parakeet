@@ -62,7 +62,7 @@ def _cache_set(cache: dict, cls: type, value) -> None:
 
 
 def invalidate_record_cache(cls: type) -> None:
-  """Drop cached record-classification metadata for ``cls``."""
+  """Drop cached record-classification metadata for `cls`."""
   cid = id(cls)
   _PLAIN_RECORD_CACHE.pop(cid, None)
   _RECORD_INFO_CACHE.pop(cid, None)
@@ -95,15 +95,15 @@ def _compute_is_plain_record_class(cls: type) -> bool:
 
 
 def is_plain_record_class(cls: type) -> bool:
-  """True if ``cls`` is an ordinary user-defined Python class that can be
-  lowered structurally as a compile-time value record without ``@par.record``.
+  """True if `cls` is an ordinary user-defined Python class that can be
+  lowered structurally as a compile-time value record without `@par.record`.
 
-  Explicitly decorated ``@par.record`` / ``par.nn.Module`` classes and
-  ``types.SimpleNamespace`` always return ``True``. Built-in types, static C
+  Explicitly decorated `@par.record` / `par.nn.Module` classes and
+  `types.SimpleNamespace` always return `True`. Built-in types, static C
   types, C-extension heap types, stdlib classes, classes with custom
-  ``__new__`` / ``__getattr__`` / ``__getattribute__`` / ``__setattr__``,
+  `__new__` / `__getattr__` / `__getattribute__` / `__setattr__`,
   exceptions, enums, framework objects, and classes implementing array/Arrow
-  staging protocols return ``False``.
+  staging protocols return `False`.
   """
   if not isinstance(cls, type) or cls is object:
     return False
@@ -139,7 +139,7 @@ class Record:
 
 
 class RecordArrayView:
-  """Compile-time SoA view of ``Array[Record, D]`` over shared domain rank ``rank``."""
+  """Compile-time SoA view of `Array[Record, D]` over shared domain rank `rank`."""
 
   __slots__ = ("cls", "names", "_fields", "rank", "dtype")
 
@@ -217,7 +217,7 @@ class StructuredView:
 
 
 class StructuredRow:
-  """Single element of a :class:`StructuredView`, supporting ``row['x']`` and ``row.x``."""
+  """Single element of a `StructuredView`, supporting `row['x']` and `row.x`."""
 
   __slots__ = ("dtype", "names", "_fields")
 
@@ -280,7 +280,7 @@ class StructuredRowRecord:
 
 @dataclass(frozen=True)
 class ComplexTypeVal:
-  """Compile-time complex dtype (``np.complex64``, ``np.complex128``, or Python ``complex``)."""
+  """Compile-time complex dtype (`np.complex64`, `np.complex128`, or Python `complex`)."""
 
   elt: object  # Float32 or Float64 (ScalarType)
   weak: bool = False
@@ -299,7 +299,7 @@ class ComplexTypeVal:
 
 
 class ComplexArray:
-  """Unboxed compile-time complex array represented as ``(re, im)`` float arrays."""
+  """Unboxed compile-time complex array represented as `(re, im)` float arrays."""
 
   __slots__ = ("re", "im", "_dtype", "_rank")
 
@@ -331,7 +331,7 @@ class ComplexArray:
 
 
 class ComplexScalar:
-  """Unboxed compile-time complex scalar represented as ``(re, im)`` float expressions."""
+  """Unboxed compile-time complex scalar represented as `(re, im)` float expressions."""
 
   __slots__ = ("re", "im", "python_complex", "_dtype")
 

@@ -82,15 +82,15 @@ class Ref:
 
 
 class Unsupported(TypeError):
-  """Raised by :func:`classify` for values Parakeet cannot accept."""
+  """Raised by `classify` for values Parakeet cannot accept."""
 
 
 #: Python functions that have a staged implementation (filled in by
-#: :mod:`parakeet.lib`); these must never be compiled from their own source
+#: `parakeet.lib`); these must never be compiled from their own source
 STAGED: dict = {}
 
 #: one representative function object per code object, so that a
-#: ``("fn", code, ...)`` key can be turned back into source
+#: `("fn", code, ...)` key can be turned back into source
 CODE_FUNCTIONS: dict[pytypes.CodeType, pytypes.FunctionType] = {}
 
 
@@ -109,7 +109,7 @@ _ABSTRACT_NP_TYPES = (
 
 
 def type_value(obj: Any) -> ScalarType | ComplexTypeVal | type | None:
-  """Normalise a dtype-like object; ``None`` if ``obj`` is not one."""
+  """Normalise a dtype-like object; `None` if `obj` is not one."""
   if obj is bool or obj is int or obj is float:
     return obj
   if obj is complex:
@@ -270,13 +270,13 @@ def _adapter_for_type(t: type):
 def classify_layout(arr: np.ndarray) -> tuple:
   """Classify an array's memory layout into the 4-state LayoutKey lattice:
 
-  - ``("P", order)``: packed (dense, zero gaps) with axes ordered outermost to
-    innermost; ``C`` is ``("P", (0, 1, ..., r-1))`` and ``F`` / ``A.T`` is
-    ``("P", (r-1, ..., 0))``. Zero runtime strides are passed.
-  - ``("U", axis)``: general outer runtime strides, statically unit stride (1)
-    on ``axis`` (e.g. pitched slices ``A[:, :k]`` or broadcast/reversed outer
+  - `("P", order)`: packed (dense, zero gaps) with axes ordered outermost to
+    innermost; `C` is `("P", (0, 1, ..., r-1))` and `F` / `A.T` is
+    `("P", (r-1, ..., 0))`. Zero runtime strides are passed.
+  - `("U", axis)`: general outer runtime strides, statically unit stride (1)
+    on `axis` (e.g. pitched slices `A[:, :k]` or broadcast/reversed outer
     views with contiguous inner rows).
-  - ``("S",)``: general discontiguous layout; all strides passed at runtime.
+  - `("S",)`: general discontiguous layout; all strides passed at runtime.
   """
   ndim = arr.ndim
   flags = arr.flags
@@ -371,7 +371,7 @@ class _DeferredCopy:
   """Deferred contiguous/aligned copy of an interleaved or unaligned NumPy array leaf.
 
   Avoids eagerly deinterleaving/copying dead fields of external NumPy structured
-  AoS arrays before ``Specialization.live_fields`` confirms the leaf is live.
+  AoS arrays before `Specialization.live_fields` confirms the leaf is live.
   """
 
   __slots__ = ("original", "dtype", "shape", "ndim", "size", "itemsize", "nbytes", "strides", "_materialized")
@@ -412,7 +412,7 @@ class _DeferredCopy:
 
 @contextmanager
 def defer_copy_scope():
-  """Defer contiguous/aligned copies of interleaved AoS fields until ``LiveFields`` pruning."""
+  """Defer contiguous/aligned copies of interleaved AoS fields until `LiveFields` pruning."""
   prev = getattr(_active, "defer_copies", None)
   if prev is not None:
     yield prev
@@ -454,9 +454,9 @@ def adapt_scope():
 
 
 def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
-  """Return the type key of ``value`` and append its runtime leaves to ``leaves``.
+  """Return the type key of `value` and append its runtime leaves to `leaves`.
 
-  ``fixups`` (if given) collects ``(original, converted)`` array pairs for
+  `fixups` (if given) collects `(original, converted)` array pairs for
   inputs that had to be copied into a supported layout, so the caller can copy
   mutations back.
   """
@@ -824,7 +824,7 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
 
 
 def describe(key: Key) -> str:
-  """Human-readable rendering of a type key (for messages and ``repr``)."""
+  """Human-readable rendering of a type key (for messages and `repr`)."""
   tag = key[0]
   if tag == "s":
     t = key[1]
@@ -888,9 +888,9 @@ def count_leaves(key: Key) -> int:
 
 
 def with_static_leaves(key: Key, leaves: list, static: frozenset[int], _pos: list | None = None) -> Key:
-  """Rewrite ``key`` so that the scalar leaves whose indices are in ``static``
-  become compile-time constants (``("c", type, value)``).  An entry
-  ``(index, k)`` does the same for dimension ``k`` of the array leaf ``index``."""
+  """Rewrite `key` so that the scalar leaves whose indices are in `static`
+  become compile-time constants (`("c", type, value)`).  An entry
+  `(index, k)` does the same for dimension `k` of the array leaf `index`."""
   pos = _pos if _pos is not None else [0]
   tag = key[0]
   if tag == "s":

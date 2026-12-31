@@ -2736,7 +2736,7 @@ PRELUDE = _PRELUDE_TEMPLATE.replace(
 
 # ---------------------------------------------------------------------------
 # The shared runtime library: one per process and threading strategy.  Modules
-# receive a pointer to ``parakeet_rt_parallel_for`` on every call, so compiled code
+# receive a pointer to `parakeet_rt_parallel_for` on every call, so compiled code
 # never links against a threading runtime itself.
 # ---------------------------------------------------------------------------
 

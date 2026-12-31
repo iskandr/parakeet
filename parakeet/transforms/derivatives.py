@@ -4,7 +4,7 @@ expression trees.
 A scalar computation in the IR is already its own record: an expression
 tree whose leaves are constants, variables and loads.  Differentiating it
 needs no tape, only a walk from the root that multiplies by one partial
-derivative per edge.  :func:`backprop` does that walk; what the leaves mean
+derivative per edge.  `backprop` does that walk; what the leaves mean
 (a differentiated variable, an element of a differentiated array, a
 constant) is the caller's business.
 """
@@ -22,47 +22,47 @@ from ..syntax.ops import cast, prim
 
 
 def _f(op: str, t: ScalarType, *args: Expr) -> Expr:
-  """Build a float primitive ``op`` after casting all operands to ``t``."""
+  """Build a float primitive `op` after casting all operands to `t`."""
   return prim(op, tuple(cast(a, t) for a in args), t)
 
 
 def _c(value: float, t: ScalarType) -> Const:
-  """Return a typed floating-point constant of type ``t``."""
+  """Return a typed floating-point constant of type `t`."""
   return Const(value, t)
 
 
 def _gt0(x: Expr) -> Expr:
-  """Boolean predicate ``x > 0`` in ``x``'s scalar type."""
+  """Boolean predicate `x > 0` in `x`'s scalar type."""
   return prim("gt", (x, Const(0.0, x.type)), Bool)
 
 
 def _lt0(x: Expr) -> Expr:
-  """Boolean predicate ``x < 0`` in ``x``'s scalar type."""
+  """Boolean predicate `x < 0` in `x`'s scalar type."""
   return prim("lt", (x, Const(0.0, x.type)), Bool)
 
 
 def _sign(x: Expr, t: ScalarType) -> Expr:
-  """Branchless sign function returning ``-1``, ``0``, or ``+1`` in type ``t``."""
+  """Branchless sign function returning `-1`, `0`, or `+1` in type `t`."""
   return ops.select(_gt0(x), _c(1.0, t), ops.select(_lt0(x), _c(-1.0, t), _c(0.0, t)))
 
 
 def _recip(x: Expr, t: ScalarType) -> Expr:
-  """Reciprocal ``1 / x`` in type ``t``."""
+  """Reciprocal `1 / x` in type `t`."""
   return _f("div", t, _c(1.0, t), x)
 
 
 def _one_minus_square(x: Expr, t: ScalarType) -> Expr:
-  """Compute ``1 - x*x`` (shared by ``arcsin``, ``arccos``, ``tanh``, ``arctanh``)."""
+  """Compute `1 - x*x` (shared by `arcsin`, `arccos`, `tanh`, `arctanh`)."""
   return _f("sub", t, _c(1.0, t), _f("mul", t, x, x))
 
 
 def _one_plus_square(x: Expr, t: ScalarType) -> Expr:
-  """Compute ``1 + x*x`` (shared by ``tan``, ``arctan``, ``arcsinh``)."""
+  """Compute `1 + x*x` (shared by `tan`, `arctan`, `arcsinh`)."""
   return _f("add", t, _c(1.0, t), _f("mul", t, x, x))
 
 
 def _pow(args, r, t):
-  """Partials of ``a ** b`` with zero-exponent and non-positive-base guards."""
+  """Partials of `a ** b` with zero-exponent and non-positive-base guards."""
   a, b = args
   if isinstance(b, Const) and b.value == 0:
     return (None, None)
@@ -76,7 +76,7 @@ def _pow(args, r, t):
 
 
 def _first_wins(op: str):
-  """Subgradient rule for binary ``min`` / ``max`` breaking ties in favor of the first operand."""
+  """Subgradient rule for binary `min` / `max` breaking ties in favor of the first operand."""
 
   def partials(args, r, t):
     a, b = args
@@ -87,14 +87,14 @@ def _first_wins(op: str):
 
 
 def _atan2(args, r, t):
-  """Partials of ``arctan2(y, x)``: ``(x / (x^2 + y^2), -y / (x^2 + y^2))``."""
+  """Partials of `arctan2(y, x)`: `(x / (x^2 + y^2), -y / (x^2 + y^2))`."""
   y, x = args
   d = _f("add", t, _f("mul", t, x, x), _f("mul", t, y, y))
   return (_f("div", t, x, d), _f("neg", t, _f("div", t, y, d)))
 
 
 def _gauss(sign: float):
-  """Partial derivative of ``erf`` (``sign=+1``) or ``erfc`` (``sign=-1``)."""
+  """Partial derivative of `erf` (`sign=+1`) or `erfc` (`sign=-1`)."""
 
   def partials(args, r, t):
     (a,) = args
@@ -105,7 +105,7 @@ def _gauss(sign: float):
 
 
 def _digamma_expr(x: Expr, t: ScalarType) -> Expr:
-  """Branchless float32/float64 digamma ``psi(x) = d/dx lgamma(x)`` via reflection,
+  """Branchless float32/float64 digamma `psi(x) = d/dx lgamma(x)` via reflection,
   8-step recurrence shift, and 7-term Bernoulli asymptotic series (accurate to < 1e-15 in float64).
 
   Uses only elementary arithmetic/transcendentals so it runs identically on CPU, CUDA, PTX,
@@ -202,16 +202,16 @@ _SPELLING = {"lgamma": "math.lgamma", "tgamma": "math.gamma"}
 
 
 def is_float(e: Expr) -> bool:
-  """Return ``True`` when scalar expression ``e`` has a floating-point type."""
+  """Return `True` when scalar expression `e` has a floating-point type."""
   return isinstance(e.type, ScalarType) and e.type.kind == "f"
 
 
-# ops whose partial-derivative rule reads the result expression ``r``
+# ops whose partial-derivative rule reads the result expression `r`
 _USES_RESULT = frozenset({"div", "pow", "sqrt", "cbrt", "exp", "exp2", "expm1", "tan", "tanh", "hypot", "tgamma"})
 
 
 def partials(el, e: Prim, r: Expr | None = None):
-  """Look up and evaluate the partial derivatives of primitive ``e`` (reusing ``r`` when given)."""
+  """Look up and evaluate the partial derivatives of primitive `e` (reusing `r` when given)."""
   rule = PARTIALS.get(e.op)
   if rule is None:
     raise el.error(UnsupportedError, f"the derivative of {_SPELLING.get(e.op, e.op)} is not implemented")
@@ -221,12 +221,12 @@ def partials(el, e: Prim, r: Expr | None = None):
 
 
 def backprop(el, root: Expr, seed: Expr, on_var: Callable, on_load: Callable, live: Callable | None = None) -> None:
-  """Push ``seed`` (the adjoint of ``root``) down to the leaves of ``root``.
+  """Push `seed` (the adjoint of `root`) down to the leaves of `root`.
 
-  ``on_var(v, adjoint)`` is called once per variable reached, with its total
+  `on_var(v, adjoint)` is called once per variable reached, with its total
   adjoint, and returns the expression that defines the variable when the
-  walk should continue through it.  ``on_load(load, adjoint)`` is called for
-  every load.  ``live(e)`` may prune subtrees that cannot reach a leaf of
+  walk should continue through it.  `on_load(load, adjoint)` is called for
+  every load.  `live(e)` may prune subtrees that cannot reach a leaf of
   interest.  Statements needed to compute adjoints go to the current block.
   """
   pending: dict[int, list[Expr]] = {}
@@ -234,7 +234,7 @@ def backprop(el, root: Expr, seed: Expr, on_var: Callable, on_load: Callable, li
   memo: dict[int, Expr] = {}
 
   def eval_once(e: Expr) -> Expr:
-    """Bind ``e`` (and any inner ops that need their result) once bottom-up."""
+    """Bind `e` (and any inner ops that need their result) once bottom-up."""
     hit = memo.get(id(e))
     if hit is not None:
       return hit
@@ -305,10 +305,10 @@ def pushforward(
   tangent_load: Callable[[Load], Expr | None],
   bound: Var | None = None,
 ) -> Expr | None:
-  """Forward-mode pushforward of scalar expression tree ``root``.
+  """Forward-mode pushforward of scalar expression tree `root`.
 
-  Reuses :data:`PARTIALS` so forward and reverse scalar rules stay in one place.
-  Returns ``None`` when ``root`` has an exact structural zero tangent.
+  Reuses `PARTIALS` so forward and reverse scalar rules stay in one place.
+  Returns `None` when `root` has an exact structural zero tangent.
   """
   memo: dict[int, Expr | None] = {}
   val_memo: dict[int, Expr] = {}

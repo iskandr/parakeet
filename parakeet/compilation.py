@@ -25,7 +25,7 @@ core_op_outline_count: int = 0
 
 
 def reset_core_op_stats() -> None:
-  """Reset global Tier-1 ``@core_op`` compile and cache hit/miss counters."""
+  """Reset global Tier-1 `@core_op` compile and cache hit/miss counters."""
   global core_op_compile_count, core_op_cache_hits, core_op_cache_misses
   global core_op_inline_count, core_op_outline_count
   with _lock:
@@ -37,7 +37,7 @@ def reset_core_op_stats() -> None:
 
 
 def get_core_op_stats() -> dict[str, int]:
-  """Return a snapshot of global Tier-1 ``@core_op`` compile and cache counters."""
+  """Return a snapshot of global Tier-1 `@core_op` compile and cache counters."""
   with _lock:
     return {
       "core_op_compile_count": core_op_compile_count,
@@ -49,7 +49,7 @@ def get_core_op_stats() -> dict[str, int]:
 
 
 def record_core_op_event(event: str) -> None:
-  """Record a Tier-1 ``@core_op`` event (``'compile'``, ``'hit'``, ``'miss'``, ``'inline'``, ``'outline'``)."""
+  """Record a Tier-1 `@core_op` event (`'compile'`, `'hit'`, `'miss'`, `'inline'`, `'outline'`)."""
   global core_op_compile_count, core_op_cache_hits, core_op_cache_misses
   global core_op_inline_count, core_op_outline_count
   with _lock:
@@ -135,7 +135,7 @@ def measure_compilation() -> Iterator[dict[str, float | int]]:
 
 
 def record_spec_disk_hit(start: float, stop: float, spec=None) -> None:
-  """Record a frontend ``@par.jit`` specialization disk cache hit and load span."""
+  """Record a frontend `@par.jit` specialization disk cache hit and load span."""
   with _lock:
     if spec is not None:
       stats = getattr(spec, "_compilation", None)
@@ -150,7 +150,7 @@ def record_spec_disk_hit(start: float, stop: float, spec=None) -> None:
 
 
 def record_spec_disk_miss(spec=None) -> None:
-  """Record a frontend ``@par.jit`` specialization disk cache miss."""
+  """Record a frontend `@par.jit` specialization disk cache miss."""
   with _lock:
     if spec is not None:
       stats = getattr(spec, "_compilation", None)

@@ -1,23 +1,25 @@
 """Algebraic rewrite inspector and compatibility namespace for Parakeet operators.
 
-All data-parallel operators (``map``, ``imap``, ``ireduce``, ``allpairs``,
-``fold``, ``scan``, ``scatter_add``, ``grad``, ``value_and_grad``) and
-:func:`show_rewrite` are exported directly on the top-level :mod:`parakeet`
-module and work both inside ``@parakeet.jit`` and directly from Python::
+All data-parallel operators (`map`, `imap`, `ireduce`, `allpairs`,
+`fold`, `scan`, `scatter_add`, `grad`, `value_and_grad`) and
+`show_rewrite` are exported directly on the top-level `parakeet`
+module and work both inside `@parakeet.jit` and directly from Python:
 
-    import parakeet as par
+```python
+import parakeet as par
 
-    @par.jit
-    def tropical_min_plus(a, b):
-        m, k = a.shape
-        _, n = b.shape
-        return par.imap(
-            lambda i, j: par.ireduce(lambda r: a[i, r] + b[r, j], k, combine=par.minimum),
-            (m, n),
-        )
+@par.jit
+def tropical_min_plus(a, b):
+    m, k = a.shape
+    _, n = b.shape
+    return par.imap(
+        lambda i, j: par.ireduce(lambda r: a[i, r] + b[r, j], k, combine=par.minimum),
+        (m, n),
+    )
+```
 
 This module remains available as a thin compatibility alias (including compact
-dtype shorthands like ``f32`` / ``i64`` and ``kernel = parakeet.jit``).
+dtype shorthands like `f32` / `i64` and `kernel = parakeet.jit`).
 """
 
 from __future__ import annotations
@@ -279,12 +281,12 @@ def _detect_laws(
 
 
 def show_rewrite(fn, *args, backend: str | None = None, blas: bool = False, **opts) -> RewriteReport:
-  """Compile-only algebraic rewrite inspection for ``fn`` on the types of ``args``.
+  """Compile-only algebraic rewrite inspection for `fn` on the types of `args`.
 
   Works reliably on cold or warm specializations (including repeated calls and
   calls after ordinary execution), supports plain functions,
-  ``@parakeet.jit`` functions, and ``grad`` / ``value_and_grad`` wrappers without
-  executing ``fn`` or mutating global compiler state.
+  `@parakeet.jit` functions, and `grad` / `value_and_grad` wrappers without
+  executing `fn` or mutating global compiler state.
   """
   snapshots: dict[str, str] = {}
   counts: dict[str, tuple[int, int, int, int]] = {}
