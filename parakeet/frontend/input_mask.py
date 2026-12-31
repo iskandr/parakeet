@@ -147,52 +147,116 @@ class InputMask:
       out.append(pv)
     return tuple(out)
 
+  def match_and_project_key(self, raw_arg_keys: tuple) -> tuple[tuple, list[int]] | None:
+    """Safely check every mask guard against classified `raw_arg_keys` and project live leaves.
+
+    Returns `(proj_arg_keys, keep_arg_leaves)` on match, or `None` if any structural,
+    class, present-key/attr, or absent-key/attr guard fails. Used when raw Python inputs
+    went through `sig.classify` adapters (e.g. `pd.DataFrame`, `list[str]`, Arrow, Biotite)
+    so `extract_values` could not match pre-adaptation Python types directly.
+    """
+    from . import signature as sig
+
+    if len(raw_arg_keys) != len(self.args):
+      return None
+
+    keep_leaves: list[int] = []
+
+    def _walk(mask: MaskNode, key: tuple, leaf_base: int) -> Any:
+      if mask is KEEP_MASK:
+        n = sig.count_leaves(key)
+        keep_leaves.extend(range(leaf_base, leaf_base + n))
+        return key
+      if isinstance(mask, TupleMask):
+        if key[0] != "t" or len(key) - 1 != len(mask.items):
+          return _NO_MATCH
+        cur = leaf_base
+        out_items = []
+        for sub_m, sub_k in zip(mask.items, key[1:]):
+          sub_p = _walk(sub_m, sub_k, cur)
+          if sub_p is _NO_MATCH:
+            return _NO_MATCH
+          out_items.append(sub_p)
+          cur += sig.count_leaves(sub_k)
+        return ("t", *out_items)
+      if isinstance(mask, DictMask):
+        if key[0] != "rec" or type(key[1]) is not Record or key[1].cls is not dict:
+          return _NO_MATCH
+        rec: Record = key[1]
+        inner_tuple = key[2]
+        if inner_tuple[0] != "t" or len(inner_tuple) - 1 != len(rec.names):
+          return _NO_MATCH
+        field_info: dict[str, tuple[tuple, int]] = {}
+        cur = leaf_base
+        for fname, fk in zip(rec.names, inner_tuple[1:]):
+          field_info[fname] = (fk, cur)
+          cur += sig.count_leaves(fk)
+        for k in mask.present_keys:
+          if k not in field_info:
+            return _NO_MATCH
+        for k in mask.absent_keys:
+          if k in field_info:
+            return _NO_MATCH
+        out_items = []
+        for fname, sub_m in mask.fields:
+          info = field_info.get(fname)
+          if info is None:
+            return _NO_MATCH
+          sub_p = _walk(sub_m, info[0], info[1])
+          if sub_p is _NO_MATCH:
+            return _NO_MATCH
+          out_items.append(sub_p)
+        return ("t", *out_items)
+      if isinstance(mask, RecordMask):
+        if key[0] != "rec" or type(key[1]) is not Record or key[1].cls is not mask.cls:
+          return _NO_MATCH
+        rec = key[1]
+        inner_tuple = key[2]
+        if inner_tuple[0] != "t" or len(inner_tuple) - 1 != len(rec.names):
+          return _NO_MATCH
+        field_info = {}
+        cur = leaf_base
+        for fname, fk in zip(rec.names, inner_tuple[1:]):
+          field_info[fname] = (fk, cur)
+          cur += sig.count_leaves(fk)
+        for a in mask.present_attrs:
+          if a not in field_info and not hasattr(mask.cls, a):
+            return _NO_MATCH
+        for a in mask.absent_attrs:
+          if a in field_info or hasattr(mask.cls, a):
+            return _NO_MATCH
+        out_items = []
+        for fname, sub_m in mask.fields:
+          info = field_info.get(fname)
+          if info is None:
+            return _NO_MATCH
+          sub_p = _walk(sub_m, info[0], info[1])
+          if sub_p is _NO_MATCH:
+            return _NO_MATCH
+          out_items.append(sub_p)
+        return ("t", *out_items)
+      return _NO_MATCH
+
+    proj_keys: list[tuple] = []
+    pos = 0
+    for m, k in zip(self.args, raw_arg_keys):
+      pk = _walk(m, k, pos)
+      if pk is _NO_MATCH:
+        return None
+      proj_keys.append(pk)
+      pos += sig.count_leaves(k)
+    return tuple(proj_keys), keep_leaves
+
   def project_key_and_leaf_order(self, raw_arg_keys: tuple) -> tuple[tuple, list[int]]:
     """Project `raw_arg_keys` through this mask and return `(proj_arg_keys, keep_arg_leaves)`.
 
     The resulting `proj_arg_keys` matches `tuple(sig.classify(pv, ...) for pv in extract_values(values))`
     and `keep_arg_leaves` maps each projected leaf slot back to its raw argument leaf index.
     """
-    from . import signature as sig
-
-    keep_leaves: list[int] = []
-
-    def _walk(mask: MaskNode, key: tuple, leaf_base: int) -> tuple:
-      if mask is KEEP_MASK:
-        n = sig.count_leaves(key)
-        keep_leaves.extend(range(leaf_base, leaf_base + n))
-        return key
-      if isinstance(mask, TupleMask):
-        assert key[0] == "t" and len(key) - 1 == len(mask.items)
-        cur = leaf_base
-        out_items = []
-        for sub_m, sub_k in zip(mask.items, key[1:]):
-          out_items.append(_walk(sub_m, sub_k, cur))
-          cur += sig.count_leaves(sub_k)
-        return ("t", *out_items)
-      if isinstance(mask, (DictMask, RecordMask)):
-        assert key[0] == "rec" and type(key[1]) is Record
-        rec: Record = key[1]
-        inner_tuple = key[2]
-        assert inner_tuple[0] == "t" and len(inner_tuple) - 1 == len(rec.names)
-        field_info: dict[str, tuple[tuple, int]] = {}
-        cur = leaf_base
-        for fname, fk in zip(rec.names, inner_tuple[1:]):
-          field_info[fname] = (fk, cur)
-          cur += sig.count_leaves(fk)
-        out_items = []
-        for fname, sub_m in mask.fields:
-          fk, fbase = field_info[fname]
-          out_items.append(_walk(sub_m, fk, fbase))
-        return ("t", *out_items)
-      raise TypeError(f"unexpected mask node {mask!r}")
-
-    proj_keys: list[tuple] = []
-    pos = 0
-    for m, k in zip(self.args, raw_arg_keys):
-      proj_keys.append(_walk(m, k, pos))
-      pos += sig.count_leaves(k)
-    return tuple(proj_keys), keep_leaves
+    matched = self.match_and_project_key(raw_arg_keys)
+    if matched is None:
+      raise TypeError("raw_arg_keys does not match InputMask schema")
+    return matched
 
 
 # ---------------------------------------------------------------------------

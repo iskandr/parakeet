@@ -47,7 +47,7 @@ for backend and autodiff boundaries).
 A tuple of types passed to `isinstance` can contain a union. For example,
 `isinstance(x, (str, int | float))` accepts a string, integer or float
 when the input type is known during specialization.
-[Type matching](https://github.com/iskandr/parakeet/blob/v2.2.0/parakeet/lib/builtins_lib.py#L787)
+[Type matching](https://github.com/iskandr/parakeet/blob/v2.3.0/parakeet/lib/builtins_lib.py#L806)
 checks nested alternatives from left to right.
 
 Parakeet separates **static type/layout structure** (which enters the
@@ -70,12 +70,17 @@ binary serves arrays of length `1_000` and `1_000_000` without recompiling):
   (`UnitAxis`), or generally strided (`Strided`), unlocking contiguous SIMD
   loads, zero-copy views, and `cblas_?gemm` / `cublasLt` dispatch without
   copying.
-* **`DimInfo(lo, hi, align)` power-of-2 shape-bucket guards:** When a tiled or
+* **`DimInfo(lo, hi, align)` power-of-2 shape-bucket guards & per-function override:** When a tiled or
   GPU kernel queries dimension bounds or alignment (controlled by
-  `config.shape_specialization`), Parakeet guards only the queried dimensions
-  using a finite power-of-2 lattice `DimInfo(lo, hi, align)`. Aligned
-  dimensions in the same bucket share one branchless tiled binary rather than
-  recompiling per exact shape.
+  `config.shape_specialization` or per-function `@par.jit(shape_specialization=False)`), Parakeet
+  coalesces and guards only the queried dimensions using a finite power-of-2 lattice
+  `DimInfo(lo, hi, align)`. Aligned dimensions in the same bucket share one branchless tiled binary
+  rather than recompiling per exact shape.
+* **Dead record/dict field pruning before specialization:** Unused fields on dataclasses,
+  compile-time records, fixed-key dicts, and adapted columnar containers (`DataFrame`, `Table`,
+  `AlignmentBatch`) are pruned by `InputMask` prior to specialization, so varying unused metadata
+  fields or dictionary key insertion orders reuse the same compiled specialization without
+  recompiling.
 * **Symbolic shape lattice (`IndexFacts`) & type joining:** `IndexFacts`
   propagates proven equalities (`assert len(x) == len(y)`) and loop bounds
   (`0 <= i < n`) to elide redundant bounds checks and unlock sibling fusion.

@@ -550,6 +550,25 @@ if ! command -v uv >/dev/null 2>&1; then
   export PATH="$HOME/.local/bin:$PATH"
 fi
 
+sudo systemctl stop unattended-upgrades apt-daily.timer apt-daily-upgrade.timer apt-daily.service apt-daily-upgrade.service 2>/dev/null || true
+sudo systemctl mask unattended-upgrades apt-daily.timer apt-daily-upgrade.timer 2>/dev/null || true
+if [ "{tier}" = "gpu" ]; then
+  sudo apt-mark hold 'nvidia-*' 'libnvidia-*' 'cuda-*' >/dev/null 2>&1 || true
+fi
+_parakeet_on_exit() {{
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    echo "=== REMOTE EXIT DIAGNOSTICS (rc=$rc) ==="
+    df -h || true
+    free -h || true
+    if [ "{tier}" = "gpu" ]; then
+      nvidia-smi || true
+      sudo dmesg 2>/dev/null | grep -iE 'nvrm|xid|nvidia|oom|killed process' | tail -n 30 || true
+    fi
+  fi
+}}
+trap _parakeet_on_exit EXIT
+
 sudo apt-get update -qq && sudo apt-get install -y -qq gcc g++ zlib1g-dev libgomp1 python3-dev
 
 uv venv --python 3.12 "$VENV"
@@ -867,6 +886,7 @@ def run_tier(
       "tail -n 80 ~/parakeet-bench/run.log; "
       "exit $(cat ~/parakeet-bench/run.rc)"
     )
+    run_exc: subprocess.CalledProcessError | None = None
     for attempt in range(1, 21):
       proc = subprocess.run(
         [
@@ -893,8 +913,9 @@ def run_tier(
         )
         time.sleep(10)
         continue
-      raise subprocess.CalledProcessError(proc.returncode, proc.args)
-    for fname in ("timings.json", "hardware.txt"):
+      run_exc = subprocess.CalledProcessError(proc.returncode, proc.args)
+      break
+    for fname in ("run.log", "timings.json", "hardware.txt"):
       subprocess.run(
         [
           gcloud,
@@ -909,6 +930,8 @@ def run_tier(
         ],
         check=False,
       )
+    if run_exc is not None:
+      raise run_exc
     hw_path = out_dir / f"{tier}_hardware.txt"
     hw_text = hw_path.read_text(encoding="utf-8").strip() if hw_path.is_file() else ""
     detected_gpu = hw_text.splitlines()[0].split(",")[0].strip() if (tier == "gpu" and hw_text) else None

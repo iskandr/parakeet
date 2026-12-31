@@ -212,7 +212,7 @@ where Parakeet leads and where other tools are faster.
 
 ![Exact 1-NN search on A100 and 32-core CPU](docs/assets/bench-suite-1nn-gpu-cpu.svg)
 
-The v2.2.0 release report includes warmed timings, first-call costs, and individual
+The v2.3.0 release report includes warmed timings, first-call costs, and individual
 measurements across all 85 workloads on matched NVIDIA A100 and 32-core CPU
 tiers (plus multi-GPU scaling across Hopper H100/H200 and Blackwell B200),
 with symmetric device-agnostic PyTorch and JAX comparators alongside

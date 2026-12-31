@@ -414,3 +414,95 @@ def test_masked_specialization_algebra_and_streaming_plan_introspection():
   assert hit is not None
   np.testing.assert_allclose(dict_diff({"b": b, "a": a, "extra": a * 0.0}), a - b)
   assert len(dict_diff.specializations) == 1
+
+
+def test_adapted_inputs_hit_masked_cache_without_recompiling(tmp_path):
+  """Adapted inputs (list[str], pandas DataFrame/Series/Categorical, Arrow) must hit
+  the masked specialization cache on warm calls without recompiling (#895)."""
+
+  @par.jit
+  def sum_str_bytes(strs):
+    return np.sum(strs.values)
+
+  s1 = ["ACGT", "TGCA", "GGGG"]
+  s2 = ["AA", "CCCC", "TTT"]
+  assert int(sum_str_bytes(s1)) == sum(sum(x.encode("ascii")) for x in s1)
+  sp_s = sum_str_bytes.specialize(s1)
+  with par.measure_compilation() as rep:
+    assert int(sum_str_bytes(s1)) == sum(sum(x.encode("ascii")) for x in s1)
+    assert int(sum_str_bytes(s2)) == sum(sum(x.encode("ascii")) for x in s2)
+  assert rep["specializations"] == 0
+  assert sum_str_bytes.specialize(s2) is sp_s
+  assert len(sum_str_bytes.specializations) == 1
+
+  # Cross-process disk cache hit for adapted list[str]
+  cache_dir = tmp_path / "adapted_cache"
+  mod_file = tmp_path / "adapted_mod_895.py"
+  mod_file.write_text(
+    "import numpy as np\n"
+    "import parakeet as par\n\n"
+    "@par.jit(backend='c')\n"
+    "def sum_bytes(strs):\n"
+    "  return np.sum(strs.values)\n",
+    encoding="utf-8",
+  )
+  runner = (
+    "import json, sys, parakeet as par\n"
+    f"sys.path.insert(0, {str(tmp_path)!r})\n"
+    "import adapted_mod_895 as m\n"
+    "with par.measure_compilation() as rep:\n"
+    "  val = int(m.sum_bytes(['ACGT', 'TT']))\n"
+    "  val2 = int(m.sum_bytes(['GGGG']))\n"
+    "print(json.dumps({'v1': val, 'v2': val2, 'specs': len(m.sum_bytes.specializations), "
+    "'hits': rep['spec_disk_cache_hits'], 'misses': rep['spec_disk_cache_misses']}))\n"
+  )
+  env = {
+    **os.environ,
+    "PARAKEET_CACHE_DIR": str(cache_dir),
+    "PARAKEET_DISK_CACHE": "1",
+    "PARAKEET_VERIFY_CONTRACTS": "0",
+    "PARAKEET_VERIFY_ANALYSIS": "0",
+    "PYTHONPATH": str(os.getcwd()),
+  }
+  p1 = subprocess.run([sys.executable, "-c", runner], env=env, capture_output=True, text=True)
+  assert p1.returncode == 0, f"stdout={p1.stdout}\nstderr={p1.stderr}"
+  d1 = json.loads(p1.stdout.strip().splitlines()[-1])
+  assert d1["specs"] == 1
+  p2 = subprocess.run([sys.executable, "-c", runner], env=env, capture_output=True, text=True)
+  assert p2.returncode == 0, f"stdout={p2.stdout}\nstderr={p2.stderr}"
+  d2 = json.loads(p2.stdout.strip().splitlines()[-1])
+  assert d2["specs"] == 1
+  assert d2["hits"] == 1
+  assert d2["misses"] == 0
+
+  pd = pytest.importorskip("pandas")
+
+  @par.jit
+  def sum_df_col(df):
+    return np.sum(df["a"])
+
+  df1 = pd.DataFrame({"a": np.array([1.0, 2.0, 3.0]), "dead1": np.zeros(3)})
+  df2 = pd.DataFrame({"a": np.array([4.0, 5.0, 6.0, 7.0]), "dead2": np.ones(4), "dead3": np.arange(4)})
+  assert float(sum_df_col(df1)) == pytest.approx(6.0)
+  sp_df = sum_df_col.specialize(df1)
+  with par.measure_compilation() as rep_df:
+    assert float(sum_df_col(df1)) == pytest.approx(6.0)
+    assert float(sum_df_col(df2)) == pytest.approx(22.0)
+  assert rep_df["specializations"] == 0
+  assert sum_df_col.specialize(df2) is sp_df
+  assert len(sum_df_col.specializations) == 1
+
+  @par.jit
+  def cat_code_sum(cat):
+    return np.sum(cat.codes)
+
+  cat1 = pd.Categorical(["x", "y", "x", "z"])
+  cat2 = pd.Categorical(["a", "b", "b", "a", "c"])
+  c1 = int(cat_code_sum(cat1))
+  sp_cat = cat_code_sum.specialize(cat1)
+  with par.measure_compilation() as rep_cat:
+    assert int(cat_code_sum(cat1)) == c1
+    assert int(cat_code_sum(cat2)) == int(np.sum(cat2.codes))
+  assert rep_cat["specializations"] == 0
+  assert cat_code_sum.specialize(cat2) is sp_cat
+  assert len(cat_code_sum.specializations) == 1
