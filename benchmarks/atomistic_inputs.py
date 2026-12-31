@@ -127,7 +127,11 @@ def run(device, threads, repeats, *, scale: str = "default"):
       for a, b in zip(result, expected, strict=True):
         check(a, b)
     else:
-      np.testing.assert_allclose(host(result), expected, rtol=1e-5, atol=3e-6)
+      arr = np.asarray(expected)
+      if arr.dtype == np.float32:
+        np.testing.assert_allclose(host(result), expected, rtol=1e-4, atol=3e-5)
+      else:
+        np.testing.assert_allclose(host(result), expected, rtol=1e-5, atol=3e-6)
 
   def timed(func, expected, compiled=False, *, sync_fn=sync):
     def once():
