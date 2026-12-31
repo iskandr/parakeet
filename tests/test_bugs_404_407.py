@@ -10,7 +10,7 @@ from parakeet import pandas as ppd
 from parakeet import xarray as pxr
 from parakeet.arrow import Table
 from parakeet.ragged import RaggedArray
-from parakeet.table_index import RowLabels
+from parakeet.frontend.table_index import RowLabels
 
 
 def test_parakeet_series_idxmin_idxmax_return_index_labels_404():

@@ -9,7 +9,7 @@ from .backends.device import DeviceArray
 from .dlpack import from_dlpack
 from .errors import UnsupportedError
 from .frontend.decorators import macro
-from .labeled_time import RESOLUTION, TICKS, calendar_label, tick_parts
+from .frontend.labeled_time import RESOLUTION, TICKS, calendar_label, tick_parts
 from .lib.adverbs import imap
 from .syntax import ops
 from .syntax.values import PyFunc

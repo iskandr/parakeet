@@ -63,9 +63,9 @@ alongside types, ranks, symbolic shapes, and memory layouts, exposed via
 [`Specialization.algebra`](api.md#parakeet.Specialization.algebra),
 [`Specialization.algebraic_signature`](api.md#parakeet.Specialization.algebraic_signature),
 and [`par.algebraic_signature`](api.md#parakeet.algebraic_signature) (returning an
-[`AlgebraicSignature`](api.md#parakeet.AlgebraicSignature) with per-operator
-[`OperatorAlgebraicProfile`](api.md#parakeet.OperatorAlgebraicProfile) and qualified
-[`PropertyProof`](api.md#parakeet.PropertyProof) objects).
+[`AlgebraicSignature`](api.md#parakeet.compiler.AlgebraicSignature) with per-operator
+[`OperatorAlgebraicProfile`](api.md#parakeet.compiler.OperatorAlgebraicProfile) and qualified
+[`PropertyProof`](api.md#parakeet.compiler.PropertyProof) objects).
 
 `parakeet/transforms/algebraic_properties.py` analyzes arbitrary scalar and
 structured combiners — including user lambdas, `@dataclass` states, and

@@ -13,7 +13,7 @@ from parakeet.frontend import source as src_mod
 from parakeet.ndtypes import BufType, Float32, Int64
 from parakeet.ragged import RaggedArray
 from parakeet.syntax import ir, ops
-from parakeet.table_index import RowLabels
+from parakeet.frontend.table_index import RowLabels
 from parakeet.transforms import analysis, outline
 
 

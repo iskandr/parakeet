@@ -95,7 +95,7 @@ Supported dtypes across the PyTorch boundary: `float16`, `bfloat16` (via
 
 To embed a pure Parakeet / NumPy kernel (such as a custom pairwise fold,
 segmented log-sum-exp, or wavefront DP) directly inside a PyTorch model,
-decorate it with [`@par.torch_op`](api.md#parakeet.torch_op):
+decorate it with [`@par.torch_op`](api.md#parakeet.torch.torch_op):
 
 ```python
 import numpy as np

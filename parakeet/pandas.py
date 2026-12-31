@@ -37,15 +37,7 @@ import numpy as np
 from . import arrow as _arrow
 from .arrow import MaskedArray, Table
 from .encoded import EncodedArray, _ragged_matches
-from .index import FrozenHashTable
-from .lib.adverbs import imap as _pimap
-from .lib.adverbs import map as _pmap
-from .lib.adverbs import scan as _pscan
-from .lib.adverbs import scatter_reduce
-from .lib.index_lib import scatter_permutation as _scatter_perm
-from .lib.table_expressions import register_expressions
-from .ragged import RaggedArray
-from .table_index import (
+from .frontend.table_index import (
   RangeAxis,
   RowLabels,
   from_index,
@@ -56,6 +48,14 @@ from .table_index import (
   shared_labels,
   to_index,
 )
+from .index import FrozenHashTable
+from .lib.adverbs import imap as _pimap
+from .lib.adverbs import map as _pmap
+from .lib.adverbs import scan as _pscan
+from .lib.adverbs import scatter_reduce
+from .lib.index_lib import scatter_permutation as _scatter_perm
+from .lib.table_expressions import register_expressions
+from .ragged import RaggedArray
 
 API_BASELINE: dict[str, str] = {
   "library": "pandas",

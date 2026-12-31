@@ -8,7 +8,7 @@ import pytest
 import parakeet as par
 from parakeet.arrow import Table
 from parakeet.pandas import DataFrame, Series, concat, cut, from_pandas, merge_asof, to_pandas
-from parakeet.table_index import RangeAxis, RowLabels
+from parakeet.frontend.table_index import RangeAxis, RowLabels
 from parakeet.xarray import DataArray
 
 

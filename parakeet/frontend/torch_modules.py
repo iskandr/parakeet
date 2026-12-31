@@ -6,9 +6,9 @@ import functools
 import inspect
 from dataclasses import dataclass, make_dataclass
 
-from .errors import UnsupportedError
-from .lib.adverbs import LibFunction
-from .torch import Tensor, conv1d, conv2d, torch_op
+from ..errors import UnsupportedError
+from ..lib.adverbs import LibFunction
+from ..torch import Tensor, conv1d, conv2d, torch_op
 
 
 def _sequential(self, input):
@@ -272,7 +272,7 @@ def _array_outputs(value):
 
 def from_module(module):
   """Expose a module as a functional parameter/buffer tree for staged array code."""
-  from .torch import from_torch
+  from ..torch import from_torch
 
   leaves = []
   layout = _layout(module, leaves, set())
@@ -293,7 +293,7 @@ _invoke_module = LibFunction("torch_module_forward", _invoke)
 
 @functools.lru_cache(maxsize=128)
 def _operation(layout, parameter_count, pos_spec, kw_spec, options):
-  from .api import jit
+  from ..api import jit
 
   schema = type(
     "ForwardSchema",

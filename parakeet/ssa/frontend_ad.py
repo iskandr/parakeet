@@ -24,7 +24,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from .. import config as _cfg
+from ..config import config as _config
 from ..errors import TypeInferenceError, UnsupportedError
 from ..ndtypes import BufType, Int64, ScalarType
 from ..ragged import RaggedArray
@@ -599,7 +599,7 @@ def _emit_or_lift_ssa(el, ir_fn: Function, *, run_loop_lift: bool = False) -> ss
     from .loop_lift import lift_ssa_loops
 
     has_legacy = bool((getattr(direct_fn, "_ssa_lift_stats", None) or {}).get("legacy_stmts"))
-    if lift_ssa_loops(direct_fn, for_ad=True) and _cfg.config.verify:
+    if lift_ssa_loops(direct_fn, for_ad=True) and _config.verify:
       verify_ssa(direct_fn, f"frontend_ad loop_lift ({ir_fn.name})", allow_legacy=has_legacy)
   return direct_fn
 
@@ -675,10 +675,10 @@ def _lift_and_check_ssa(primal_fn: Function, *, el=None) -> ssa.Function:
         if isinstance(lst, (ir.ForRange, ir.While)) and (bname := stmt_blame.get(id(lst))) is not None:
           if bname not in ("imap", "map", "vmap", "ragged_matmul"):
             raise UnsupportedError(f"cannot differentiate through {bname}(): its derivative is not implemented")
-  if _cfg.config.verify:
+  if _config.verify:
     verify_level(ssa_fn, LoweringLevel.VALUE_SSA, f"frontend_ad lift ({primal_fn.name})", allow_legacy=False)
   ssa_fn = pre_ad_simplify_ssa(ssa_fn)
-  if _cfg.config.verify:
+  if _config.verify:
     verify_level(ssa_fn, LoweringLevel.VALUE_SSA, f"frontend_ad simplify ({primal_fn.name})", allow_legacy=False)
   return ssa_fn
 
@@ -2675,10 +2675,10 @@ def differentiate(el, f, argnum, args: list, kwargs: dict, with_value: bool, wha
       unit_cotangent=True,
     )
     ad_stats.last_vjp_meta = getattr(ad_ssa_fn, "_ssa_ad_meta", None)
-    if _cfg.config.verify:
+    if _config.verify:
       verify_ssa(ad_ssa_fn, f"frontend_ad {what}", allow_legacy=False)
     ad_ir_fn = bufferize_ssa_to_ir(ad_ssa_fn, preserve_stop_grad=getattr(el, "_ssa_ad_ctx", None) is not None)
-    if _cfg.config.verify:
+    if _config.verify:
       verify_ir(ad_ir_fn, f"frontend_ad {what} post-bufferize")
 
     cot_seed = Const(1.0, raw_out.type.strong)
@@ -2780,7 +2780,7 @@ def vjp_apply(el, fn, primals, cotangent, what: str = "vjp"):
 
     ssa_fn = _lift_and_check_ssa(primal_fn, el=el)
     ad_ssa_fn = ssa_vjp(ssa_fn, wrt=wrt_indices, rematerialize=True, return_primals=True, name=f"{primal_fn.name}_vjp")
-    if _cfg.config.verify:
+    if _config.verify:
       verify_ssa(ad_ssa_fn, f"frontend_ad {what}", allow_legacy=False)
     ad_ir_fn = bufferize_ssa_to_ir(ad_ssa_fn, preserve_stop_grad=getattr(el, "_ssa_ad_ctx", None) is not None)
     if cot_shape_pairs:
@@ -2815,7 +2815,7 @@ def vjp_apply(el, fn, primals, cotangent, what: str = "vjp"):
         if len(ad_ir_fn.body) in checks_by_pos:
           new_body.extend(checks_by_pos[len(ad_ir_fn.body)])
         ad_ir_fn.body = new_body
-    if _cfg.config.verify:
+    if _config.verify:
       verify_ir(ad_ir_fn, f"frontend_ad {what} post-bufferize")
 
     inlined = _inline_ad_fn(el, ad_ir_fn, [*param_origs, *cot_actuals], ad_ssa_fn=ad_ssa_fn)
@@ -2936,10 +2936,10 @@ def jvp_call(el, fn, primals, tangents, what: str = "jvp"):
 
     ssa_fn = _lift_and_check_ssa(primal_fn, el=el)
     ad_ssa_fn = ssa_jvp(ssa_fn, wrt=wrt_indices, name=f"{primal_fn.name}_jvp")
-    if _cfg.config.verify:
+    if _config.verify:
       verify_ssa(ad_ssa_fn, f"frontend_ad {what}", allow_legacy=False)
     ad_ir_fn = bufferize_ssa_to_ir(ad_ssa_fn, preserve_stop_grad=getattr(el, "_ssa_ad_ctx", None) is not None)
-    if _cfg.config.verify:
+    if _config.verify:
       verify_ir(ad_ir_fn, f"frontend_ad {what} post-bufferize")
 
     tang_actuals = [tang_by_idx[idx] for idx in wrt_indices]
@@ -3056,10 +3056,10 @@ def hvp_call(el, fn, primals, tangents, argnum=None, what: str = "hvp"):
       name=f"{primal_fn.name}_vjp",
     )
     ad_ssa_fn = ssa_jvp(vjp_fn, wrt=all_jvp_indices, name=f"{primal_fn.name}_hvp")
-    if _cfg.config.verify:
+    if _config.verify:
       verify_ssa(ad_ssa_fn, f"frontend_ad {what}", allow_legacy=False)
     ad_ir_fn = bufferize_ssa_to_ir(ad_ssa_fn, preserve_stop_grad=getattr(el, "_ssa_ad_ctx", None) is not None)
-    if _cfg.config.verify:
+    if _config.verify:
       verify_ir(ad_ir_fn, f"frontend_ad {what} post-bufferize")
 
     cot_seed = Const(1.0, raw_out.type.strong)

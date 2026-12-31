@@ -4,8 +4,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .errors import UnsupportedError
-from .syntax import ops
+from ..errors import UnsupportedError
+from ..syntax import ops
 
 # Fixed-duration NumPy datetime units in nanoseconds. Xarray's supported
 # coordinate resolutions are seconds, milliseconds, microseconds and nanoseconds.

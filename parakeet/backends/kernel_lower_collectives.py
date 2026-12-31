@@ -877,7 +877,7 @@ def build_warp_reduce_kernel_fn(
   stage_opt: list[tuple[list[ir.Assign], list[ir.Stmt], list[ir.Expr], list[list[ir.Expr]]]] | None = None
   ep_opt: tuple[list[ir.Assign], list[ir.Stmt]] | None = None
   if can_hoist:
-    from .. import config
+    from ..config import config
 
     use_recip_hoist = bool(config.tensor_cores or config.fast_math)
     _all_w, stage_opt, ep_opt = hoist_warp_reduce_plan(plan, {v.uid for v in free}, use_recip_hoist=use_recip_hoist)

@@ -238,7 +238,7 @@ def _resolve_adapter(t: type):
 
     return from_xarray
   if any(base.__name__ == "Module" and base.__module__ == "torch.nn.modules.module" for base in t.__mro__):
-    from ..torch_modules import from_module
+    from .torch_modules import from_module
 
     return from_module
   if any(base.__name__ == "Tensor" and base.__module__ == "torch" for base in t.__mro__):
@@ -659,7 +659,7 @@ def classify(value: Any, leaves: list, fixups: list | None = None) -> Key:
 
     return classify(from_torch(value), leaves, fixups)
   if isinstance(value, np.datetime64):
-    from ..labeled_time import timestamp
+    from .labeled_time import timestamp
 
     return classify(timestamp(value), leaves, fixups)
   if isinstance(value, np.generic):
