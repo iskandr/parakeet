@@ -2933,6 +2933,68 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           return spec, proj_leaves, passed, proj_fixups, leaf_backing, proj_static
     return None
 
+  def _lookup_masked_classified(
+    self,
+    table: _Table,
+    arg_keys: tuple,
+    cell_keys: tuple,
+    leaves: list,
+    fixups: list,
+    leaf_backing: dict,
+    variant_base: tuple,
+    names: tuple,
+    eff_backend_name: str,
+    cfg_gen: int,
+  ):
+    """Masked specialization lookup against already-classified `(arg_keys, leaves)`.
+
+    Handles inputs whose raw Python types were adapted by `sig.classify` (such as
+    `pandas.DataFrame`, `pandas.Series`, `list[str]`, PyArrow arrays, or Biotite
+    structures), where pre-classification `extract_values` cannot match the adapted
+    `Record` class directly.
+    """
+    mask_bucket = (cfg_gen, eff_backend_name, names, cell_keys)
+    masks = table.masks.get(mask_bucket)
+    if not masks:
+      return None
+    n_raw_arg_leaves = sum(sig.count_leaves(k) for k in arg_keys)
+    cell_leaves = leaves[n_raw_arg_leaves:]
+    for mask in masks:
+      matched = mask.match_and_project_key(arg_keys)
+      if matched is None:
+        continue
+      raw_proj_arg_keys, keep_arg_leaves = matched
+      proj_leaves = [leaves[i] for i in keep_arg_leaves] + cell_leaves
+      proj_torch_cuda = any(
+        getattr(v, "__parakeet_torch_cuda__", False) for v in proj_leaves if isinstance(v, DeviceArray)
+      )
+      proj_variant = (*variant_base, proj_torch_cuda)
+      proj_type_key = (mask, proj_variant, raw_proj_arg_keys, cell_keys)
+      proj_static = table.static.get(proj_type_key, frozenset())
+      proj_full_key = (mask, proj_variant, *_rewrite_keys(raw_proj_arg_keys, cell_keys, proj_leaves, proj_static))
+      candidates = table.specs.get(proj_full_key)
+      if not candidates:
+        proj_backend = _backend_for_leaves(eff_backend_name, proj_leaves)
+        _, alt_variant, _ = self._variant_for(cfg_gen, proj_backend, names, proj_torch_cuda)
+        if alt_variant != proj_variant:
+          proj_type_key = (mask, alt_variant, raw_proj_arg_keys, cell_keys)
+          proj_static = table.static.get(proj_type_key, frozenset())
+          proj_full_key = (mask, alt_variant, *_rewrite_keys(raw_proj_arg_keys, cell_keys, proj_leaves, proj_static))
+          candidates = table.specs.get(proj_full_key)
+      if not candidates:
+        continue
+      if fixups:
+        live_ids = {id(lv) for lv in proj_leaves}
+        base_proj_fixups = [(orig, conv) for orig, conv in fixups if id(conv) in live_ids]
+      else:
+        base_proj_fixups = []
+      for spec in candidates:
+        proj_fixups = list(base_proj_fixups)
+        passed = self._match(spec, proj_leaves, proj_fixups)
+        if passed is not None:
+          return spec, proj_leaves, passed, proj_fixups, leaf_backing, proj_static
+    return None
+
   def _prepare(
     self,
     args: tuple,
@@ -3048,13 +3110,25 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           if not kwargs and bound_varying is None and not had_fixups and writeback is not _PYTHON_FALLBACK:
             self._install_mru(cfg_gen, eff_backend_name, table, spec, args, leaves, passed, static)
           return spec, passed, writeback
+    if bound_varying is None and table.masks:
+      mhit = self._lookup_masked_classified(
+        table, arg_keys, cell_keys, leaves, fixups, leaf_backing, variant_base, names, eff_backend_name, cfg_gen
+      )
+      if mhit is not None:
+        spec, proj_leaves, passed, proj_fixups, proj_backing, proj_static = mhit
+        had_fixups = bool(proj_fixups)
+        passed, writeback = self._finalize_fixups(
+          spec, passed, proj_fixups, proj_backing, allow_fallback=allow_fallback
+        )
+        if not kwargs and not had_fixups and writeback is not _PYTHON_FALLBACK:
+          self._install_mru(cfg_gen, eff_backend_name, table, spec, args, proj_leaves, passed, proj_static)
+        return spec, passed, writeback
     with _compile_lock:
       # another thread may have compiled this specialization while we waited
       if bound_varying is None and table.masks:
-        c_lv: list = []
-        c_fx: list = []
-        c_k = self._classify_closure_cells(c_lv, c_fx)
-        mhit = self._lookup_masked(table, values, names, c_k, c_lv, c_fx, eff_backend_name, cfg_gen)
+        mhit = self._lookup_masked_classified(
+          table, arg_keys, cell_keys, leaves, fixups, leaf_backing, variant_base, names, eff_backend_name, cfg_gen
+        )
         if mhit is not None:
           spec, proj_leaves, passed, proj_fixups, proj_backing, proj_static = mhit
           had_fixups = bool(proj_fixups)
@@ -3557,6 +3631,9 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     eff_backend_name: str,
     cfg_gen: int,
     t_start: float,
+    *,
+    raw_fixups: list | None = None,
+    raw_backing: dict | None = None,
   ):
     """Attempt a cross-process disk cache load using masked dead-field `.idx` candidates."""
     from .backends import spec_cache, toolchain
@@ -3569,6 +3646,21 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     store = backend.device_binary_store()
     live_classes = dict(base_dep_fp.live_classes)
     _collect_value_classes(values, live_classes)
+
+    def _collect_key_classes(k: tuple) -> None:
+      tag = k[0]
+      if tag == "t":
+        for sub in k[1:]:
+          _collect_key_classes(sub)
+      elif tag == "rec":
+        rec = k[1]
+        cls = getattr(rec, "cls", None)
+        if cls is not None:
+          live_classes[(getattr(cls, "__module__", "") or "", getattr(cls, "__qualname__", cls.__name__))] = cls
+        _collect_key_classes(k[2])
+
+    for rk in raw_arg_keys:
+      _collect_key_classes(rk)
     n_raw_arg_leaves = sum(sig.count_leaves(k) for k in raw_arg_keys)
     cell_leaves = raw_leaves[n_raw_arg_leaves:]
     raw_leaf_shapes = {
@@ -3593,20 +3685,32 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         ) = cand
         cand_mask = deserialize_input_mask(mask_ser, live_classes)
         proj_vals = cand_mask.extract_values(values)
-        if proj_vals is None:
-          continue
-        proj_leaves: list = []
-        proj_fixups: list = []
-        with sig.adapt_scope(), sig.defer_copy_scope():
-          raw_proj_arg_keys = tuple([sig.classify(pv, proj_leaves, proj_fixups) for pv in proj_vals])
-        if cell_leaves:
-          proj_leaves.extend(cell_leaves)
-        proj_backing: dict[int, tuple[np.ndarray, int]] = {}
-        proj_cell_keys = cell_keys
-        if proj_fixups:
-          raw_proj_arg_keys, proj_cell_keys, proj_backing = _resolve_overlapping_leaves(
-            raw_proj_arg_keys, cell_keys, proj_leaves, proj_fixups
-          )
+        if proj_vals is not None:
+          proj_leaves: list = []
+          proj_fixups: list = []
+          with sig.adapt_scope(), sig.defer_copy_scope():
+            raw_proj_arg_keys = tuple([sig.classify(pv, proj_leaves, proj_fixups) for pv in proj_vals])
+          if cell_leaves:
+            proj_leaves.extend(cell_leaves)
+          proj_backing: dict[int, tuple[np.ndarray, int]] = {}
+          proj_cell_keys = cell_keys
+          if proj_fixups:
+            raw_proj_arg_keys, proj_cell_keys, proj_backing = _resolve_overlapping_leaves(
+              raw_proj_arg_keys, cell_keys, proj_leaves, proj_fixups
+            )
+        else:
+          matched = cand_mask.match_and_project_key(raw_arg_keys)
+          if matched is None:
+            continue
+          raw_proj_arg_keys, keep_arg_leaves = matched
+          proj_leaves = [raw_leaves[i] for i in keep_arg_leaves] + cell_leaves
+          if raw_fixups:
+            live_ids = {id(lv) for lv in proj_leaves}
+            proj_fixups = [(orig, conv) for orig, conv in raw_fixups if id(conv) in live_ids]
+          else:
+            proj_fixups = []
+          proj_backing = dict(raw_backing) if raw_backing else {}
+          proj_cell_keys = cell_keys
         proj_torch_cuda = any(
           getattr(v, "__parakeet_torch_cuda__", False) for v in proj_leaves if isinstance(v, DeviceArray)
         )
@@ -3830,6 +3934,8 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
               eff_backend_name,
               cfg_gen,
               t_start,
+              raw_fixups=fixups,
+              raw_backing=leaf_backing,
             )
             if mloaded is not None:
               return mloaded
@@ -3886,6 +3992,9 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           if p_fx:
             p_ak, _, p_bk = _resolve_overlapping_leaves(p_ak, cell_keys, p_lv, p_fx)
           eff_leaves, eff_fixups, eff_backing = p_lv, p_fx, p_bk
+        else:
+          eff_ids = {id(lv) for lv in eff_leaves}
+          eff_fixups = [(orig, conv) for orig, conv in fixups if id(conv) in eff_ids]
       else:
         eff_fixups = []
         eff_backing = {}
