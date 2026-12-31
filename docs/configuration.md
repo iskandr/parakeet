@@ -32,6 +32,8 @@ Misspelled attribute names raise `AttributeError` listing every valid setting.
 | `opt_level` | `3` | – | C compiler optimization level (`-O3`) |
 | `fast_math` | `False` | – | Enable `-ffast-math` (may alter floating-point rounding) |
 | `cache_dir` | per-user cache | `PARAKEET_CACHE_DIR` | Directory for cached compiled binaries and CUBINs |
+| `disk_cache` | `True` | `PARAKEET_DISK_CACHE` | Persist frontend `@par.jit` specializations across processes under `user/specs/` (set `0` to disable) |
+| `cache_max_bytes` | `536870912` (512 MiB) | `PARAKEET_CACHE_MAX_BYTES` | Soft size ceiling for `user/` cache before bounded LRU eviction down to 80% (`0` / `"off"` disables eviction; `core/` is never evicted) |
 | `print_operators` | `False` | `PARAKEET_PRINT_OPERATORS` | Print operator IR before middle-end passes (0.x alias: `print_indexified_function`) |
 | `print_ir` | `False` | `PARAKEET_PRINT_IR` | Print lowered loop IR as functions compile |
 | `print_code` | `False` | `PARAKEET_PRINT_CODE` | Print generated C source as functions compile |

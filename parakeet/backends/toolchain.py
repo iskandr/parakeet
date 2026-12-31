@@ -141,7 +141,7 @@ def user_cache_dir() -> Path:
 
 
 def _unlink_tree_files(directory: Path) -> int:
-  """Delete every regular file inside ``directory``, returning the count removed."""
+  """Delete every regular file inside ``directory`` recursively, returning the count removed."""
   removed = 0
   if not directory.is_dir():
     return 0
@@ -151,6 +151,7 @@ def _unlink_tree_files(directory: Path) -> int:
         entry.unlink()
         removed += 1
       elif entry.is_dir():
+        removed += _unlink_tree_files(entry)
         shutil.rmtree(entry, ignore_errors=True)
     except OSError:
       pass
@@ -206,11 +207,11 @@ def clear_cache(*, include_core: bool = False) -> int:
   """
   n = 0
   cdir = cache_dir()
-  # 1. Clear user/ namespace (modules, workers, simulator libs, user CUBINs, failure dumps).
+  # 1. Clear user/ namespace (modules, workers, frontend specs, device bins, simulator libs, CUBINs, failure dumps).
   n += _clear_namespace_dir(
     cdir / "user",
     file_patterns=("parakeet_*", "pk_*", "failed_*"),
-    subdirs=("cuda_cubin", "exec_fallback"),
+    subdirs=("cuda_cubin", "exec_fallback", "specs", "device_bins", "workers"),
   )
   # 2. Clean any legacy flat files directly in root cache_dir() while preserving subdirs (core/, user/).
   seen_root: set[Path] = set()
@@ -336,21 +337,86 @@ def _darwin_arch_flags(kind: str, machine: str | None = None) -> tuple[str, ...]
   return ()
 
 
+_ORIG_IDENTIFY = _identify
+_ORIG_ACCEPTS = _accepts
+_ORIG_WHICH = shutil.which
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _probe_hw_token() -> str:
+  """Fast zero-subprocess host CPU/OS token for invalidating cached compiler probes."""
+  if sys.platform == "darwin":
+    from ..target import _sysctl_int, _sysctl_str
+
+    brand = _sysctl_str("machdep.cpu.brand_string")
+    fam = _sysctl_int(("hw.cpufamily",))
+    subfam = _sysctl_int(("hw.cpusubfamily",))
+    return f"darwin|{brand}|{fam}|{subfam}|{platform.release()}"
+  if sys.platform.startswith("linux"):
+    return f"linux|{_os_cpu_isa_fingerprint()}|{platform.release()}"
+  return f"{sys.platform}|{os.environ.get('PROCESSOR_IDENTIFIER', '')}|{platform.processor()}|{platform.release()}"
+
+
+def _cc_stat_token(path: str) -> str | None:
+  try:
+    real = os.path.realpath(path)
+    st = os.stat(real)
+    return f"{real}|{st.st_size}|{st.st_mtime_ns}"
+  except OSError:
+    return None
+
+
+def _probe_disk_get(kind_tag: str, key_str: str):
+  try:
+    from .spec_cache import decode_envelope
+
+    digest = hashlib.sha256(f"{kind_tag}\0{key_str}".encode()).hexdigest()[:20]
+    p = core_cache_dir() / f"parakeet_probe_{kind_tag}_{digest}.prk1"
+    if not p.is_file():
+      return None
+    _, _, payload = decode_envelope(p.read_bytes())
+    return payload
+  except Exception:  # noqa: BLE001
+    return None
+
+
+def _probe_disk_put(kind_tag: str, key_str: str, payload) -> None:
+  try:
+    from .spec_cache import _atomic_publish_immutable, encode_envelope
+
+    digest = hashlib.sha256(f"{kind_tag}\0{key_str}".encode()).hexdigest()[:20]
+    p = core_cache_dir() / f"parakeet_probe_{kind_tag}_{digest}.prk1"
+    _atomic_publish_immutable(p, encode_envelope(payload))
+  except Exception:  # noqa: BLE001
+    pass
+
+
 @functools.lru_cache(maxsize=8)
 def _probe_compiler(cc_setting: str | None) -> tuple[tuple[str, ...], str, str, str | None, bool, tuple[str, ...]]:
   """Discover and probe compiler binary capabilities once per compiler setting.
 
   Avoids re-spawning ``--version`` and flag-probe subprocesses whenever
   ``opt_level``, ``fast_math``, ``portable``, or ``cflags`` vary within the
-  same process.
+  same process, and persists verified probe results under ``core/`` keyed by
+  compiler binary stat metadata and host CPU/OS identity so fresh processes
+  skip repeated probe spawns.
   """
   tried = []
   machine = platform.machine().lower()
+  live_probe_cacheable = _identify is _ORIG_IDENTIFY and _accepts is _ORIG_ACCEPTS and shutil.which is _ORIG_WHICH
   for name in _candidates(cc_setting):
     path = shutil.which(name) or (name if os.path.exists(name) else None)
     if path is None:
       tried.append(f"{name}: not found")
       continue
+    probe_key: str | None = None
+    if live_probe_cacheable:
+      cc_tok = _cc_stat_token(path)
+      if cc_tok is not None:
+        probe_key = f"v1|{cc_tok}|{sys.platform}|{machine}|{':'.join(_host_libc_ver())}|{_probe_hw_token()}"
+        cached = _probe_disk_get("cc", probe_key)
+        if isinstance(cached, tuple) and len(cached) == 6:
+          return cached
     ident = _identify(path)
     if ident is None:
       tried.append(f"{name}: could not identify compiler")
@@ -358,7 +424,10 @@ def _probe_compiler(cc_setting: str | None) -> tuple[tuple[str, ...], str, str, 
     kind, version = ident
     cc = (path,)
     if kind == "msvc":
-      return cc, kind, version, None, False, ()
+      res = (cc, kind, version, None, False, ())
+      if probe_key is not None:
+        _probe_disk_put("cc", probe_key, res)
+      return res
     base_flags = ["-O0", "-std=gnu11", "-fwrapv", "-fno-strict-aliasing", "-fno-math-errno", "-fno-trapping-math", "-w"]
     if os.name != "nt":
       base_flags.append("-fPIC")
@@ -376,7 +445,10 @@ def _probe_compiler(cc_setting: str | None) -> tuple[tuple[str, ...], str, str, 
     native = "-mcpu=native" if machine in ("arm64", "aarch64") else "-march=native"
     native_flag = native if _accepts(cc, kind, [*arch_flags, native]) else None
     has_simd = _accepts(cc, kind, [*arch_flags, "-fopenmp-simd"])
-    return cc, kind, version, native_flag, has_simd, arch_flags
+    res = (cc, kind, version, native_flag, has_simd, arch_flags)
+    if probe_key is not None:
+      _probe_disk_put("cc", probe_key, res)
+    return res
   hint = {
     "darwin": "install the Xcode command line tools with `xcode-select --install`",
     "win32": "install MinGW-w64 gcc or LLVM clang and make sure it is on PATH "
@@ -510,6 +582,16 @@ def _resolve_native_cpu_isa(cc: tuple[str, ...], kind: str, target_flags: tuple[
   isolating heterogeneous nodes sharing an NFS cache from ``SIGILL``.
   """
   if kind in ("gcc", "clang"):
+    isa_key: str | None = None
+    if subprocess.run is _ORIG_SUBPROCESS_RUN and cc:
+      cc_tok = _cc_stat_token(cc[0])
+      if cc_tok is not None:
+        isa_key = (
+          f"v1|{cc_tok}|{kind}|{' '.join(target_flags)}|{sys.platform}|{platform.machine().lower()}|{_probe_hw_token()}"
+        )
+        cached = _probe_disk_get("isa", isa_key)
+        if isinstance(cached, str) and cached.startswith("isa:"):
+          return cached
     try:
       proc = subprocess.run(
         [*cc, *target_flags, "-dM", "-E", "-x", "c", "-"],
@@ -528,7 +610,10 @@ def _resolve_native_cpu_isa(cc: tuple[str, ...], kind: str, target_flags: tuple[
         )
         if macros:
           digest = hashlib.sha256("\n".join(macros).encode("utf-8")).hexdigest()[:16]
-          return f"isa:{digest}"
+          out = f"isa:{digest}"
+          if isa_key is not None:
+            _probe_disk_put("isa", isa_key, out)
+          return out
     except (OSError, subprocess.TimeoutExpired):
       pass
   return f"os:{_os_cpu_isa_fingerprint()}"
@@ -557,6 +642,7 @@ def supports_simd_pragmas() -> bool:
 
 def _publish_file(tmp_path: Path, dst: Path) -> None:
   """Atomically publish ``tmp_path`` to ``dst`` without clobbering an existing immutable inode."""
+  dst.parent.mkdir(parents=True, exist_ok=True)
   try:
     os.link(tmp_path, dst)
   except FileExistsError:
@@ -960,12 +1046,12 @@ def compile_shared(
     else _toolchain(config.cc, opt_level, config.fast_math, tuple(config.cflags), config.portable)
   )
   support_obj = None
-  if (
-    tc.kind not in ("gcc", "clang") or os.name == "nt" or extra_flags or output_path is not None or namespace == "core"
-  ):
+  if tc.kind not in ("gcc", "clang") or os.name == "nt" or extra_flags or namespace == "core":
     units = None
     entry_unit = None
     worker_specs = None
+  elif output_path is not None:
+    units = None
   digest = hashlib.sha256(
     "\0".join(
       [
@@ -982,7 +1068,12 @@ def compile_shared(
   if output_path is not None:
     out = Path(output_path)
     out.parent.mkdir(parents=True, exist_ok=True)
-    cdir = out.parent
+    ns_dir = core_cache_dir() if namespace == "core" else user_cache_dir()
+    try:
+      out.resolve().relative_to(ns_dir.resolve())
+      cdir = ns_dir
+    except ValueError:
+      cdir = out.parent
   else:
     cdir = core_cache_dir() if namespace == "core" else user_cache_dir()
     out = cdir / f"parakeet_{tag}_{digest}{tc.ext}"

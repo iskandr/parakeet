@@ -496,3 +496,45 @@ def test_cublas_lt_loader_uses_load_c_bridge_and_header_cache_key(tmp_path, monk
     assert "-lcublasLt" in captured["extra_flags"]
   finally:
     cuda_rt._load_cublas_lt.cache_clear()
+
+
+def test_portable_mode_isolates_jit_specializations_and_prewarm_o0_pch(tmp_path, monkeypatch):
+  """Regression test for #885: switching portable=False <-> True must select distinct
+  JIT specializations and prewarm the -O0 PCH with portable flags (no native arch flag)."""
+  from unittest.mock import patch
+
+  import numpy as np
+
+  monkeypatch.setattr(par.config, "cache_dir", str(tmp_path))
+
+  @par.jit(backend="c")
+  def plus_one_885(x):
+    return x + 1.0
+
+  x = np.arange(64.0)
+  with par.options(portable=False):
+    tc_nat = toolchain.get_toolchain()
+    spec_nat_1 = plus_one_885.specialize(x)
+    spec_nat_2 = plus_one_885.specialize(x)
+    assert spec_nat_1 is spec_nat_2
+
+  with par.options(portable=True):
+    tc_port = toolchain.get_toolchain()
+    spec_port_1 = plus_one_885.specialize(x)
+    spec_port_2 = plus_one_885.specialize(x)
+    assert spec_port_1 is spec_port_2
+
+    if tc_nat.flags != tc_port.flags:
+      assert spec_nat_1 is not spec_port_1
+      assert spec_nat_1.module.path != spec_port_1.module.path
+
+    with patch.object(toolchain, "_get_prelude_pch", wraps=toolchain._get_prelude_pch) as patched:
+      par.prewarm_core(targets=("cpu",), dtypes=())
+      o0_calls = [c.args[0].flags for c in patched.call_args_list if "-O0" in c.args[0].flags]
+      for flags in o0_calls:
+        assert "-march=native" not in flags and "-mcpu=native" not in flags
+
+  # Switching back to portable=False reuses the original native specialization cleanly.
+  with par.options(portable=False):
+    spec_nat_3 = plus_one_885.specialize(x)
+    assert spec_nat_3 is spec_nat_1

@@ -198,7 +198,8 @@ def test_outlined_core_ops_compile_once_across_callers_shapes_and_layouts(tmp_pa
   assert len(list(core_ops_dir.glob(f"core_op_group_index_*{tc.ext}"))) == 1
   assert len(list(core_ops_dir.glob(f"core_op_mat_all_finite_*{tc.ext}"))) == 1
   assert len(list(core_ops_dir.glob("core_op_*.meta.json"))) >= 3
-  assert len(list(user_dir.glob(f"parakeet_mod_*{tc.ext}"))) >= 6
+  user_mods = list(user_dir.glob(f"parakeet_mod_*{tc.ext}")) + list((user_dir / "specs").rglob(f"*{tc.ext}"))
+  assert len(user_mods) >= 6
 
 
 def test_core_op_disk_cache_hit_after_memory_clear(tmp_path, monkeypatch):

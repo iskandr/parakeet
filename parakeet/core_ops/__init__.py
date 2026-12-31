@@ -52,7 +52,7 @@ def _prepare_prewarm_target(raw_target: str):
     # 2. Unified PCH + -O3 support objects (pool.o, gemm.o, linalg.o).
     toolchain._module_support(tc, runtime_c.PRELUDE, uses_gemm=True, uses_linalg=True)
     if config.opt_level > 0 and tc.kind in ("gcc", "clang"):
-      tc0 = toolchain._toolchain(config.cc, 0, config.fast_math, tuple(config.cflags))
+      tc0 = toolchain._toolchain(config.cc, 0, config.fast_math, tuple(config.cflags), config.portable)
       toolchain._get_prelude_pch(tc0, "#define PARAKEET_WORKER_UNIT\n" + runtime_c.PRELUDE)
     backend = get_backend("multicore")
     prof = TargetProfile.for_device(None, config.tile_bytes)

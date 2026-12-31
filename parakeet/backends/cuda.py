@@ -3797,7 +3797,7 @@ def _resolve_spec_shape_hints(spec, arrays=()) -> dict[str, int]:
   outlined ``fn.subfunctions`` so ``compile_module`` can predict the single
   winning WMMA tile variant before launch.
   """
-  fn = getattr(spec, "function", None)
+  fn = getattr(spec, "_function", None) if hasattr(spec, "_function") else getattr(spec, "function", None)
   if fn is None:
     return {}
   vals: dict[str, int] = {}

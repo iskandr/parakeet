@@ -6005,7 +6005,7 @@ def _alloc_relevant_scalar_indices(spec: Any) -> frozenset[int] | None:
   cached = getattr(spec, "_alloc_relevant_scalar_indices", None)
   if cached is not None:
     return cached
-  fn = getattr(spec, "function", None)
+  fn = getattr(spec, "_function", None) if hasattr(spec, "_function") else getattr(spec, "function", None)
   if fn is None or not isinstance(fn, ir.Function):
     return None
 

@@ -19,13 +19,14 @@ from pathlib import Path
 
 from parakeet.backends import toolchain
 
-_PRUNE_SUFFIXES = (".pch", ".gch", ".exp", ".lib", ".pdb", ".c", ".cpp", ".h", ".tmp")
+_PRUNE_SUFFIXES = (".pch", ".gch", ".exp", ".lib", ".pdb", ".c", ".cpp", ".h", ".tmp", ".lock")
 _PRUNE_PREFIXES = ("failed_",)
 _PRESERVED_ROOT_SUBDIRS = frozenset({"core", "user"})
 _PRESERVED_NESTED_SUBDIRS: dict[str, frozenset[str]] = {
   "core": frozenset({"cuda_cubin", "core_ops"}),
-  "user": frozenset({"cuda_cubin"}),
+  "user": frozenset({"cuda_cubin", "specs", "device_bins", "workers"}),
 }
+_RECURSIVE_PRESERVED_SUBDIRS = frozenset({"specs", "device_bins", "workers"})
 
 
 def _run_text(cmd: list[str], timeout: float = 15.0) -> str:
@@ -125,12 +126,23 @@ def prune_cache_dir(cache_dir: Path) -> tuple[int, int, int]:
   kept = 0
   kept_bytes = 0
 
-  def _prune_dir(target: Path, allowed_subdirs: frozenset[str]) -> None:
+  def _prune_dir(target: Path, allowed_subdirs: frozenset[str] | None) -> None:
     nonlocal pruned, kept, kept_bytes
     for entry in list(target.iterdir()):
       if entry.is_dir():
-        if entry.name in allowed_subdirs:
-          nested = _PRESERVED_NESTED_SUBDIRS.get(entry.name, frozenset()) if target == cache_dir else frozenset()
+        if allowed_subdirs is None:
+          if entry.name.startswith(("parakeet_build_", "parakeet_pch_", "parakeet_nvcc_")):
+            shutil.rmtree(entry, ignore_errors=True)
+            pruned += 1
+          else:
+            _prune_dir(entry, None)
+        elif entry.name in allowed_subdirs:
+          if target == cache_dir:
+            nested: frozenset[str] | None = _PRESERVED_NESTED_SUBDIRS.get(entry.name, frozenset())
+          elif entry.name in _RECURSIVE_PRESERVED_SUBDIRS:
+            nested = None
+          else:
+            nested = frozenset()
           _prune_dir(entry, nested)
         else:
           shutil.rmtree(entry, ignore_errors=True)

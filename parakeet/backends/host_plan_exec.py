@@ -2379,7 +2379,7 @@ class HostPlanModule:
 
   def __init__(
     self,
-    fn: ir.Function,
+    fn: ir.Function | None,
     plan: HostPlan,
     *,
     params_plan: list[tuple],
@@ -2397,6 +2397,7 @@ class HostPlanModule:
   ) -> None:
     lib, path = load_host_plan_executor()
     self._fn = fn
+    self._abi_pairs = (in_i_pairs, in_f_pairs, in_b_pairs, out_i_pairs, out_f_pairs, out_b_pairs)
     self.plan = plan
     self.lib = lib
     self.path = path
