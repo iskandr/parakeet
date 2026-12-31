@@ -12080,7 +12080,7 @@ every later call with the same types runs the cached native code.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Return all cached :class:<code>Specialization</code> entries compiled for this function so far.</p>
+        <p>Return all cached <code>Specialization</code> entries compiled for this function so far.</p>
 
     </div>
 
@@ -12169,7 +12169,7 @@ framework namespaces.</p>
 
         <p>Define a staged function: <code>fn(el, *args, **kwargs)</code> is called at compile
 time with the elaborator and the compile-time values of its arguments
-(scalar expressions, :class:<code>~parakeet.syntax.values.ArrayVal</code>, tuples,
+(scalar expressions, <code>ArrayVal</code>, tuples,
 functions) and returns the value of the call.</p>
 <p>This is how <code>parakeet.map</code>, <code>reduce</code> and the NumPy functions are
 implemented.  The result can be called from compiled code and, like the
@@ -12348,7 +12348,7 @@ See <a href="../performance/#first-call-and-reuse">first-call timing</a> for fie
     <div class="doc doc-contents ">
 
         <p>The function as the frontend produced it: array operators (map, reduce)
-over index spaces, before the passes of :mod:<code>parakeet.transforms.pipeline</code>.</p>
+over index spaces, before the passes of <code>parakeet.transforms.pipeline</code>.</p>
 
     </div>
 
@@ -12394,8 +12394,8 @@ over index spaces, before the passes of :mod:<code>parakeet.transforms.pipeline<
 
         <p>Inferred algebraic properties and <code>AlgebraicGraph</code> for this specialization.</p>
 <p>Inferred lazily for the specialized argument types, ranks, and layouts
-(matching :func:<code>parakeet.inspect_algebraic_properties</code>) and cached on this
-:class:<code>Specialization</code>.</p>
+(matching <code>parakeet.inspect_algebraic_properties</code>) and cached on this
+<code>Specialization</code>.</p>
 
     </div>
 
@@ -12417,7 +12417,7 @@ over index spaces, before the passes of :mod:<code>parakeet.transforms.pipeline<
 
     <div class="doc doc-contents ">
 
-        <p>Post-specialization algebraic type signature for this compiled :class:<code>Specialization</code>.</p>
+        <p>Post-specialization algebraic type signature for this compiled <code>Specialization</code>.</p>
 <p>Lazily inferred on first access (zero compile-time overhead during compilation) and cached.
 Reports qualified exactness, caveats, monoid classification, identity/absorbing elements,
 sign/monotonicity/homomorphisms for scalar functions, and per-operator algebraic profiles
@@ -12444,9 +12444,9 @@ for array kernels.</p>
     <div class="doc doc-contents ">
 
         <p>Estimated peak live memory footprint (inputs + intermediates) for this specialization.</p>
-<p>Computed lazily via :func:<code>parakeet.transforms.memory_budget.estimate_peak_footprint</code>
+<p>Computed lazily via <code>parakeet.transforms.memory_budget.estimate_peak_footprint</code>
 using the specialization's sampled dimensions and cached on this
-:class:<code>Specialization</code>.</p>
+<code>Specialization</code>.</p>
 
     </div>
 
@@ -12563,7 +12563,7 @@ when the loop mutates an input.</p>
 <h3 id="parakeet.grad" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">grad</span><span class="p">(</span><span class="n">f</span><span class="p">,</span> <span class="n">argnum</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">wrt</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3016" title="View source on GitHub: parakeet/lib/adverbs.py#L3016" target="_blank" rel="noopener">source</a> <a href="#parakeet.grad" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3018" title="View source on GitHub: parakeet/lib/adverbs.py#L3018" target="_blank" rel="noopener">source</a> <a href="#parakeet.grad" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12585,12 +12585,12 @@ when calling the gradient function with keyword arguments.</p>
 <h3 id="parakeet.value_and_grad" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">value_and_grad</span><span class="p">(</span><span class="n">f</span><span class="p">,</span> <span class="n">argnum</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">wrt</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3027" title="View source on GitHub: parakeet/lib/adverbs.py#L3027" target="_blank" rel="noopener">source</a> <a href="#parakeet.value_and_grad" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3029" title="View source on GitHub: parakeet/lib/adverbs.py#L3029" target="_blank" rel="noopener">source</a> <a href="#parakeet.value_and_grad" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
 
-        <p>Like :func:<code>grad</code>, but the new function returns <code>(f(*args), gradient)</code>.</p>
+        <p>Like <code>grad</code>, but the new function returns <code>(f(*args), gradient)</code>.</p>
 
 
     </div>
@@ -12603,7 +12603,7 @@ when calling the gradient function with keyword arguments.</p>
 <h3 id="parakeet.jvp" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">jvp</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">primals</span><span class="p">,</span> <span class="n">tangents</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3461" title="View source on GitHub: parakeet/lib/adverbs.py#L3461" target="_blank" rel="noopener">source</a> <a href="#parakeet.jvp" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3463" title="View source on GitHub: parakeet/lib/adverbs.py#L3463" target="_blank" rel="noopener">source</a> <a href="#parakeet.jvp" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12624,7 +12624,7 @@ or other AD transforms with zero tape and <code>O(1)</code> extra memory.</p>
 <h3 id="parakeet.vjp" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">vjp</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="o">*</span><span class="n">primals</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3593" title="View source on GitHub: parakeet/lib/adverbs.py#L3593" target="_blank" rel="noopener">source</a> <a href="#parakeet.vjp" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3595" title="View source on GitHub: parakeet/lib/adverbs.py#L3595" target="_blank" rel="noopener">source</a> <a href="#parakeet.vjp" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12644,7 +12644,7 @@ for arbitrary scalar, array, tuple, record, or <code>RaggedArray</code> outputs.
 <h3 id="parakeet.linearize" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">linearize</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="o">*</span><span class="n">primals</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3611" title="View source on GitHub: parakeet/lib/adverbs.py#L3611" target="_blank" rel="noopener">source</a> <a href="#parakeet.linearize" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3613" title="View source on GitHub: parakeet/lib/adverbs.py#L3613" target="_blank" rel="noopener">source</a> <a href="#parakeet.linearize" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12663,7 +12663,7 @@ for arbitrary scalar, array, tuple, record, or <code>RaggedArray</code> outputs.
 <h3 id="parakeet.linear_transpose" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">linear_transpose</span><span class="p">(</span><span class="n">linear_fn</span><span class="p">,</span> <span class="o">*</span><span class="n">example_inputs</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3633" title="View source on GitHub: parakeet/lib/adverbs.py#L3633" target="_blank" rel="noopener">source</a> <a href="#parakeet.linear_transpose" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3635" title="View source on GitHub: parakeet/lib/adverbs.py#L3635" target="_blank" rel="noopener">source</a> <a href="#parakeet.linear_transpose" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12681,7 +12681,7 @@ for arbitrary scalar, array, tuple, record, or <code>RaggedArray</code> outputs.
 <h3 id="parakeet.hvp" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">hvp</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">primals</span><span class="p">,</span> <span class="n">tangents</span><span class="p">,</span> <span class="n">argnum</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3650" title="View source on GitHub: parakeet/lib/adverbs.py#L3650" target="_blank" rel="noopener">source</a> <a href="#parakeet.hvp" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3652" title="View source on GitHub: parakeet/lib/adverbs.py#L3652" target="_blank" rel="noopener">source</a> <a href="#parakeet.hvp" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12700,7 +12700,7 @@ for arbitrary scalar, array, tuple, record, or <code>RaggedArray</code> outputs.
 <h3 id="parakeet.jacfwd" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">jacfwd</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">argnum</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3690" title="View source on GitHub: parakeet/lib/adverbs.py#L3690" target="_blank" rel="noopener">source</a> <a href="#parakeet.jacfwd" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3692" title="View source on GitHub: parakeet/lib/adverbs.py#L3692" target="_blank" rel="noopener">source</a> <a href="#parakeet.jacfwd" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12718,7 +12718,7 @@ for arbitrary scalar, array, tuple, record, or <code>RaggedArray</code> outputs.
 <h3 id="parakeet.jacrev" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">jacrev</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">argnum</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3695" title="View source on GitHub: parakeet/lib/adverbs.py#L3695" target="_blank" rel="noopener">source</a> <a href="#parakeet.jacrev" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3697" title="View source on GitHub: parakeet/lib/adverbs.py#L3697" target="_blank" rel="noopener">source</a> <a href="#parakeet.jacrev" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12736,7 +12736,7 @@ for arbitrary scalar, array, tuple, record, or <code>RaggedArray</code> outputs.
 <h3 id="parakeet.hessian" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">hessian</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">argnum</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3700" title="View source on GitHub: parakeet/lib/adverbs.py#L3700" target="_blank" rel="noopener">source</a> <a href="#parakeet.hessian" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3702" title="View source on GitHub: parakeet/lib/adverbs.py#L3702" target="_blank" rel="noopener">source</a> <a href="#parakeet.hessian" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12754,7 +12754,7 @@ for arbitrary scalar, array, tuple, record, or <code>RaggedArray</code> outputs.
 <h3 id="parakeet.stop_gradient" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">stop_gradient</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">x</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3352" title="View source on GitHub: parakeet/lib/adverbs.py#L3352" target="_blank" rel="noopener">source</a> <a href="#parakeet.stop_gradient" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3354" title="View source on GitHub: parakeet/lib/adverbs.py#L3354" target="_blank" rel="noopener">source</a> <a href="#parakeet.stop_gradient" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12772,7 +12772,7 @@ for arbitrary scalar, array, tuple, record, or <code>RaggedArray</code> outputs.
 <h3 id="parakeet.checkpoint" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">checkpoint</span><span class="p">(</span><span class="n">fn</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3437" title="View source on GitHub: parakeet/lib/adverbs.py#L3437" target="_blank" rel="noopener">source</a> <a href="#parakeet.checkpoint" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3439" title="View source on GitHub: parakeet/lib/adverbs.py#L3439" target="_blank" rel="noopener">source</a> <a href="#parakeet.checkpoint" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12790,7 +12790,7 @@ for arbitrary scalar, array, tuple, record, or <code>RaggedArray</code> outputs.
 <h3 id="parakeet.jvp_for" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">jvp_for</span><span class="p">(</span><span class="n">target</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3561" title="View source on GitHub: parakeet/lib/adverbs.py#L3561" target="_blank" rel="noopener">source</a> <a href="#parakeet.jvp_for" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3563" title="View source on GitHub: parakeet/lib/adverbs.py#L3563" target="_blank" rel="noopener">source</a> <a href="#parakeet.jvp_for" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12808,7 +12808,7 @@ for arbitrary scalar, array, tuple, record, or <code>RaggedArray</code> outputs.
 <h3 id="parakeet.vjp_for" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">vjp_for</span><span class="p">(</span><span class="n">target</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3571" title="View source on GitHub: parakeet/lib/adverbs.py#L3571" target="_blank" rel="noopener">source</a> <a href="#parakeet.vjp_for" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3573" title="View source on GitHub: parakeet/lib/adverbs.py#L3573" target="_blank" rel="noopener">source</a> <a href="#parakeet.vjp_for" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12826,7 +12826,7 @@ for arbitrary scalar, array, tuple, record, or <code>RaggedArray</code> outputs.
 <h3 id="parakeet.custom_vjp" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">custom_vjp</span><span class="p">(</span><span class="n">fn</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3403" title="View source on GitHub: parakeet/lib/adverbs.py#L3403" target="_blank" rel="noopener">source</a> <a href="#parakeet.custom_vjp" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3405" title="View source on GitHub: parakeet/lib/adverbs.py#L3405" target="_blank" rel="noopener">source</a> <a href="#parakeet.custom_vjp" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12844,7 +12844,7 @@ for arbitrary scalar, array, tuple, record, or <code>RaggedArray</code> outputs.
 <h3 id="parakeet.custom_jvp" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">custom_jvp</span><span class="p">(</span><span class="n">fn</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3581" title="View source on GitHub: parakeet/lib/adverbs.py#L3581" target="_blank" rel="noopener">source</a> <a href="#parakeet.custom_jvp" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3583" title="View source on GitHub: parakeet/lib/adverbs.py#L3583" target="_blank" rel="noopener">source</a> <a href="#parakeet.custom_jvp" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12917,7 +12917,7 @@ index arguments (<code>lambda i, j: ...</code>) or a single index tuple (<code>l
 
     <div class="doc doc-contents first">
 
-        <p>Alias for :func:<code>map</code>: apply a function in parallel along an axis (or element-wise).</p>
+        <p>Alias for <code>map</code>: apply a function in parallel along an axis (or element-wise).</p>
 
     </div>
 
@@ -12975,7 +12975,7 @@ index arguments (<code>lambda i, j: ...</code>) or a single index tuple (<code>l
 
     <div class="doc doc-contents first">
 
-        <p>Compiled parallel 1-argument map helper (legacy alias around :func:<code>map</code>).</p>
+        <p>Compiled parallel 1-argument map helper (legacy alias around <code>map</code>).</p>
 
     </div>
 
@@ -13118,12 +13118,12 @@ A supplied seed is applied once on the left; an unseeded empty fold raises.</p>
 <h3 id="parakeet.topk" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">topk</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">scores</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">axis</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">largest</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3236" title="View source on GitHub: parakeet/lib/adverbs.py#L3236" target="_blank" rel="noopener">source</a> <a href="#parakeet.topk" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3238" title="View source on GitHub: parakeet/lib/adverbs.py#L3238" target="_blank" rel="noopener">source</a> <a href="#parakeet.topk" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
 
-        <p>Alias for :func:<code>topk_fold</code> with <code>(scores, k)</code> argument order.</p>
+        <p>Alias for <code>topk_fold</code> with <code>(scores, k)</code> argument order.</p>
 
 
     </div>
@@ -13136,7 +13136,7 @@ A supplied seed is applied once on the left; an unseeded empty fold raises.</p>
 <h3 id="parakeet.topk_fold" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">topk_fold</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">scores</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">axis</span><span class="o">=-</span><span class="mi">1</span><span class="p">,</span> <span class="n">largest</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3094" title="View source on GitHub: parakeet/lib/adverbs.py#L3094" target="_blank" rel="noopener">source</a> <a href="#parakeet.topk_fold" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3096" title="View source on GitHub: parakeet/lib/adverbs.py#L3096" target="_blank" rel="noopener">source</a> <a href="#parakeet.topk_fold" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -13193,7 +13193,7 @@ intermediate allocation on CPU, CUDA, and Metal.</p>
 
     <div class="doc doc-contents first">
 
-        <p>Alias for :func:<code>scan</code>: running associative prefix fold along an axis.</p>
+        <p>Alias for <code>scan</code>: running associative prefix fold along an axis.</p>
 
     </div>
 
@@ -13321,7 +13321,7 @@ intermediate index array when <code>init</code> is given.</p>
 
     <div class="doc doc-contents first">
 
-        <p>Alias for :func:<code>filter_reduce</code>: fused guarded reduction over elements matching a predicate.</p>
+        <p>Alias for <code>filter_reduce</code>: fused guarded reduction over elements matching a predicate.</p>
 
     </div>
 
@@ -13404,7 +13404,7 @@ Empty groups are valid and keep their positions in offsets.</p>
 
     <div class="doc doc-contents first">
 
-        <p>Ragged grouped GEMM over a :class:<code>~parakeet.RaggedArray</code> with zero padding waste.</p>
+        <p>Ragged grouped GEMM over a <code>RaggedArray</code> with zero padding waste.</p>
 <p>When <code>weight</code> is 2D <code>(D, K)</code>, runs a single dense GEMM <code>rag.values @ weight</code>
 (plus optional 1D <code>(K,)</code> or per-group 2D <code>(G, K)</code> bias). When <code>weight</code> is
 3D <code>(G, D, K)</code>, computes each segment <code>g</code>'s <code>rag[g] @ weight[g]</code> (plus
@@ -13547,7 +13547,7 @@ of 20-element segments) execute without GPU warp/SIMD-group starvation.</p>
 
     <div class="doc doc-contents first">
 
-        <p>Prefix scan reset at every segment boundary, returning a :class:<code>RaggedArray</code>.</p>
+        <p>Prefix scan reset at every segment boundary, returning a <code>RaggedArray</code>.</p>
 
 
     </div>
@@ -13639,7 +13639,7 @@ of 20-element segments) execute without GPU warp/SIMD-group starvation.</p>
 
         <p>Packed variable-length FlashAttention with zero padding waste and <code>O(total * H * D)</code> memory.</p>
 <p>Accepts either packed tensors <code>(q, k, v, cu_seqlens)</code> of shape <code>(total, H, D)</code>
-(or <code>(total, D)</code>) or :class:<code>~parakeet.RaggedArray</code> arguments <code>(q, k, v)</code>.
+(or <code>(total, D)</code>) or <code>RaggedArray</code> arguments <code>(q, k, v)</code>.
 Supports optional <code>causal=True</code>, sliding <code>window=W</code>, and reverse-mode
 differentiation via Law 2 <code>D_i</code>-recomputed backward (saving only <code>LSE</code>).</p>
 
@@ -13661,7 +13661,7 @@ differentiation via Law 2 <code>D_i</code>-recomputed backward (saving only <cod
 
         <p>Law 5 CSR <code>BlockMask</code> sparse FlashAttention (forward + Law 2 <code>D_i</code>-recomputed backward).</p>
 <p>Accepts <code>q (*batch, M, K)</code>, <code>k (*batch, N, K)</code>, <code>v (*batch, N, D)</code> and a
-:class:<code>~parakeet.BlockMask</code>.  Iterates only active CSR key blocks per query
+<code>BlockMask</code>.  Iterates only active CSR key blocks per query
 block, handles empty rows cleanly (output 0), supports optional fine-grained
 <code>causal=True</code> or elementwise boolean <code>mask (M, N)</code> inside boundary blocks,
 and differentiates via Law 2 <code>D_i</code>-recomputed backward using CSC <code>(col_ptr, row_idx)</code>.</p>
@@ -13677,7 +13677,7 @@ and differentiates via Law 2 <code>D_i</code>-recomputed backward using CSC <cod
 <h3 id="parakeet.ipa_attention" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">ipa_attention</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span><span class="p">,</span> <span class="n">coords_q</span><span class="p">,</span> <span class="n">coords_k</span><span class="p">,</span> <span class="n">gamma</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">scale</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">bias</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3331" title="View source on GitHub: parakeet/lib/adverbs.py#L3331" target="_blank" rel="noopener">source</a> <a href="#parakeet.ipa_attention" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3333" title="View source on GitHub: parakeet/lib/adverbs.py#L3333" target="_blank" rel="noopener">source</a> <a href="#parakeet.ipa_attention" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -13736,7 +13736,7 @@ differentiates via Law 2 <code>D_i</code>-recomputed backward w.r.t. <code>(q, k
 <h3 id="parakeet.tanimoto_topk" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">tanimoto_topk</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">queries</span><span class="p">,</span> <span class="n">refs</span><span class="p">,</span> <span class="n">k</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3242" title="View source on GitHub: parakeet/lib/adverbs.py#L3242" target="_blank" rel="noopener">source</a> <a href="#parakeet.tanimoto_topk" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L3244" title="View source on GitHub: parakeet/lib/adverbs.py#L3244" target="_blank" rel="noopener">source</a> <a href="#parakeet.tanimoto_topk" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -13765,12 +13765,12 @@ Returns <code>(similarities: float32[N, k], indices: int64[N, k])</code>.</p>
       <small class="doc doc-label doc-label-module-attribute"><code>module-attribute</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L2637" title="View source on GitHub: parakeet/lib/adverbs.py#L2637" target="_blank" rel="noopener">source</a> <a href="#parakeet.scatter" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L2639" title="View source on GitHub: parakeet/lib/adverbs.py#L2639" target="_blank" rel="noopener">source</a> <a href="#parakeet.scatter" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
 
-        <p>Alias for :func:<code>scatter_reduce</code>: accumulate values into an output array (or tuple/record of arrays) by index.</p>
+        <p>Alias for <code>scatter_reduce</code>: accumulate values into an output array (or tuple/record of arrays) by index.</p>
 
     </div>
 
@@ -13787,12 +13787,12 @@ Returns <code>(similarities: float32[N, k], indices: int64[N, k])</code>.</p>
       <small class="doc doc-label doc-label-module-attribute"><code>module-attribute</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L2637" title="View source on GitHub: parakeet/lib/adverbs.py#L2637" target="_blank" rel="noopener">source</a> <a href="#parakeet.iscatter" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L2639" title="View source on GitHub: parakeet/lib/adverbs.py#L2639" target="_blank" rel="noopener">source</a> <a href="#parakeet.iscatter" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
 
-        <p>Alias for :func:<code>scatter_reduce</code>: accumulate values into an output array (or tuple/record of arrays) by index.</p>
+        <p>Alias for <code>scatter_reduce</code>: accumulate values into an output array (or tuple/record of arrays) by index.</p>
 
     </div>
 
@@ -13831,7 +13831,7 @@ Returns <code>(similarities: float32[N, k], indices: int64[N, k])</code>.</p>
       <small class="doc doc-label doc-label-module-attribute"><code>module-attribute</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L2637" title="View source on GitHub: parakeet/lib/adverbs.py#L2637" target="_blank" rel="noopener">source</a> <a href="#parakeet.scatter_reduce" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L2639" title="View source on GitHub: parakeet/lib/adverbs.py#L2639" target="_blank" rel="noopener">source</a> <a href="#parakeet.scatter_reduce" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -13916,7 +13916,7 @@ vendor-library matching, and two-stream overlap.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Record <code>plan</code> as :attr:<code>last_plan</code> and return it.</p>
+        <p>Record <code>plan</code> as <code>last_plan</code> and return it.</p>
 
 
     </div>
@@ -13934,7 +13934,7 @@ vendor-library matching, and two-stream overlap.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Record the latest :class:<code>OverlapStats</code> from a 2-stream execution.</p>
+        <p>Record the latest <code>OverlapStats</code> from a 2-stream execution.</p>
 
 
     </div>
@@ -13975,7 +13975,7 @@ no compiled module is available or explicit <code>vendor_candidates</code> are s
 
     <div class="doc doc-contents ">
 
-        <p>Construct a cohesive :class:<code>ExecutionPlan</code> for <code>spec_or_fn</code> under <code>budget_bytes</code>.</p>
+        <p>Construct a cohesive <code>ExecutionPlan</code> for <code>spec_or_fn</code> under <code>budget_bytes</code>.</p>
 
 
     </div>
@@ -14006,7 +14006,7 @@ no compiled module is available or explicit <code>vendor_candidates</code> are s
    downgrade to <code>CHUNKED_1STREAM</code> without shrinking chunks -&gt; <code>DROP_TO_1STREAM</code>.</li>
 <li>Otherwise proportionally shrink <code>chunk_size</code> (at least halving or scaling
    by <code>live_budget / needed</code>, clamped to <code>&gt;= min_chunk_size</code>) -&gt; <code>SHRINK_CHUNK</code>.
-   Raises :class:<code>MemoryError</code> if even <code>min_chunk_size</code> exceeds <code>live_budget</code>.</li>
+   Raises <code>MemoryError</code> if even <code>min_chunk_size</code> exceeds <code>live_budget</code>.</li>
 </ol>
 </details>
 
@@ -14025,8 +14025,8 @@ no compiled module is available or explicit <code>vendor_candidates</code> are s
 
     <div class="doc doc-contents ">
 
-        <p>Invoke a precompiled loop-free :class:<code>HostPlan</code> per chunk with runtime symbolic <code>n_c</code>.</p>
-<p>Preserves the single runtime hierarchy (#291 / #763 / #765): :class:<code>ExecutionEngine</code>
+        <p>Invoke a precompiled loop-free <code>HostPlan</code> per chunk with runtime symbolic <code>n_c</code>.</p>
+<p>Preserves the single runtime hierarchy (#291 / #763 / #765): <code>ExecutionEngine</code>
 owns inter-chunk / out-of-core / multi-device scheduling while <code>libparakeet_exec</code>
 performs zero-gcc native intra-chunk host dispatch.</p>
 
@@ -14074,7 +14074,7 @@ performs zero-gcc native intra-chunk host dispatch.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Plan and execute a <code>@par.jit</code> query over an :class:<code>~parakeet.arrow.ArrowStreamSource</code> (#812).</p>
+        <p>Plan and execute a <code>@par.jit</code> query over an <code>ArrowStreamSource</code> (#812).</p>
 
 
     </div>
@@ -14108,7 +14108,7 @@ performs zero-gcc native intra-chunk host dispatch.</p>
 
 
 
-        <p>Complete, immutable runtime execution plan produced by :class:<code>ExecutionEngine</code>.</p>
+        <p>Complete, immutable runtime execution plan produced by <code>ExecutionEngine</code>.</p>
 
 
 
@@ -14156,7 +14156,7 @@ performs zero-gcc native intra-chunk host dispatch.</p>
 
 
 
-        <p>Top-level execution mode chosen by :class:<code>ExecutionEngine</code>.</p>
+        <p>Top-level execution mode chosen by <code>ExecutionEngine</code>.</p>
 
 
 
@@ -14296,7 +14296,7 @@ performs zero-gcc native intra-chunk host dispatch.</p>
 
     <div class="doc doc-contents first">
 
-        <p>Return the process-wide default :class:<code>ExecutionEngine</code> singleton.</p>
+        <p>Return the process-wide default <code>ExecutionEngine</code> singleton.</p>
 
 
     </div>
@@ -14446,7 +14446,7 @@ performs zero-gcc native intra-chunk host dispatch.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Evaluate registered vendor libraries for <code>backend_name</code> and return a :class:<code>VendorDecision</code>.</p>
+        <p>Evaluate registered vendor libraries for <code>backend_name</code> and return a <code>VendorDecision</code>.</p>
 
 
     </div>
@@ -14464,7 +14464,7 @@ performs zero-gcc native intra-chunk host dispatch.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Alias for :meth:<code>decide</code>: select the best vendor library (or compiled kernel) for <code>candidate</code>.</p>
+        <p>Alias for <code>decide</code>: select the best vendor library (or compiled kernel) for <code>candidate</code>.</p>
 
 
     </div>
@@ -14498,7 +14498,7 @@ performs zero-gcc native intra-chunk host dispatch.</p>
 
 
 
-        <p>Cost-model dispatch decision for a single :class:<code>VendorCandidate</code>.</p>
+        <p>Cost-model dispatch decision for a single <code>VendorCandidate</code>.</p>
 
 
 
@@ -14638,7 +14638,7 @@ performs zero-gcc native intra-chunk host dispatch.</p>
 
     <div class="doc doc-contents first">
 
-        <p>Return the process-wide default :class:<code>VendorLibRegistry</code>.</p>
+        <p>Return the process-wide default <code>VendorLibRegistry</code>.</p>
 
 
     </div>
@@ -14665,7 +14665,7 @@ performs zero-gcc native intra-chunk host dispatch.</p>
 and a 2-slot ring (<code>slot = chunk_idx &amp; 1</code>) with per-slot <code>h2d_done</code>,
 <code>compute_done</code>, and <code>d2h_done</code> events plus reusable pinned host and device
 staging buffers.</p>
-<p>Always use as a context manager or call :meth:<code>close</code> when finished so all
+<p>Always use as a context manager or call <code>close</code> when finished so all
 CUDA streams, events, and pinned buffers are deterministically destroyed.</p>
 
 
@@ -14796,7 +14796,7 @@ or pinned/device staging allocation for the second slot runs out of memory.</p>
 
 
 
-        <p>Execution counters collected by :class:<code>TwoStreamChunkPipeline</code>.</p>
+        <p>Execution counters collected by <code>TwoStreamChunkPipeline</code>.</p>
 
 
 
@@ -14946,7 +14946,7 @@ writable 1-D <code>uint8</code> NumPy views via <code>ctypes</code>.  Total live
 
     </div>
 
-</div><h3 id="parakeet.openmp_available"><code>parakeet.openmp_available</code> <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/__init__.py#L339" title="View source on GitHub: parakeet/__init__.py#L339" target="_blank" rel="noopener">source</a> <a class="headerlink" href="#parakeet.openmp_available" title="Permanent link">&para;</a></h3>
+</div><h3 id="parakeet.openmp_available"><code>parakeet.openmp_available</code> <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/__init__.py#L341" title="View source on GitHub: parakeet/__init__.py#L341" target="_blank" rel="noopener">source</a> <a class="headerlink" href="#parakeet.openmp_available" title="Permanent link">&para;</a></h3>
 <p>Lazy module-level boolean attribute (<code>bool</code>) that probes the local C toolchain on first access and returns <code>True</code> when the <code>"openmp"</code> backend is available (<code>parakeet.available_backends().get("openmp") == "ok"</code>), or <code>False</code> otherwise.</p>
 
 
@@ -14961,7 +14961,7 @@ writable 1-D <code>uint8</code> NumPy views via <code>ctypes</code>.  Total live
 
     <div class="doc doc-contents first">
 
-        <p>Return the queried :class:<code>~parakeet.target.TargetProfile</code> for <code>backend</code>
+        <p>Return the queried <code>TargetProfile</code> for <code>backend</code>
 (defaults to <code>parakeet.config.backend</code>).</p>
 
 
@@ -15080,7 +15080,7 @@ writable 1-D <code>uint8</code> NumPy views via <code>ctypes</code>.  Total live
 
     <div class="doc doc-contents ">
 
-        <p>Construct a capability-parameterized CUDA :class:<code>TargetProfile</code> for compute capability <code>cc</code>.</p>
+        <p>Construct a capability-parameterized CUDA <code>TargetProfile</code> for compute capability <code>cc</code>.</p>
 
 
     </div>
@@ -15285,7 +15285,7 @@ computes <code>S_acc</code> from <code>profile.tmem_columns</code> on Blackwell 
     <div class="doc doc-contents first">
 
         <p>Move a NumPy array (or nested tuple of arrays, such as model parameters and
-optimizer state) onto a GPU backend as persistent :class:<code>DeviceArray</code>s.</p>
+optimizer state) onto a GPU backend as persistent <code>DeviceArray</code>s.</p>
 <p>When <code>backend</code> is <code>None</code>, uses <code>parakeet.config.backend</code> (or <code>"gpu"</code>
 if the current backend is a CPU backend).</p>
 
@@ -15305,7 +15305,7 @@ if the current backend is a CPU backend).</p>
 
     <div class="doc doc-contents first">
 
-        <p>Bring a :class:<code>DeviceArray</code> (or nested tuple of them) back to host NumPy arrays.</p>
+        <p>Bring a <code>DeviceArray</code> (or nested tuple of them) back to host NumPy arrays.</p>
 
 
     </div>
@@ -15328,14 +15328,14 @@ if the current backend is a CPU backend).</p>
 
 
         <p>An array resident on a GPU device (Metal or CUDA) across <code>@jit</code> calls.</p>
-<p>Created with :func:<code>parakeet.to_device</code> or returned automatically by a
+<p>Created with <code>parakeet.to_device</code> or returned automatically by a
 <code>@jit</code> function called with <code>DeviceArray</code> inputs.  Passing a
 <code>DeviceArray</code> into subsequent <code>@jit</code> calls on the same device avoids
 redundant host-to-device uploads, and GPU-computed outputs are promoted
 directly to <code>DeviceArray</code> without device-to-host downloads — keeping
 weights, gradients, and optimizer state resident on the GPU throughout a
 training loop.</p>
-<p>Call :meth:<code>numpy</code> or :func:<code>parakeet.to_host</code> (or <code>np.asarray(da)</code>) to
+<p>Call <code>numpy</code> or <code>parakeet.to_host</code> (or <code>np.asarray(da)</code>) to
 bring the contents back to host memory.</p>
 
 
@@ -15600,7 +15600,7 @@ reproducible for a given seed and sequence of calls.</p>
 <h3 id="parakeet.clear_cache" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">clear_cache</span><span class="p">(</span><span class="n">include_core</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/__init__.py#L353" title="View source on GitHub: parakeet/__init__.py#L353" target="_blank" rel="noopener">source</a> <a href="#parakeet.clear_cache" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/__init__.py#L355" title="View source on GitHub: parakeet/__init__.py#L355" target="_blank" rel="noopener">source</a> <a href="#parakeet.clear_cache" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -15621,7 +15621,7 @@ binaries) unless <code>include_core=True</code>.</p>
 <h3 id="parakeet.inspect_cache_entry" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">inspect_cache_entry</span><span class="p">(</span><span class="n">path</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/__init__.py#L365" title="View source on GitHub: parakeet/__init__.py#L365" target="_blank" rel="noopener">source</a> <a href="#parakeet.inspect_cache_entry" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/__init__.py#L367" title="View source on GitHub: parakeet/__init__.py#L367" target="_blank" rel="noopener">source</a> <a href="#parakeet.inspect_cache_entry" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -15684,9 +15684,9 @@ node class.</p>
 
     <div class="doc doc-contents first">
 
-        <p>Infer the post-specialization :class:<code>~parakeet.AlgebraicSignature</code> for <code>fn</code>.</p>
-<p>Accepts either an already-compiled :class:<code>Specialization</code> (returning its cached
-:attr:<code>Specialization.algebraic_signature</code>) or any Python callable, lambda,
+        <p>Infer the post-specialization <code>AlgebraicSignature</code> for <code>fn</code>.</p>
+<p>Accepts either an already-compiled <code>Specialization</code> (returning its cached
+<code>Specialization.algebraic_signature</code>) or any Python callable, lambda,
 <code>@par.jit</code> wrapper, or ufunc together with example arguments.</p>
 
 
@@ -16035,7 +16035,7 @@ or <code>DataFrame</code>s.</p>
 
 
 
-        <p>Hierarchical subfunction call (<code>CallSub</code>) exposing its :class:<code>BoundaryProfile</code>.</p>
+        <p>Hierarchical subfunction call (<code>CallSub</code>) exposing its <code>BoundaryProfile</code>.</p>
 
 
 
@@ -16183,7 +16183,7 @@ or <code>DataFrame</code>s.</p>
 
 
 
-        <p>Sound optimization action classified at a :class:<code>CallNode</code> boundary.</p>
+        <p>Sound optimization action classified at a <code>CallNode</code> boundary.</p>
 
 
 
@@ -16225,7 +16225,7 @@ or <code>DataFrame</code>s.</p>
 
     <div class="doc doc-contents first">
 
-        <p>Compute the hierarchical :class:<code>BoundaryProfile</code> for <code>sub_fn</code>.</p>
+        <p>Compute the hierarchical <code>BoundaryProfile</code> for <code>sub_fn</code>.</p>
 <p>Computes:
 * <code>entry_frontier</code>: per-parameter entry consumer classification, mutability,
   fusibility, inferred combiner/semiring witnesses, and live fields.
@@ -16250,13 +16250,13 @@ or <code>DataFrame</code>s.</p>
 
     <div class="doc doc-contents first">
 
-        <p>Classify a :class:<code>CallNode</code> boundary against the finite rewrite axiom set.</p>
+        <p>Classify a <code>CallNode</code> boundary against the finite rewrite axiom set.</p>
 <p>Evaluates <code>(caller_producer, EntryFrontier)</code> and <code>(ExitFrontier, caller_consumer)</code>
 against:
 * Functor &amp; map-reduce fusion (<code>Map ∘ Map</code>, <code>Reduce ∘ Map</code>, <code>Expand{0,1} → Reduce</code>)
 * <code>Normalized</code>, <code>EqualReduction</code>, <code>SharedInputs</code>, <code>Separable</code>
 * Inferred <code>SemiringLaw</code> and <code>HomomorphismLaw</code> witnesses</p>
-<p>Returns one of :class:<code>BoundaryAction</code>: <code>"inline_cancel"</code>, <code>"peel_exit"</code>,
+<p>Returns one of <code>BoundaryAction</code>: <code>"inline_cancel"</code>, <code>"peel_exit"</code>,
 <code>"peel_entry"</code>, or <code>"inert"</code>.</p>
 
 
@@ -16343,7 +16343,7 @@ against:
 
     <div class="doc doc-contents first">
 
-        <p>Analyze <code>fn</code> (and all transitively called subfunctions) and return its :class:<code>LiveFieldsInfo</code>.</p>
+        <p>Analyze <code>fn</code> (and all transitively called subfunctions) and return its <code>LiveFieldsInfo</code>.</p>
 
 
     </div>
@@ -16369,7 +16369,7 @@ against:
 
 
 
-        <p>Top-level algebraic summary returned by :func:<code>inspect_algebraic_properties</code>.</p>
+        <p>Top-level algebraic summary returned by <code>inspect_algebraic_properties</code>.</p>
 
 
 
@@ -16450,7 +16450,7 @@ against:
 <h3 id="parakeet.show_rewrite" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">show_rewrite</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="n">backend</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">blas</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="o">**</span><span class="n">opts</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/dsl.py#L281" title="View source on GitHub: parakeet/dsl.py#L281" target="_blank" rel="noopener">source</a> <a href="#parakeet.show_rewrite" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/dsl.py#L283" title="View source on GitHub: parakeet/dsl.py#L283" target="_blank" rel="noopener">source</a> <a href="#parakeet.show_rewrite" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -16478,7 +16478,7 @@ executing <code>fn</code> or mutating global compiler state.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/dsl.py#L162" title="View source on GitHub: parakeet/dsl.py#L162" target="_blank" rel="noopener">source</a> <a href="#parakeet.RewriteReport" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/dsl.py#L164" title="View source on GitHub: parakeet/dsl.py#L164" target="_blank" rel="noopener">source</a> <a href="#parakeet.RewriteReport" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -16801,7 +16801,7 @@ executing <code>fn</code> or mutating global compiler state.</p>
 
     <div class="doc doc-contents first">
 
-        <p>Split a 1-D <code>uint8</code> byte buffer on delimiter <code>sep</code> into a zero-<code>PyObject</code> :class:<code>~parakeet.RaggedArray</code> of byte rows.</p>
+        <p>Split a 1-D <code>uint8</code> byte buffer on delimiter <code>sep</code> into a zero-<code>PyObject</code> <code>RaggedArray</code> of byte rows.</p>
 
     </div>
 
@@ -16890,7 +16890,7 @@ executing <code>fn</code> or mutating global compiler state.</p>
         <p>Minimal, composable neural-network primitives and Pythonic modules.</p>
 <p>Every functional helper is plain NumPy so Parakeet's algebraic passes
 (monoidal FlashAttention, cut cross-entropy, warp-row LayerNorm, and fused
-elementwise loops) trigger automatically.  Every :class:<code>Module</code> subclass is a
+elementwise loops) trigger automatically.  Every <code>Module</code> subclass is a
 normal Python object with a standard <code>__init__</code> that crosses <code>@par.jit</code>,
 <code>par.value_and_grad</code>, <code>par.to_device</code>, and <code>par.tree_map</code> with zero
 <code>PyObject</code> overhead.</p>
@@ -17235,7 +17235,7 @@ normal Python object with a standard <code>__init__</code> that crosses <code>@p
 
 
 
-        <p>Pre-norm Transformer block combining :class:<code>LayerNorm</code>, :class:<code>CausalSelfAttention</code>, and :class:<code>MLP</code>.</p>
+        <p>Pre-norm Transformer block combining <code>LayerNorm</code>, <code>CausalSelfAttention</code>, and <code>MLP</code>.</p>
 
 
 
@@ -17468,9 +17468,9 @@ normal Python object with a standard <code>__init__</code> that crosses <code>@p
     <div class="doc doc-contents first">
 
         <p>Minimal, JIT-compilable optimizers for Parakeet models and parameter trees.</p>
-<p>Both functional update steps (:func:<code>sgd_step</code>, :func:<code>adam_step</code>) and a
-stateful :class:<code>Adam</code> helper are provided. Functional steps work identically
-in plain Python and inside <code>@par.jit</code> via :func:<code>parakeet.tree.tree_map_floating</code>,
+<p>Both functional update steps (<code>sgd_step</code>, <code>adam_step</code>) and a
+stateful <code>Adam</code> helper are provided. Functional steps work identically
+in plain Python and inside <code>@par.jit</code> via <code>parakeet.tree.tree_map_floating</code>,
 leaving static module attributes and non-floating buffers (such as boolean
 masks or integer lookup tables) untouched while preserving each parameter's
 exact floating-point dtype (e.g. <code>float32</code> stays <code>float32</code>).</p>
@@ -17509,7 +17509,7 @@ exact floating-point dtype (e.g. <code>float32</code> stays <code>float32</code>
 
 
 
-        <p>Stateful Pythonic Adam optimizer wrapping :func:<code>adam_step</code>.</p>
+        <p>Stateful Pythonic Adam optimizer wrapping <code>adam_step</code>.</p>
 
 
 
@@ -17655,7 +17655,7 @@ works both in plain Python and inside <code>@par.jit</code> (e.g. fused with
 
     <div class="doc doc-contents first">
 
-        <p>Like :func:<code>tree_map</code>, but only transforms array leaves and preserves static metadata.</p>
+        <p>Like <code>tree_map</code>, but only transforms array leaves and preserves static metadata.</p>
 
 
     </div>
@@ -17709,7 +17709,7 @@ works both in plain Python and inside <code>@par.jit</code> (e.g. fused with
       <small class="doc doc-label doc-label-module-attribute"><code>module-attribute</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L2932" title="View source on GitHub: parakeet/lib/adverbs.py#L2932" target="_blank" rel="noopener">source</a> <a href="#parakeet.fixed_list" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L2934" title="View source on GitHub: parakeet/lib/adverbs.py#L2934" target="_blank" rel="noopener">source</a> <a href="#parakeet.fixed_list" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -17736,12 +17736,12 @@ works both in plain Python and inside <code>@par.jit</code> (e.g. fused with
 
 
         <p>Fixed ASCII categorical mapping compiled as an L1-resident 256-byte LUT.</p>
-<p>Examples::</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>DNA = par.Alphabet("ACGT")
-<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>codes = DNA.encode("ACGTACGT")        # array([0, 1, 2, 3, 0, 1, 2, 3], dtype=uint8)
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>codes = DNA[read_bytes]               # also works inside @par.jit!
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a>GC = par.Alphabet.mask("GC", ignore_case=True)
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a>gc_frac = np.mean(GC[read_bytes].astype(np.float32))
+<p>Examples:</p>
+<div class="highlight"><pre><span></span><code><a id="parakeet.Alphabet--__codelineno-0-1" name="parakeet.Alphabet--__codelineno-0-1" href="#parakeet.Alphabet--__codelineno-0-1"></a><span class="n">DNA</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Alphabet</span><span class="p">(</span><span class="s2">"ACGT"</span><span class="p">)</span>
+<a id="parakeet.Alphabet--__codelineno-0-2" name="parakeet.Alphabet--__codelineno-0-2" href="#parakeet.Alphabet--__codelineno-0-2"></a><span class="n">codes</span> <span class="o">=</span> <span class="n">DNA</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="s2">"ACGTACGT"</span><span class="p">)</span>        <span class="c1"># array([0, 1, 2, 3, 0, 1, 2, 3], dtype=uint8)</span>
+<a id="parakeet.Alphabet--__codelineno-0-3" name="parakeet.Alphabet--__codelineno-0-3" href="#parakeet.Alphabet--__codelineno-0-3"></a><span class="n">codes</span> <span class="o">=</span> <span class="n">DNA</span><span class="p">[</span><span class="n">read_bytes</span><span class="p">]</span>               <span class="c1"># also works inside @par.jit!</span>
+<a id="parakeet.Alphabet--__codelineno-0-4" name="parakeet.Alphabet--__codelineno-0-4" href="#parakeet.Alphabet--__codelineno-0-4"></a><span class="n">GC</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Alphabet</span><span class="o">.</span><span class="n">mask</span><span class="p">(</span><span class="s2">"GC"</span><span class="p">,</span> <span class="n">ignore_case</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<a id="parakeet.Alphabet--__codelineno-0-5" name="parakeet.Alphabet--__codelineno-0-5" href="#parakeet.Alphabet--__codelineno-0-5"></a><span class="n">gc_frac</span> <span class="o">=</span> <span class="n">np</span><span class="o">.</span><span class="n">mean</span><span class="p">(</span><span class="n">GC</span><span class="p">[</span><span class="n">read_bytes</span><span class="p">]</span><span class="o">.</span><span class="n">astype</span><span class="p">(</span><span class="n">np</span><span class="o">.</span><span class="n">float32</span><span class="p">))</span>
 </code></pre></div>
 
 
@@ -17775,7 +17775,7 @@ works both in plain Python and inside <code>@par.jit</code> (e.g. fused with
       <small class="doc doc-label doc-label-classmethod"><code>classmethod</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L86" title="View source on GitHub: parakeet/vocab.py#L86" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.mask" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L88" title="View source on GitHub: parakeet/vocab.py#L88" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.mask" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -17793,7 +17793,7 @@ works both in plain Python and inside <code>@par.jit</code> (e.g. fused with
 <h4 id="parakeet.Alphabet.code" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">code</span><span class="p">(</span><span class="n">ch</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L97" title="View source on GitHub: parakeet/vocab.py#L97" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.code" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L99" title="View source on GitHub: parakeet/vocab.py#L99" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.code" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -17811,7 +17811,7 @@ works both in plain Python and inside <code>@par.jit</code> (e.g. fused with
 <h4 id="parakeet.Alphabet.__getitem__" class="doc doc-heading">
             <code class="highlight language-python"><span class="fm">__getitem__</span><span class="p">(</span><span class="n">seq</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L104" title="View source on GitHub: parakeet/vocab.py#L104" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.__getitem__" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L106" title="View source on GitHub: parakeet/vocab.py#L106" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.__getitem__" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -17829,7 +17829,7 @@ works both in plain Python and inside <code>@par.jit</code> (e.g. fused with
 <h4 id="parakeet.Alphabet.encode" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">encode</span><span class="p">(</span><span class="n">seq</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L108" title="View source on GitHub: parakeet/vocab.py#L108" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.encode" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L110" title="View source on GitHub: parakeet/vocab.py#L110" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.encode" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -17847,7 +17847,7 @@ works both in plain Python and inside <code>@par.jit</code> (e.g. fused with
 <h4 id="parakeet.Alphabet.tag" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">tag</span><span class="p">(</span><span class="n">codes</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L121" title="View source on GitHub: parakeet/vocab.py#L121" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.tag" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L123" title="View source on GitHub: parakeet/vocab.py#L123" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.tag" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -17865,7 +17865,7 @@ works both in plain Python and inside <code>@par.jit</code> (e.g. fused with
 <h4 id="parakeet.Alphabet.decode" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">decode</span><span class="p">(</span><span class="n">codes</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">unknown_char</span><span class="o">=</span><span class="s1">'?'</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L129" title="View source on GitHub: parakeet/vocab.py#L129" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.decode" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L131" title="View source on GitHub: parakeet/vocab.py#L131" target="_blank" rel="noopener">source</a> <a href="#parakeet.Alphabet.decode" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -17893,7 +17893,7 @@ works both in plain Python and inside <code>@par.jit</code> (e.g. fused with
             <code>parakeet.Vocab</code>
 
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L137" title="View source on GitHub: parakeet/vocab.py#L137" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L139" title="View source on GitHub: parakeet/vocab.py#L139" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -17901,10 +17901,10 @@ works both in plain Python and inside <code>@par.jit</code> (e.g. fused with
 
 
         <p>Character vocabulary for tokenizing text into compact integer arrays.</p>
-<p>Example::</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>vocab = par.Vocab.from_text(text)
-<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a>ids = vocab.encode(text)   # int64 token array
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a>vocab.decode(ids[:32])
+<p>Example:</p>
+<div class="highlight"><pre><span></span><code><a id="parakeet.Vocab--__codelineno-0-1" name="parakeet.Vocab--__codelineno-0-1" href="#parakeet.Vocab--__codelineno-0-1"></a><span class="n">vocab</span> <span class="o">=</span> <span class="n">par</span><span class="o">.</span><span class="n">Vocab</span><span class="o">.</span><span class="n">from_text</span><span class="p">(</span><span class="n">text</span><span class="p">)</span>
+<a id="parakeet.Vocab--__codelineno-0-2" name="parakeet.Vocab--__codelineno-0-2" href="#parakeet.Vocab--__codelineno-0-2"></a><span class="n">ids</span> <span class="o">=</span> <span class="n">vocab</span><span class="o">.</span><span class="n">encode</span><span class="p">(</span><span class="n">text</span><span class="p">)</span>   <span class="c1"># int64 token array</span>
+<a id="parakeet.Vocab--__codelineno-0-3" name="parakeet.Vocab--__codelineno-0-3" href="#parakeet.Vocab--__codelineno-0-3"></a><span class="n">vocab</span><span class="o">.</span><span class="n">decode</span><span class="p">(</span><span class="n">ids</span><span class="p">[:</span><span class="mi">32</span><span class="p">])</span>
 </code></pre></div>
 
 
@@ -17938,7 +17938,7 @@ works both in plain Python and inside <code>@par.jit</code> (e.g. fused with
       <small class="doc doc-label doc-label-classmethod"><code>classmethod</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L158" title="View source on GitHub: parakeet/vocab.py#L158" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab.from_text" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L162" title="View source on GitHub: parakeet/vocab.py#L162" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab.from_text" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -17956,7 +17956,7 @@ works both in plain Python and inside <code>@par.jit</code> (e.g. fused with
 <h4 id="parakeet.Vocab.__getitem__" class="doc doc-heading">
             <code class="highlight language-python"><span class="fm">__getitem__</span><span class="p">(</span><span class="n">seq</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L169" title="View source on GitHub: parakeet/vocab.py#L169" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab.__getitem__" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L173" title="View source on GitHub: parakeet/vocab.py#L173" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab.__getitem__" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -17974,7 +17974,7 @@ works both in plain Python and inside <code>@par.jit</code> (e.g. fused with
 <h4 id="parakeet.Vocab.encode" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">encode</span><span class="p">(</span><span class="n">text</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L173" title="View source on GitHub: parakeet/vocab.py#L173" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab.encode" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L177" title="View source on GitHub: parakeet/vocab.py#L177" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab.encode" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -17992,7 +17992,7 @@ works both in plain Python and inside <code>@par.jit</code> (e.g. fused with
 <h4 id="parakeet.Vocab.decode" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">decode</span><span class="p">(</span><span class="n">ids</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L192" title="View source on GitHub: parakeet/vocab.py#L192" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab.decode" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/vocab.py#L196" title="View source on GitHub: parakeet/vocab.py#L196" target="_blank" rel="noopener">source</a> <a href="#parakeet.Vocab.decode" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18033,7 +18033,7 @@ works both in plain Python and inside <code>@par.jit</code> (e.g. fused with
 
         <p>Immutable variable-length sequence container in CSR layout.</p>
 <p><code>values</code> holds all elements concatenated along axis 0 (an <code>np.ndarray</code>,
-:class:<code>~parakeet.DeviceArray</code>, nested :class:<code>RaggedArray</code>, or a frozen
+<code>DeviceArray</code>, nested <code>RaggedArray</code>, or a frozen
 record/<code>NamedTuple</code> of arrays sharing the same leading length).
 <code>offsets</code> is a 1D integer array of length <code>num_segments + 1</code> with
 <code>offsets[0] == 0</code> and <code>offsets[i] &lt;= offsets[i + 1]</code>.</p>
@@ -18074,7 +18074,7 @@ record/<code>NamedTuple</code> of arrays sharing the same leading length).
 
     <div class="doc doc-contents ">
 
-        <p>Pack a Python iterable of variable-length sequences into a :class:<code>RaggedArray</code>.</p>
+        <p>Pack a Python iterable of variable-length sequences into a <code>RaggedArray</code>.</p>
 
 
     </div>
@@ -18096,7 +18096,7 @@ record/<code>NamedTuple</code> of arrays sharing the same leading length).
 
     <div class="doc doc-contents ">
 
-        <p>Build a :class:<code>RaggedArray</code> from flat <code>values</code> and per-segment <code>lengths</code>.</p>
+        <p>Build a <code>RaggedArray</code> from flat <code>values</code> and per-segment <code>lengths</code>.</p>
 
 
     </div>
@@ -18132,7 +18132,7 @@ record/<code>NamedTuple</code> of arrays sharing the same leading length).
 
     <div class="doc doc-contents ">
 
-        <p>Export this :class:<code>RaggedArray</code> zero-copy via the Arrow PyCapsule Interface.</p>
+        <p>Export this <code>RaggedArray</code> zero-copy via the Arrow PyCapsule Interface.</p>
 <p><code>uint8</code> payloads export as <code>LargeBinary</code> (<code>Z</code>) / <code>Binary</code> (<code>z</code>);
 numeric payloads export as <code>LargeList</code> (<code>+L</code>) / <code>List</code> (<code>+l</code>).</p>
 
@@ -18156,7 +18156,7 @@ numeric payloads export as <code>LargeList</code> (<code>+L</code>) / <code>List
 
     <div class="doc doc-contents ">
 
-        <p>Import a non-null Arrow Binary/Utf8/List array zero-copy as a :class:<code>RaggedArray</code>.</p>
+        <p>Import a non-null Arrow Binary/Utf8/List array zero-copy as a <code>RaggedArray</code>.</p>
 
 
     </div>
@@ -18179,7 +18179,7 @@ numeric payloads export as <code>LargeList</code> (<code>+L</code>) / <code>List
             <code>parakeet.RecordArray</code>
 
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/record_array.py#L218" title="View source on GitHub: parakeet/record_array.py#L218" target="_blank" rel="noopener">source</a> <a href="#parakeet.RecordArray" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/record_array.py#L220" title="View source on GitHub: parakeet/record_array.py#L220" target="_blank" rel="noopener">source</a> <a href="#parakeet.RecordArray" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -18188,7 +18188,7 @@ numeric payloads export as <code>LargeList</code> (<code>+L</code>) / <code>List
 
         <p>Contiguous, device-resident structure-of-arrays (SoA) container for <code>Array[Record, D]</code>.</p>
 <p>Stores each field of <code>cls</code> in a separate contiguous array (<code>np.ndarray</code>,
-:class:<code>~parakeet.DeviceArray</code>, or recursively nested :class:<code>RecordArray</code>)
+<code>DeviceArray</code>, or recursively nested <code>RecordArray</code>)
 sharing a leading domain shape <code>shape</code>.</p>
 
 
@@ -18238,12 +18238,12 @@ sharing a leading domain shape <code>shape</code>.</p>
       <small class="doc doc-label doc-label-classmethod"><code>classmethod</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/record_array.py#L313" title="View source on GitHub: parakeet/record_array.py#L313" target="_blank" rel="noopener">source</a> <a href="#parakeet.RecordArray.from_soa" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/record_array.py#L315" title="View source on GitHub: parakeet/record_array.py#L315" target="_blank" rel="noopener">source</a> <a href="#parakeet.RecordArray.from_soa" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
 
-        <p>Construct a :class:<code>RecordArray</code> from already-separated SoA field buffers.</p>
+        <p>Construct a <code>RecordArray</code> from already-separated SoA field buffers.</p>
 
 
     </div>
@@ -18260,7 +18260,7 @@ sharing a leading domain shape <code>shape</code>.</p>
       <small class="doc doc-label doc-label-classmethod"><code>classmethod</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/record_array.py#L326" title="View source on GitHub: parakeet/record_array.py#L326" target="_blank" rel="noopener">source</a> <a href="#parakeet.RecordArray.from_records" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/record_array.py#L328" title="View source on GitHub: parakeet/record_array.py#L328" target="_blank" rel="noopener">source</a> <a href="#parakeet.RecordArray.from_records" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18282,7 +18282,7 @@ sharing a leading domain shape <code>shape</code>.</p>
       <small class="doc doc-label doc-label-classmethod"><code>classmethod</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/record_array.py#L353" title="View source on GitHub: parakeet/record_array.py#L353" target="_blank" rel="noopener">source</a> <a href="#parakeet.RecordArray.from_structured" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/record_array.py#L355" title="View source on GitHub: parakeet/record_array.py#L355" target="_blank" rel="noopener">source</a> <a href="#parakeet.RecordArray.from_structured" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18300,12 +18300,12 @@ sharing a leading domain shape <code>shape</code>.</p>
 <h4 id="parakeet.RecordArray.to_device" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">to_device</span><span class="p">(</span><span class="n">backend</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/record_array.py#L443" title="View source on GitHub: parakeet/record_array.py#L443" target="_blank" rel="noopener">source</a> <a href="#parakeet.RecordArray.to_device" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/record_array.py#L445" title="View source on GitHub: parakeet/record_array.py#L445" target="_blank" rel="noopener">source</a> <a href="#parakeet.RecordArray.to_device" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
 
-        <p>Move all leaf field buffers onto a GPU device as :class:<code>~parakeet.DeviceArray</code>s.</p>
+        <p>Move all leaf field buffers onto a GPU device as <code>DeviceArray</code>s.</p>
 
 
     </div>
@@ -18318,7 +18318,7 @@ sharing a leading domain shape <code>shape</code>.</p>
 <h4 id="parakeet.RecordArray.to_host" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">to_host</span><span class="p">()</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/record_array.py#L449" title="View source on GitHub: parakeet/record_array.py#L449" target="_blank" rel="noopener">source</a> <a href="#parakeet.RecordArray.to_host" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/record_array.py#L451" title="View source on GitHub: parakeet/record_array.py#L451" target="_blank" rel="noopener">source</a> <a href="#parakeet.RecordArray.to_host" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18336,7 +18336,7 @@ sharing a leading domain shape <code>shape</code>.</p>
 <h4 id="parakeet.RecordArray.to_structured" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">to_structured</span><span class="p">()</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/record_array.py#L455" title="View source on GitHub: parakeet/record_array.py#L455" target="_blank" rel="noopener">source</a> <a href="#parakeet.RecordArray.to_structured" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/record_array.py#L457" title="View source on GitHub: parakeet/record_array.py#L457" target="_blank" rel="noopener">source</a> <a href="#parakeet.RecordArray.to_structured" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -18726,7 +18726,7 @@ natively on CPU, CUDA, and Metal GPUs.</p>
 
 
 
-        <p>In-memory single-cell expression matrix (dense or :class:<code>CompressedMatrix</code>) paired with observation and variable metadata tables.</p>
+        <p>In-memory single-cell expression matrix (dense or <code>CompressedMatrix</code>) paired with observation and variable metadata tables.</p>
 
 
 
@@ -18812,7 +18812,7 @@ natively on CPU, CUDA, and Metal GPUs.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Return a zero-copy :class:<code>AlignmentGeometry</code> view excluding optional metadata columns.</p>
+        <p>Return a zero-copy <code>AlignmentGeometry</code> view excluding optional metadata columns.</p>
 
     </div>
 
@@ -18993,7 +18993,7 @@ fetched alignment window without re-walking CIGAR strings per variant locus.</p>
 
 
 
-        <p>Compact multi-locus projection results over a :class:<code>CigarGeometry</code> window.</p>
+        <p>Compact multi-locus projection results over a <code>CigarGeometry</code> window.</p>
 <p>Preserves anchor status, gapless query spans, deletions, splice junctions, and
 explicit insertion boundaries without baking consumer acceptance/rescue policies.</p>
 
@@ -19145,7 +19145,7 @@ explicit insertion boundaries without baking consumer acceptance/rescue policies
 
 
 
-        <p>CSR periodic neighbor list (<code>offsets</code>, <code>source</code>, <code>target</code>, <code>shifts</code>) produced by :func:<code>periodic_neighbors</code>.</p>
+        <p>CSR periodic neighbor list (<code>offsets</code>, <code>source</code>, <code>target</code>, <code>shifts</code>) produced by <code>periodic_neighbors</code>.</p>
 
 
 
@@ -19337,7 +19337,7 @@ Law 2 <code>dK</code>/<code>dV</code> backward passes.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Compress a 2D boolean mask <code>(M, N)</code> into a CSR :class:<code>BlockMask</code>.</p>
+        <p>Compress a 2D boolean mask <code>(M, N)</code> into a CSR <code>BlockMask</code>.</p>
 
 
     </div>
@@ -19359,7 +19359,7 @@ Law 2 <code>dK</code>/<code>dV</code> backward passes.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Build a banded (optionally causal) CSR :class:<code>BlockMask</code> without allocating an <code>M x N</code> mask.</p>
+        <p>Build a banded (optionally causal) CSR <code>BlockMask</code> without allocating an <code>M x N</code> mask.</p>
 
 
     </div>
@@ -19381,7 +19381,7 @@ Law 2 <code>dK</code>/<code>dV</code> backward passes.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Build an exact 3D AABB-pruned CSR :class:<code>BlockMask</code> for pairs within <code>cutoff</code>.</p>
+        <p>Build an exact 3D AABB-pruned CSR <code>BlockMask</code> for pairs within <code>cutoff</code>.</p>
 
 
     </div>
@@ -19737,19 +19737,19 @@ tuple of tensors. During autocast, half and bfloat16 inputs compute in float32.<
 <p>Implements the official Apache Arrow C Data Interface (<code>ArrowSchema</code>,
 <code>ArrowArray</code>, <code>ArrowArrayStream</code>) and PyCapsule Interface
 (<code>__arrow_c_array__</code>, <code>__arrow_c_stream__</code>) using Python's standard
-:mod:<code>ctypes</code> and :mod:<code>numpy</code>, with <strong>zero</strong> required dependency on <code>pyarrow</code>
+<code>ctypes</code> and <code>numpy</code>, with <strong>zero</strong> required dependency on <code>pyarrow</code>
 or <code>pandas</code>.</p>
 <p>Every Arrow column maps directly onto Parakeet's existing compile-time data
 structures with zero copy whenever layouts match:</p>
 <ul>
 <li>Fixed-width primitives (<code>bool</code>, <code>int8..64</code>, <code>uint8..64</code>, <code>float32</code>,
-  <code>float64</code>) -&gt; :class:<code>numpy.ndarray</code> view (or :class:<code>MaskedArray</code> when
+  <code>float64</code>) -&gt; <code>numpy.ndarray</code> view (or <code>MaskedArray</code> when
   nulls are present).</li>
 <li>Variable-length binary / UTF-8 / list arrays (<code>z</code>, <code>Z</code>, <code>u</code>, <code>U</code>,
-  <code>+l</code>, <code>+L</code>) -&gt; :class:<code>~parakeet.RaggedArray</code> (or :class:<code>MaskedArray</code>
+  <code>+l</code>, <code>+L</code>) -&gt; <code>RaggedArray</code> (or <code>MaskedArray</code>
   wrapping a <code>RaggedArray</code>).</li>
 <li><code>StructArray</code> (<code>+s</code>) / <code>RecordBatch</code> / <code>Table</code> / <code>ArrowArrayStream</code>
-  -&gt; :class:<code>Table</code>, a compile-time record of named columns that dissolves into
+  -&gt; <code>Table</code>, a compile-time record of named columns that dissolves into
   flat array leaves during elaboration with no library-specific IR.</li>
 </ul>
 
@@ -19851,8 +19851,8 @@ operation lowers directly onto Parakeet's core primitives:</p>
 
 
         <p>Immutable columnar table represented as a compile-time record of named columns.</p>
-<p>Columns may be dense :class:<code>numpy.ndarray</code>s, :class:<code>MaskedArray</code>s, or
-:class:<code>~parakeet.RaggedArray</code>s sharing the same leading row count. Inside
+<p>Columns may be dense <code>numpy.ndarray</code>s, <code>MaskedArray</code>s, or
+<code>RaggedArray</code>s sharing the same leading row count. Inside
 <code>@par.jit</code>, <code>Table</code> dissolves completely into its column leaves with zero
 Python object overhead.</p>
 
@@ -19975,7 +19975,7 @@ validity bitmaps, cross-chunk dictionary remapping, and optional <code>rewind()<
 
     <div class="doc doc-contents ">
 
-        <p>Attach conservative min/max :class:<code>PredicateClause</code> filters for row-group skipping.</p>
+        <p>Attach conservative min/max <code>PredicateClause</code> filters for row-group skipping.</p>
 
 
     </div>
@@ -20029,7 +20029,7 @@ validity bitmaps, cross-chunk dictionary remapping, and optional <code>rewind()<
 
     <div class="doc doc-contents ">
 
-        <p>Explicitly materialize all remaining batches into one contiguous :class:<code>Table</code>.</p>
+        <p>Explicitly materialize all remaining batches into one contiguous <code>Table</code>.</p>
 
 
     </div>
@@ -20051,7 +20051,7 @@ validity bitmaps, cross-chunk dictionary remapping, and optional <code>rewind()<
 
     <div class="doc doc-contents ">
 
-        <p>Build a lazy :class:<code>ArrowStreamSource</code> over variable-size :class:<code>Table</code> row groups.</p>
+        <p>Build a lazy <code>ArrowStreamSource</code> over variable-size <code>Table</code> row groups.</p>
 
 
     </div>
@@ -20086,7 +20086,7 @@ validity bitmaps, cross-chunk dictionary remapping, and optional <code>rewind()<
 
 
         <p>Zero-unpack 1-bit-per-row Arrow validity column (8x smaller than <code>bool[N]</code> over PCIe).</p>
-<p>Compatible with :class:<code>~parakeet.backends.kernel_ir.PackedNullUnpack</code> for
+<p>Compatible with <code>PackedNullUnpack</code> for
 on-the-fly register unpacking inside CUDA/PTX/Metal kernels.</p>
 
 
@@ -20139,7 +20139,7 @@ on-the-fly register unpacking inside CUDA/PTX/Metal kernels.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Materialize as a standard :class:<code>MaskedArray</code>.</p>
+        <p>Materialize as a standard <code>MaskedArray</code>.</p>
 
 
     </div>
@@ -20255,9 +20255,9 @@ capsule).</p>
 
         <p>Import an <code>arrow_array_stream</code> PyCapsule or stream-capable object lazily or eagerly (#765).</p>
 <p>When <code>lazy=True</code> (default), inspects <code>ArrowSchema</code> up front and returns a
-pull-based :class:<code>ArrowStreamSource</code> without calling <code>_concat_columns</code>.
+pull-based <code>ArrowStreamSource</code> without calling <code>_concat_columns</code>.
 Non-struct streams (e.g. <code>pyarrow.ChunkedArray</code>) are exposed as explicit
-single-column :class:<code>Table</code> batches using the schema's name or <code>"value"</code>.</p>
+single-column <code>Table</code> batches using the schema's name or <code>"value"</code>.</p>
 
 
     </div>
@@ -20293,8 +20293,8 @@ single-column :class:<code>Table</code> batches using the schema's name or <code
 
     <div class="doc doc-contents ">
 
-        <p>Export a NumPy array, :class:<code>RaggedArray</code>, :class:<code>MaskedArray</code>, or
-:class:<code>Table</code> as an <code>(arrow_schema, arrow_array)</code> PyCapsule pair.</p>
+        <p>Export a NumPy array, <code>RaggedArray</code>, <code>MaskedArray</code>, or
+<code>Table</code> as an <code>(arrow_schema, arrow_array)</code> PyCapsule pair.</p>
 
 
     </div>
@@ -20312,7 +20312,7 @@ single-column :class:<code>Table</code> batches using the schema's name or <code
 
     <div class="doc doc-contents ">
 
-        <p>Export a :class:<code>Table</code> as a single-batch <code>arrow_array_stream</code> PyCapsule.</p>
+        <p>Export a <code>Table</code> as a single-batch <code>arrow_array_stream</code> PyCapsule.</p>
 
 
     </div>
@@ -20339,12 +20339,12 @@ single-column :class:<code>Table</code> batches using the schema's name or <code
 
     <div class="doc doc-contents first">
 
-        <p>Thin pandas library adapter over :mod:<code>parakeet.arrow</code> and core <code>Index*</code> operators.</p>
+        <p>Thin pandas library adapter over <code>parakeet.arrow</code> and core <code>Index*</code> operators.</p>
 <p>Rather than maintaining a separate DataFrame engine or pandas-specific IR,
 every type here is a thin compile-time record (<code>__parakeet_record__ = True</code>)
-backed directly by :class:<code>parakeet.arrow.Table</code>,
-:class:<code>parakeet.arrow.MaskedArray</code>, :class:<code>parakeet.RaggedArray</code>,
-:class:<code>parakeet.SortedIndex</code>, and :class:<code>parakeet.FrozenHashTable</code>:</p>
+backed directly by <code>parakeet.arrow.Table</code>,
+<code>parakeet.arrow.MaskedArray</code>, <code>parakeet.RaggedArray</code>,
+<code>parakeet.SortedIndex</code>, and <code>parakeet.FrozenHashTable</code>:</p>
 <ul>
 <li>Elementwise column arithmetic, shifts, windows &amp; comparisons -&gt; <code>IndexMap</code></li>
 <li>Masked reductions (<code>sum</code>, <code>mean</code>, <code>min</code>, <code>max</code>, <code>var</code>, <code>std</code>, <code>count</code>) -&gt; <code>IndexReduce(where=valid)</code></li>
@@ -20357,10 +20357,10 @@ backed directly by :class:<code>parakeet.arrow.Table</code>,
 <ul>
 <li><strong>Canonical contract:</strong> pandas 3.0 Copy-on-Write / Arrow-first semantics
   (immutable transforms, <code>ddof=1</code> default on <code>var</code>/<code>std</code>, Arrow-native
-  null propagation via :class:<code>~parakeet.arrow.MaskedArray</code>; <code>inplace=True</code>
+  null propagation via <code>MaskedArray</code>; <code>inplace=True</code>
   is rejected loudly).</li>
 <li><strong>Boundary compatibility (pandas 2.x and 3+):</strong> zero hard dependency on
-  <code>pandas</code>. :func:<code>from_pandas</code> / :func:<code>to_pandas</code> use the Arrow PyCapsule
+  <code>pandas</code>. <code>from_pandas</code> / <code>to_pandas</code> use the Arrow PyCapsule
   protocol (<code>__arrow_c_stream__</code> / <code>__arrow_c_array__</code>) when available
   (pandas 3+ and Arrow-backed pandas 2.x columns), and fall back cleanly to
   pandas 2.x nullable <code>ExtensionArray</code> (<code>_data</code>/<code>_mask</code>), <code>object</code>
@@ -20405,8 +20405,8 @@ backed directly by :class:<code>parakeet.arrow.Table</code>,
 
 
 
-        <p>Thin 1D column wrapper over a dense <code>ndarray</code>, :class:<code>~parakeet.arrow.MaskedArray</code>,
-or :class:<code>~parakeet.RaggedArray</code>.</p>
+        <p>Thin 1D column wrapper over a dense <code>ndarray</code>, <code>MaskedArray</code>,
+or <code>RaggedArray</code>.</p>
 
 
 
@@ -20562,7 +20562,7 @@ validity bitmaps, updating the output validity bitmap accordingly.</p>
 
 
 
-        <p>Thin columnar DataFrame record wrapping :class:<code>~parakeet.arrow.Table</code>.</p>
+        <p>Thin columnar DataFrame record wrapping <code>Table</code>.</p>
 
 
 
@@ -20704,8 +20704,8 @@ validity bitmaps, updating the output validity bitmap accordingly.</p>
 
     <div class="doc doc-contents ">
 
-        <p>O(1) compiled hash join lookup of <code>self[key_col]</code> against a :class:<code>FrozenHashTable</code>.</p>
-<p>When <code>self[key_col]</code> is a :class:<code>~parakeet.arrow.MaskedArray</code>, null keys
+        <p>O(1) compiled hash join lookup of <code>self[key_col]</code> against a <code>FrozenHashTable</code>.</p>
+<p>When <code>self[key_col]</code> is a <code>MaskedArray</code>, null keys
 produce null outputs (with <code>default</code> in the underlying data buffer) rather
 than looking up the masked payload value.</p>
 
@@ -20762,7 +20762,7 @@ a stable sort and binary search. Null keys never match.</p>
 
 
 
-        <p>Grouped view of a :class:<code>DataFrame</code> lowering aggregations directly to <code>IndexScatter</code>.</p>
+        <p>Grouped view of a <code>DataFrame</code> lowering aggregations directly to <code>IndexScatter</code>.</p>
 
 
 
@@ -20814,7 +20814,7 @@ a stable sort and binary search. Null keys never match.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Run multiple aggregations into one :class:<code>DataFrame</code> (sibling scatters fuse).</p>
+        <p>Run multiple aggregations into one <code>DataFrame</code> (sibling scatters fuse).</p>
 <p><code>spec</code> maps <code>col_name -&gt; op_name</code> (e.g. <code>{"salary": "mean"}</code>),
 <code>col_name -&gt; [op1, op2, ...]</code> (producing <code>f"{col_name}_{op}"</code> columns),
 or <code>out_name -&gt; (col_name, op_name)</code> (e.g. <code>{"avg_sal": ("salary", "mean")}</code>).</p>
@@ -20937,7 +20937,7 @@ or <code>out_name -&gt; (col_name, op_name)</code> (e.g. <code>{"avg_sal": ("sal
 
 
 
-        <p>Fixed-window rolling view over a :class:<code>Series</code> lowering to L1 loops (small <code>w</code>) or O(N) scans.</p>
+        <p>Fixed-window rolling view over a <code>Series</code> lowering to L1 loops (small <code>w</code>) or O(N) scans.</p>
 
 
 
@@ -20987,7 +20987,7 @@ or <code>out_name -&gt; (col_name, op_name)</code> (e.g. <code>{"avg_sal": ("sal
 
 
 
-        <p>Expanding cumulative window view over a :class:<code>Series</code>.</p>
+        <p>Expanding cumulative window view over a <code>Series</code>.</p>
 
 
 
@@ -21037,7 +21037,7 @@ or <code>out_name -&gt; (col_name, op_name)</code> (e.g. <code>{"avg_sal": ("sal
 
 
 
-        <p>Exponentially weighted moving view over a :class:<code>Series</code> (<code>adjust=False</code> or <code>adjust=True</code>).</p>
+        <p>Exponentially weighted moving view over a <code>Series</code> (<code>adjust=False</code> or <code>adjust=True</code>).</p>
 <p>Emits canonical first-order affine recurrences <code>s = a_t * s + b_t</code> that
 lower to chunkwise parallel affine prefix scans across CPU cores and
 single-pass decoupled look-back <code>ChainedScan</code> kernels on CUDA GPUs.</p>
@@ -21126,7 +21126,7 @@ single-pass decoupled look-back <code>ChainedScan</code> kernels on CUDA GPUs.</
 
 
 
-        <p>Vectorized byte-level string accessor (<code>s.str.*</code>) over a :class:<code>Series</code> of :class:<code>~parakeet.RaggedArray</code>.</p>
+        <p>Vectorized byte-level string accessor (<code>s.str.*</code>) over a <code>Series</code> of <code>RaggedArray</code>.</p>
 <p><code>str.len()</code> returns UTF-8 byte lengths and <code>str.lower()</code>/<code>str.upper()</code> perform ASCII case folding.</p>
 
 
@@ -21177,7 +21177,7 @@ single-pass decoupled look-back <code>ChainedScan</code> kernels on CUDA GPUs.</
 
 
 
-        <p>Vectorized calendar accessor (<code>s.dt.*</code>) over a :class:<code>Series</code> of <code>int64</code> epoch nanoseconds.</p>
+        <p>Vectorized calendar accessor (<code>s.dt.*</code>) over a <code>Series</code> of <code>int64</code> epoch nanoseconds.</p>
 
 
 
@@ -21262,7 +21262,7 @@ payload columns.</p>
         <p>Bin values into discrete interval indices <code>0 .. n_bins - 1</code> (like <code>pd.cut(..., labels=False)</code>).</p>
 <p><code>bins</code> may be an integer bin count (equal-width bins over <code>[min(x), max(x)]</code>)
 or a sorted sequence/array of bin edges. Values outside <code>[edges[0], edges[-1]]</code>
-become null in a :class:<code>~parakeet.arrow.MaskedArray</code>.</p>
+become null in a <code>MaskedArray</code>.</p>
 
 
     </div>
@@ -21298,7 +21298,7 @@ become null in a :class:<code>~parakeet.arrow.MaskedArray</code>.</p>
 
     <div class="doc doc-contents ">
 
-        <p>Concatenate a sequence of :class:<code>DataFrame</code>s or :class:<code>Series</code> along axis 0.</p>
+        <p>Concatenate a sequence of <code>DataFrame</code>s or <code>Series</code> along axis 0.</p>
 
 
     </div>
@@ -21353,8 +21353,8 @@ with nullable ExtensionArray / string / NumPy adapter on pandas 2.x).</p>
 
     <div class="doc doc-contents ">
 
-        <p>Convert a Parakeet :class:<code>DataFrame</code>, :class:<code>Series</code>, :class:<code>Table</code>, or
-:class:<code>MaskedArray</code> to a pandas object (requires <code>pandas</code> installed).</p>
+        <p>Convert a Parakeet <code>DataFrame</code>, <code>Series</code>, <code>Table</code>, or
+<code>MaskedArray</code> to a pandas object (requires <code>pandas</code> installed).</p>
 
 
     </div>
@@ -21404,13 +21404,13 @@ with nullable ExtensionArray / string / NumPy adapter on pandas 2.x).</p>
 submodule hierarchy, lowering directly onto Parakeet's core primitives and
 algebraic optimizations:</p>
 <ul>
-<li>:data:<code>special</code>: <code>digamma</code>, <code>erf</code>, <code>erfc</code>, <code>gamma</code>, <code>gammaln</code>,
+<li><code>special</code>: <code>digamma</code>, <code>erf</code>, <code>erfc</code>, <code>gamma</code>, <code>gammaln</code>,
   <code>expit</code>, <code>logit</code>, <code>logsumexp</code>, <code>softmax</code>, <code>ndtr</code>, <code>xlogy</code></li>
-<li>:data:<code>linalg</code>: <code>cholesky</code>, <code>det</code>, <code>eigh</code>, <code>eigvalsh</code>, <code>inv</code>,
+<li><code>linalg</code>: <code>cholesky</code>, <code>det</code>, <code>eigh</code>, <code>eigvalsh</code>, <code>inv</code>,
   <code>lstsq</code>, <code>norm</code>, <code>pinv</code>, <code>qr</code>, <code>solve</code>, <code>svd</code></li>
-<li>:data:<code>spatial</code> (<code>spatial.distance</code>): <code>cdist</code>, <code>pdist</code> (compile via
+<li><code>spatial</code> (<code>spatial.distance</code>): <code>cdist</code>, <code>pdist</code> (compile via
   indexified pairwise reductions instead of allocating Python loops)</li>
-<li>:data:<code>signal</code>: <code>lfilter</code> (1st-order IIR triggers Parakeet's chunkwise
+<li><code>signal</code>: <code>lfilter</code> (1st-order IIR triggers Parakeet's chunkwise
   parallel affine scan)</li>
 </ul>
 <p>Every function works both inside <code>@par.jit</code> (inlined and fused with
@@ -21861,7 +21861,7 @@ Parakeet's chunkwise parallel affine prefix scan across all CPU cores and GPUs.<
 
 
 
-        <p>Compile-time labeled dataset mapping variable names to :class:<code>DataArray</code> entries plus scalar metadata.</p>
+        <p>Compile-time labeled dataset mapping variable names to <code>DataArray</code> entries plus scalar metadata.</p>
 
 
 
@@ -21949,7 +21949,7 @@ Parakeet's chunkwise parallel affine prefix scan across all CPU cores and GPUs.<
 
     <div class="doc doc-contents first">
 
-        <p>Adapt an in-memory <code>AnnData</code> object into an :class:<code>AnnotatedMatrix</code> for <code>@par.jit</code>.</p>
+        <p>Adapt an in-memory <code>AnnData</code> object into an <code>AnnotatedMatrix</code> for <code>@par.jit</code>.</p>
 
 
     </div>
@@ -21985,7 +21985,7 @@ Parakeet's chunkwise parallel affine prefix scan across all CPU cores and GPUs.<
 
     <div class="doc doc-contents first">
 
-        <p>Snapshot pysam records into a validated columnar :class:<code>AlignmentBatch</code>.</p>
+        <p>Snapshot pysam records into a validated columnar <code>AlignmentBatch</code>.</p>
 
 
 <p><span class="doc-section-title">Parameters:</span></p>
@@ -22085,7 +22085,7 @@ tag bytes matching HTSlib's <code>bam_get_aux</code> layout.</p>
 
     <div class="doc doc-contents first">
 
-        <p>Stream pysam records into bounded, validated :class:<code>AlignmentBatch</code> chunks.</p>
+        <p>Stream pysam records into bounded, validated <code>AlignmentBatch</code> chunks.</p>
 <p>Bounds each emitted batch by <strong>both</strong> <code>max_reads</code> and <code>max_bytes</code> so long-read
 datasets (PacBio HiFi / ONT) stay within a predictable memory ceiling.</p>
 
@@ -22337,7 +22337,7 @@ the trailing NUL terminator) and <code>valid</code> is <code>bool</code> disting
 
     <div class="doc doc-contents first">
 
-        <p>Compile-walk all CIGAR operations once into a reusable :class:<code>CigarGeometry</code>.</p>
+        <p>Compile-walk all CIGAR operations once into a reusable <code>CigarGeometry</code>.</p>
 
 
     </div>
@@ -22355,7 +22355,7 @@ the trailing NUL terminator) and <code>valid</code> is <code>bool</code> disting
 
     <div class="doc doc-contents first">
 
-        <p>Project multiple reference loci onto precomputed :class:<code>CigarGeometry</code> in one compiled pass.</p>
+        <p>Project multiple reference loci onto precomputed <code>CigarGeometry</code> in one compiled pass.</p>
 <p>Handles both nonempty half-open intervals (<code>locus_start &lt; locus_end</code>) and zero-width
 insertion loci (<code>locus_start == locus_end</code>) with distinct anchor and insertion-boundary
 semantics.</p>
@@ -22578,7 +22578,7 @@ and nullable values require an explicit choice of representation.</p>
 
     <div class="doc doc-contents first">
 
-        <p>Adapt a Biotite multiple sequence alignment into a compiled :class:<code>SequenceAlignment</code> record.</p>
+        <p>Adapt a Biotite multiple sequence alignment into a compiled <code>SequenceAlignment</code> record.</p>
 
 
     </div>
@@ -22656,7 +22656,7 @@ and nullable values require an explicit choice of representation.</p>
     <div class="doc doc-contents first">
 
         <p>Verify structural, scoping, typing, and ownership invariants of <code>fn</code>.</p>
-<p>Returns <code>fn</code> so it can be used inline; raises :class:<code>InternalError</code> on any
+<p>Returns <code>fn</code> so it can be used inline; raises <code>InternalError</code> on any
 violation.</p>
 
 
@@ -22681,12 +22681,12 @@ violation.</p>
 
 
 
-        <p>Five progressive lowering levels enforced by :func:<code>verify_level</code>.</p>
+        <p>Five progressive lowering levels enforced by <code>verify_level</code>.</p>
 <ul>
 <li><code>VALUE_SSA</code> (0): 5-op value-level SSA (<code>Map</code>, <code>Reduce</code>, <code>Recur</code>, <code>Expand</code>, <code>Scatter</code>).</li>
 <li><code>ALGEBRAIC_SSA</code> (1): Post-AD / algebraically simplified 5-op SSA (no AD boundary barriers).</li>
 <li><code>BUFFERIZED_OPS</code> (2): Bufferized <code>Index*</code> operator IR (explicit buffers &amp; scopes, no <code>ParLoop</code>).</li>
-<li><code>SCHEDULED_OPS</code> (3): Bufferized <code>Index*</code> IR with attached hardware :class:<code>~parakeet.syntax.ir.OpSchedule</code>.</li>
+<li><code>SCHEDULED_OPS</code> (3): Bufferized <code>Index*</code> IR with attached hardware <code>OpSchedule</code>.</li>
 <li><code>LOWERED_LOOPS</code> (4): Fully lowered loop IR (zero high-level <code>Index*</code> operators) + target semantic hull.</li>
 </ul>
 
@@ -22731,8 +22731,8 @@ violation.</p>
     <div class="doc doc-contents first">
 
         <p>Verify that <code>fn</code> satisfies every structural invariant of progressive-lowering <code>level</code>.</p>
-<p>Raises :class:<code>~parakeet.errors.InternalError</code> on any IR invariant violation (or
-:class:<code>~parakeet.errors.BackendUnavailable</code> at <code>LOWERED_LOOPS</code> if <code>target</code>'s
+<p>Raises <code>InternalError</code> on any IR invariant violation (or
+<code>BackendUnavailable</code> at <code>LOWERED_LOOPS</code> if <code>target</code>'s
 semantic hull is exceeded under <code>device_fallback="error"</code>).</p>
 
 
@@ -22775,7 +22775,7 @@ deterministically at compile time.</p>
 
         <p>Verify that every lowered parallel loop in <code>fn</code> fits <code>target</code>'s semantic hull.</p>
 <p>When <code>fallback</code> (defaulting to <code>parakeet.config.device_fallback</code>) is
-<code>"error"</code> and any violation is found, raises :class:<code>BackendUnavailable</code>
+<code>"error"</code> and any violation is found, raises <code>BackendUnavailable</code>
 immediately before backend code generation.  Under <code>"warn"</code> or <code>"silent"</code>,
 returns the violation list and leaves CPU fallback handling to the device
 planner.</p>
@@ -22848,7 +22848,7 @@ planner.</p>
     <div class="doc doc-contents first">
 
         <p>Exception hierarchy.</p>
-<p>Compile-time problems are reported as :class:<code>CompileError</code> subclasses that
+<p>Compile-time problems are reported as <code>CompileError</code> subclasses that
 carry the location of the offending Python source, so the message points at the
 user's code rather than at Parakeet internals.  Runtime problems detected by
 generated code (out-of-bounds indices, shape mismatches, ...) are re-raised as
@@ -23362,7 +23362,7 @@ call sites (outermost first) through which the failing code was inlined.</p>
     <div class="doc doc-contents first">
 
         <p>Einops-compatible tensor manipulation helpers for Parakeet.</p>
-<p>Provides :func:<code>rearrange</code>, :func:<code>repeat</code>, and :func:<code>reduce</code>, usable both
+<p>Provides <code>rearrange</code>, <code>repeat</code>, and <code>reduce</code>, usable both
 inside <code>@par.jit</code> (lowering directly onto Parakeet's zero-copy views and
 general data-parallel reductions) and standalone in eager NumPy code without
 requiring the optional third-party <code>einops</code> package.</p>
@@ -23405,8 +23405,8 @@ same staged lowering inside <code>@par.jit</code>.</p>
 <p>Inside <code>@par.jit</code> this lowers to zero-copy <code>reshape</code> and <code>transpose</code>
 views.  Outside <code>@par.jit</code> it runs directly on NumPy arrays without
 requiring the third-party <code>einops</code> package.</p>
-<p>Example::</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>rearrange(x, "b t (h d) -&gt; b h t d", h=4)
+<p>Example:</p>
+<div class="highlight"><pre><span></span><code><a id="parakeet.einops.rearrange--__codelineno-0-1" name="parakeet.einops.rearrange--__codelineno-0-1" href="#parakeet.einops.rearrange--__codelineno-0-1"></a><span class="n">rearrange</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="s2">"b t (h d) -&gt; b h t d"</span><span class="p">,</span> <span class="n">h</span><span class="o">=</span><span class="mi">4</span><span class="p">)</span>
 </code></pre></div>
 
 
@@ -23420,7 +23420,7 @@ requiring the third-party <code>einops</code> package.</p>
 <h4 id="parakeet.einops.repeat" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">repeat</span><span class="p">(</span><span class="n">tensor</span><span class="p">,</span> <span class="n">pattern</span><span class="p">,</span> <span class="o">**</span><span class="n">axes_lengths</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/einops_lib.py#L379" title="View source on GitHub: parakeet/lib/einops_lib.py#L379" target="_blank" rel="noopener">source</a> <a href="#parakeet.einops.repeat" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/einops_lib.py#L381" title="View source on GitHub: parakeet/lib/einops_lib.py#L381" target="_blank" rel="noopener">source</a> <a href="#parakeet.einops.repeat" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -23429,8 +23429,8 @@ requiring the third-party <code>einops</code> package.</p>
 <p>Inside <code>@par.jit</code> this lowers to zero-copy <code>expand_dims</code> / broadcast
 views (materializing only when merged across a broadcast axis or returned as
 a contiguous buffer).  Outside <code>@par.jit</code> it runs directly on NumPy arrays.</p>
-<p>Example::</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>repeat(x, "h w -&gt; b (h 2) (w 2)", b=4)
+<p>Example:</p>
+<div class="highlight"><pre><span></span><code><a id="parakeet.einops.repeat--__codelineno-0-1" name="parakeet.einops.repeat--__codelineno-0-1" href="#parakeet.einops.repeat--__codelineno-0-1"></a><span class="n">repeat</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="s2">"h w -&gt; b (h 2) (w 2)"</span><span class="p">,</span> <span class="n">b</span><span class="o">=</span><span class="mi">4</span><span class="p">)</span>
 </code></pre></div>
 
 
@@ -23444,7 +23444,7 @@ a contiguous buffer).  Outside <code>@par.jit</code> it runs directly on NumPy a
 <h4 id="parakeet.einops.reduce" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">reduce</span><span class="p">(</span><span class="n">tensor</span><span class="p">,</span> <span class="n">pattern</span><span class="p">,</span> <span class="n">reduction</span><span class="p">,</span> <span class="o">**</span><span class="n">axes_lengths</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/einops_lib.py#L443" title="View source on GitHub: parakeet/lib/einops_lib.py#L443" target="_blank" rel="noopener">source</a> <a href="#parakeet.einops.reduce" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/einops_lib.py#L447" title="View source on GitHub: parakeet/lib/einops_lib.py#L447" target="_blank" rel="noopener">source</a> <a href="#parakeet.einops.reduce" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -23453,8 +23453,8 @@ a contiguous buffer).  Outside <code>@par.jit</code> it runs directly on NumPy a
 <p><code>reduction</code> may be <code>"sum"</code>, <code>"mean"</code>, <code>"min"</code>, <code>"max"</code>, <code>"prod"</code>,
 <code>"any"</code>, <code>"all"</code>, an axis-reduction callable <code>f(arr, axis=...)</code>, or any
 user-defined binary scalar combiner <code>combine(acc, elem)</code>.</p>
-<p>Example::</p>
-<div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a>reduce(x, "b c (h 2) (w 2) -&gt; b c h w", "max")
+<p>Example:</p>
+<div class="highlight"><pre><span></span><code><a id="parakeet.einops.reduce--__codelineno-0-1" name="parakeet.einops.reduce--__codelineno-0-1" href="#parakeet.einops.reduce--__codelineno-0-1"></a><span class="n">reduce</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="s2">"b c (h 2) (w 2) -&gt; b c h w"</span><span class="p">,</span> <span class="s2">"max"</span><span class="p">)</span>
 </code></pre></div>
 
 

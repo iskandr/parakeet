@@ -4607,7 +4607,7 @@ Parakeet:</p>
 
     <div class="doc doc-contents first">
 
-        <p>Union of all node types that can appear in an :class:<code>AlgebraicGraph</code>.</p>
+        <p>Union of all node types that can appear in an <code>AlgebraicGraph</code>.</p>
 
     </div>
 
@@ -4632,7 +4632,7 @@ Parakeet:</p>
 
 
 
-        <p>External scalar or tensor parameter leaf in an :class:<code>AlgebraicGraph</code>.</p>
+        <p>External scalar or tensor parameter leaf in an <code>AlgebraicGraph</code>.</p>
 
 
 
@@ -5129,7 +5129,7 @@ Parakeet:</p>
 
     <div class="doc doc-contents first">
 
-        <p>Union of cross-statement and cross-output algebraic relations inferred across an :class:<code>AlgebraicGraph</code>.</p>
+        <p>Union of cross-statement and cross-output algebraic relations inferred across an <code>AlgebraicGraph</code>.</p>
 
     </div>
 
@@ -5505,7 +5505,7 @@ Parakeet:</p>
 
 
 
-        <p>Top-level algebraic summary returned by :func:<code>inspect_algebraic_properties</code>.</p>
+        <p>Top-level algebraic summary returned by <code>inspect_algebraic_properties</code>.</p>
 
 
 
@@ -5798,7 +5798,7 @@ vectorize, or dispatch across CPU threads and GPU grids.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Bufferized statements (typically loading inputs, computing scalars or nested reductions, and writing output buffers via :class:<code>Store</code>).</p>
+                <p>Bufferized statements (typically loading inputs, computing scalars or nested reductions, and writing output buffers via <code>Store</code>).</p>
               </div>
             </td>
           </tr>
@@ -5962,7 +5962,7 @@ subrange. A zero leaves scheduling unchanged.</p>
 
 
 
-        <p>Bufferized N-dimensional reduction folding one or more :class:<code>Fold</code> accumulators over <code>shape</code>.</p>
+        <p>Bufferized N-dimensional reduction folding one or more <code>Fold</code> accumulators over <code>shape</code>.</p>
 <p>At every coordinate <code>index</code> in <code>shape</code>, runs <code>pre</code> first. When <code>where</code>
 is set and evaluates to <code>False</code>, that coordinate is skipped; otherwise
 <code>body</code> runs and each fold updates its accumulator. Sibling reductions over
@@ -6025,7 +6025,7 @@ read in a single pass.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>List of :class:<code>Fold</code> accumulators produced by this reduction.</p>
+                <p>List of <code>Fold</code> accumulators produced by this reduction.</p>
               </div>
             </td>
           </tr>
@@ -6183,7 +6183,7 @@ reductions.</p>
 
 
 
-        <p>One accumulator of an :class:<code>IndexReduce</code> or :class:<code>IndexScan</code>.</p>
+        <p>One accumulator of an <code>IndexReduce</code> or <code>IndexScan</code>.</p>
 <p>Combines element contributions <code>value</code> across an index space into
 <code>result</code> using the binary combiner <code>(a, b) -&gt; combined</code> (computed by
 <code>combine</code>). When <code>op</code> names a known associative operation (such as
@@ -6317,7 +6317,7 @@ parallel and vectorize.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Extra coupled :class:<code>Carry</code> states updated alongside <code>a</code>.</p>
+                <p>Extra coupled <code>Carry</code> states updated alongside <code>a</code>.</p>
               </div>
             </td>
           </tr>
@@ -6372,7 +6372,7 @@ parallel and vectorize.</p>
 
 
 
-        <p>Auxiliary state carried alongside a :class:<code>Fold</code> accumulator.</p>
+        <p>Auxiliary state carried alongside a <code>Fold</code> accumulator.</p>
 <p>Used for multi-field monoids such as <code>(best_val, best_idx)</code> in
 <code>argmin</code>/<code>argmax</code>, <code>(count, mean, m2)</code> in Welford variance,
 <code>(max_val, sum_exp)</code> in online softmax, or the running output tile in
@@ -6515,10 +6515,10 @@ running accumulator <code>fold.result</code>, and runs <code>emit</code> (typica
 affine/bilinear), <code>tile_scan.py</code> parallelizes this into a 3-stage prefix
 scan (per-chunk fold -&gt; scan chunk summaries -&gt; apply block carries).</p>
 <p>Why 1-D? Scanning along one axis of an N-D array (e.g. <code>np.cumsum(X, axis=1)</code>)
-wraps a 1-D <code>IndexScan</code> inside an outer :class:<code>IndexMap</code> over the remaining
+wraps a 1-D <code>IndexScan</code> inside an outer <code>IndexMap</code> over the remaining
 batch axes. Separable multi-axis scans compose one 1-D scan per axis, while
 coupled multi-axis recurrences (where <code>(i, j)</code> depends simultaneously on
-<code>(i-1, j)</code>, <code>(i, j-1)</code>, <code>(i-1, j-1)</code>) use :class:<code>IndexWavefront</code>.</p>
+<code>(i-1, j)</code>, <code>(i, j-1)</code>, <code>(i-1, j-1)</code>) use <code>IndexWavefront</code>.</p>
 
 
 <p><span class="doc-section-title">Attributes:</span></p>
@@ -6576,7 +6576,7 @@ coupled multi-axis recurrences (where <code>(i, j)</code> depends simultaneously
             </td>
             <td>
               <div class="doc-md-description">
-                <p>:class:<code>Fold</code> describing the running accumulator and combiner.</p>
+                <p><code>Fold</code> describing the running accumulator and combiner.</p>
               </div>
             </td>
           </tr>
@@ -7438,7 +7438,7 @@ in <code>values</code> to length <code>total</code> and runs <code>emit_body</co
 <p>For every coordinate <code>index</code> in <code>shape</code> (skipping entries where <code>where</code>
 is <code>False</code>), evaluates <code>body</code> and flat destination index <code>target</code> in
 <code>[0, dest_size)</code>, then folds each update's <code>value</code> into <code>buf[target]</code>
-using either a primitive <code>op</code> or an arbitrary user-defined :class:<code>Fold</code>
+using either a primitive <code>op</code> or an arbitrary user-defined <code>Fold</code>
 combiner (<code>op="fold"</code>). Associative and commutative scatters lower to
 thread-privatized partial buffers on CPU or hardware atomics / lock-free
 <code>atomicCAS</code> loops on GPU; non-associative, non-commutative, or <code>"assign"</code>
@@ -7522,7 +7522,7 @@ updates execute deterministically in index order.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>List of :class:<code>ScatterUpdate</code> channels sharing <code>target</code> and <code>where</code>.</p>
+                <p>List of <code>ScatterUpdate</code> channels sharing <code>target</code> and <code>where</code>.</p>
               </div>
             </td>
           </tr>
@@ -7652,18 +7652,18 @@ within the same kernel when <code>dest_size</code> exceeds the shared-memory bud
 
 
 
-        <p>One destination channel <code>(buf, value, op, fold[, target])</code> updated by an :class:<code>IndexScatter</code>.</p>
+        <p>One destination channel <code>(buf, value, op, fold[, target])</code> updated by an <code>IndexScatter</code>.</p>
 <p><code>op</code> may be a primitive hardware-accelerated op (<code>"add"</code>, <code>"mul"</code>,
 <code>"min"</code>, <code>"max"</code>, bitwise ops), <code>"fold"</code> with an arbitrary user-defined
-:class:<code>Fold</code> combiner in <code>fold</code> (optionally followed immediately by
+<code>Fold</code> combiner in <code>fold</code> (optionally followed immediately by
 <code>len(fold.carries)</code> coupled <code>"fold_carry"</code> updates for multi-field
 combiners), or <code>"assign"</code> (ordered last-write-wins).
 <code>associative</code> and <code>commutative</code> are inferred from the combiner IR via
-:func:<code>~parakeet.transforms.algebraic_properties.analyze_combiner_ir</code> and
+<code>analyze_combiner_ir</code> and
 govern whether thread-privatized parallel merge or lock-free GPU atomics are
 permitted.
 When <code>target</code> is <code>None</code> (the default), the update writes to the enclosing
-:class:<code>IndexScatter</code>'s shared <code>target</code> index; when set, it overrides the
+<code>IndexScatter</code>'s shared <code>target</code> index; when set, it overrides the
 flat destination index for this update (e.g. fused multi-target scatters such
 as edge <code>source</code> and <code>target</code> gradient accumulations into one buffer).</p>
 
@@ -7729,7 +7729,7 @@ destination <code>target</code> buffer.</p>
 <li>if <code>tile_shape[k] is None</code>, axis <code>k</code> is left whole (<code>origin[k] = 0</code>,
   <code>extent[k] = shape[k]</code>).</li>
 </ul>
-<p><code>body</code> holds ordinary operator IR (including nested :class:<code>IndexTile</code>s),
+<p><code>body</code> holds ordinary operator IR (including nested <code>IndexTile</code>s),
 so multi-level cache blocking, K-tiling, reduction interchange, register
 jamming, and GPU shared-memory tiling are all compositions of one operator.</p>
 
@@ -8412,7 +8412,7 @@ the last buffer at scope exit.</p>
 
 
 
-        <p><code>while (true) body</code> - exits through :class:<code>Break</code>.</p>
+        <p><code>while (true) body</code> - exits through <code>Break</code>.</p>
 
 
 
@@ -8516,7 +8516,7 @@ the last buffer at scope exit.</p>
 
 
 
-        <p>Exit the innermost enclosing :class:<code>ForRange</code> or :class:<code>While</code> loop.</p>
+        <p>Exit the innermost enclosing <code>ForRange</code> or <code>While</code> loop.</p>
 
 
 
@@ -8568,7 +8568,7 @@ the last buffer at scope exit.</p>
 
 
 
-        <p>Skip to the next iteration of the innermost enclosing :class:<code>ForRange</code> or :class:<code>While</code> loop.</p>
+        <p>Skip to the next iteration of the innermost enclosing <code>ForRange</code> or <code>While</code> loop.</p>
 
 
 
@@ -9393,8 +9393,8 @@ carry <code>PARAKEET_RESTRICT</code> qualifiers.</p>
         <p>GPU <code>__shared__</code> / <code>threadgroup</code> block-tiling plan for an N-D
 map-of-reduction (any batch rank, any number of staged prologue inputs,
 arbitrary folds/carries, and arbitrary epilogue).</p>
-<p>Attached to an outer :class:<code>IndexTile</code> by :mod:<code>parakeet.transforms.tiling</code>
-and preserved onto its lowered :class:<code>ParLoop</code> so CUDA and Metal backends
+<p>Attached to an outer <code>IndexTile</code> by <code>parakeet.transforms.tiling</code>
+and preserved onto its lowered <code>ParLoop</code> so CUDA and Metal backends
 emit cooperative shared-memory + register-blocked kernels while the CPU
 runs <code>ParLoop.body</code>.</p>
 
@@ -9455,7 +9455,7 @@ index depends on a partial sum, the original schedule is preserved.</p>
 
 
         <p>SRAM-tiled rescaled-monoid execution plan (Laws 1, 2, 5) attached to an
-:class:<code>IndexTile</code> / :class:<code>ParLoop</code>.</p>
+<code>IndexTile</code> / <code>ParLoop</code>.</p>
 <p>Unifies single-pass tiled semiring monoids that eliminate <code>O(N^2)</code> or
 <code>O(N*V)</code> HBM materialization:</p>
 <ul>
@@ -9519,7 +9519,7 @@ index depends on a partial sum, the original schedule is preserved.</p>
 
 
         <p>An N-dimensional tile of an input expression (or fused prologue) staged
-into a tile-local buffer before an :class:<code>IndexTile</code>'s body runs.</p>
+into a tile-local buffer before an <code>IndexTile</code>'s body runs.</p>
 <p>Works for any number of inputs, any rank, and any axis traversal: <code>body</code>
 computes <code>value</code> at tile-local coordinates <code>index</code> over <code>shape</code> and
 writes into <code>buf</code> (L1 scratch on CPU, <code>__shared__</code> / <code>threadgroup</code>
@@ -9727,7 +9727,7 @@ wavefronts), and keeps serial control flow coherent with <code>__syncthreads()</
 
 
 
-        <p>Single-pass GPU decoupled look-back (chained) scan plan for an associative :class:<code>IndexScan</code>.</p>
+        <p>Single-pass GPU decoupled look-back (chained) scan plan for an associative <code>IndexScan</code>.</p>
 <p>Supports any <code>analyze_combiner_ir</code>-certified associative scalar or coupled
 multi-field combiner (commutative or non-commutative, seeded or unseeded).</p>
 
@@ -9779,7 +9779,7 @@ multi-field combiner (commutative or non-commutative, seeded or unseeded).</p>
 
 
 
-        <p>Coalesced grid-stride GPU block reduction plan for any associative :class:<code>IndexReduce</code>.</p>
+        <p>Coalesced grid-stride GPU block reduction plan for any associative <code>IndexReduce</code>.</p>
 <p>Supports arbitrary <code>analyze_combiner_ir</code>-certified associative scalar or
 multi-field <code>Fold</code>+<code>Carry</code> combiners, filtered <code>where</code> predicates,
 and deadlock-free <code>ir.Check</code> statements.</p>
@@ -9832,7 +9832,7 @@ and deadlock-free <code>ir.Check</code> statements.</p>
 
 
 
-        <p>Coalesced multi-block warp-ballot GPU stream compaction plan for :class:<code>IndexFilter</code>.</p>
+        <p>Coalesced multi-block warp-ballot GPU stream compaction plan for <code>IndexFilter</code>.</p>
 <p>Two passes (<code>mode="count"</code> then <code>mode="write"</code>) over <code>tile_items = 2048</code>
 elements per CTA (<code>256</code> threads × <code>8</code> items/thread), preserving exact
 sequential output index order with coalesced global reads and writes.</p>
@@ -9995,7 +9995,7 @@ optional trailing coalesced 1-D row epilogue <code>IndexMap</code> over <code>k_
 
 
 
-        <p>One 1-D coalesced warp-reduction stage inside a :class:<code>WarpRowReducePlan</code>.</p>
+        <p>One 1-D coalesced warp-reduction stage inside a <code>WarpRowReducePlan</code>.</p>
 
 
 
@@ -10144,7 +10144,7 @@ optional trailing coalesced 1-D row epilogue <code>IndexMap</code> over <code>k_
 
     <div class="doc doc-contents first">
 
-        <p>Union of types carried by an SSA :class:<code>Val</code> (scalar, value-level tensor, or low-level buffer).</p>
+        <p>Union of types carried by an SSA <code>Val</code> (scalar, value-level tensor, or low-level buffer).</p>
 
     </div>
 
@@ -10168,10 +10168,10 @@ optional trailing coalesced 1-D row epilogue <code>IndexMap</code> over <code>k_
 
 
         <p>Single-assignment SSA value (scalar or value-level tensor).</p>
-<p>Subclasses :class:<code>~parakeet.syntax.ir.Expr</code> so scalar SSA values can be used
-directly inside scalar arithmetic trees (:class:<code>~parakeet.syntax.ir.Prim</code>,
-:class:<code>~parakeet.syntax.ir.Cast</code>, etc.). Identity and hashing follow unique
-<code>uid</code> (matching :class:<code>~parakeet.syntax.ir.Var</code>).</p>
+<p>Subclasses <code>Expr</code> so scalar SSA values can be used
+directly inside scalar arithmetic trees (<code>Prim</code>,
+<code>Cast</code>, etc.). Identity and hashing follow unique
+<code>uid</code> (matching <code>Var</code>).</p>
 
 
 
@@ -10424,7 +10424,7 @@ directly inside scalar arithmetic trees (:class:<code>~parakeet.syntax.ir.Prim</
         <p>Evaluate an independent body at every coordinate of an N-dimensional box, producing one or more output tensors.</p>
 <p>Each coordinate <code>indices = (i_0, ..., i_{k-1})</code> in <code>0 &lt;= i_d &lt; shape[d]</code>
 runs <code>body</code> independently and yields one scalar per output tensor in
-<code>results</code>. Inputs are read purely through :class:<code>TensorGet</code> rather than raw
+<code>results</code>. Inputs are read purely through <code>TensorGet</code> rather than raw
 buffer pointers.</p>
 <p>Examples of user code that lower to <code>Map</code>: element-wise ufuncs
 (<code>a + b * c</code>), broadcasts (<code>x[:, None] - y[None, :]</code>), transposes,
@@ -10481,7 +10481,7 @@ slices, <code>par.map</code>, <code>par.imap</code>, and independent comprehensi
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Output tensor :class:<code>Val</code> nodes defined by this <code>Map</code> (one per entry in <code>yields</code>).</p>
+                <p>Output tensor <code>Val</code> nodes defined by this <code>Map</code> (one per entry in <code>yields</code>).</p>
               </div>
             </td>
           </tr>
@@ -10606,8 +10606,8 @@ slices, <code>par.map</code>, <code>par.imap</code>, and independent comprehensi
         <p>Collapse an N-dimensional coordinate grid into one or more scalar summaries using associative or ordered folds.</p>
 <p>At each coordinate <code>indices</code> in <code>shape</code>, <code>pre</code> runs first. If <code>where</code>
 is present and evaluates to <code>False</code>, that coordinate is skipped (filtered
-reduction); otherwise <code>body</code> runs and each :class:<code>~parakeet.syntax.ir.Fold</code>
-combines its element value (plus any extra :class:<code>~parakeet.syntax.ir.Carry</code>
+reduction); otherwise <code>body</code> runs and each <code>Fold</code>
+combines its element value (plus any extra <code>Carry</code>
 states) into the running accumulator.</p>
 <p>Examples of user code that lower to <code>Reduce</code>: <code>np.sum</code>, <code>np.mean</code>,
 <code>np.max</code>, <code>np.argmin</code> (value + winning index carry), <code>np.var</code> (Welford
@@ -10659,7 +10659,7 @@ products, and <code>par.reduce</code> / <code>par.fold</code>.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>One or more :class:<code>~parakeet.syntax.ir.Fold</code> accumulators (each may carry auxiliary state via <code>carries</code>).</p>
+                <p>One or more <code>Fold</code> accumulators (each may carry auxiliary state via <code>carries</code>).</p>
               </div>
             </td>
           </tr>
@@ -10681,7 +10681,7 @@ products, and <code>par.reduce</code> / <code>par.fold</code>.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Scalar SSA :class:<code>Val</code> outputs (each fold's primary result followed by its carry results).</p>
+                <p>Scalar SSA <code>Val</code> outputs (each fold's primary result followed by its carry results).</p>
               </div>
             </td>
           </tr>
@@ -10813,15 +10813,15 @@ chooses the fastest parallel lowering automatically:</p>
 <ul>
 <li><strong>1-D single-step prefix scan</strong> (<code>len(shape) == 1</code> and <code>offsets == ((-1,),)</code>,
   e.g. <code>np.cumsum</code>, <code>par.scan</code>, 1st-order IIR <code>lfilter</code>, or linear
-  state-space recurrences): lowers to :class:<code>~parakeet.syntax.ir.IndexScan</code>,
+  state-space recurrences): lowers to <code>IndexScan</code>,
   which uses a 3-stage parallel prefix scan (chunk summary -&gt; scan summaries
   -&gt; apply carry) whenever the combiner is associative or affine. Scanning
   along one axis of an N-D array wraps this 1-D <code>Recur</code> inside an outer
-  :class:<code>Map</code> over the remaining batch axes.</li>
+  <code>Map</code> over the remaining batch axes.</li>
 <li><strong>N-D causal recurrence / dynamic programming</strong> (e.g. Smith-Waterman,
   Needleman-Wunsch, <code>par.wavefront</code>, or 3-D Gauss-Seidel stencils with
   offsets like <code>((-1, 0), (0, -1), (-1, -1))</code>): lowers to
-  :class:<code>~parakeet.syntax.ir.IndexWavefront</code>, sweeping parallel hyperplanes
+  <code>IndexWavefront</code>, sweeping parallel hyperplanes
   (anti-diagonals in 2-D) in rolling memory without allocating the full grid.</li>
 </ul>
 
@@ -10914,7 +10914,7 @@ chooses the fastest parallel lowering automatically:</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Output SSA :class:<code>Val</code> nodes (either full-grid tensors or final corner scalars, one per state field).</p>
+                <p>Output SSA <code>Val</code> nodes (either full-grid tensors or final corner scalars, one per state field).</p>
               </div>
             </td>
           </tr>
@@ -10985,7 +10985,7 @@ chooses the fastest parallel lowering automatically:</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>For 1-D scans, the :class:<code>~parakeet.syntax.ir.Fold</code> describing the running accumulator combiner.</p>
+                <p>For 1-D scans, the <code>Fold</code> describing the running accumulator combiner.</p>
               </div>
             </td>
           </tr>
@@ -11127,7 +11127,7 @@ chooses the fastest parallel lowering automatically:</p>
 
 
 
-        <p>Boundary initial values supplied to :class:<code>Recur</code> when a predecessor coordinate falls outside the grid.</p>
+        <p>Boundary initial values supplied to <code>Recur</code> when a predecessor coordinate falls outside the grid.</p>
 
 
 <p><span class="doc-section-title">Attributes:</span></p>
@@ -11360,7 +11360,7 @@ chooses the fastest parallel lowering automatically:</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p><code>True</code> for the 0/1 boolean compaction specialization (lowers to :class:<code>~parakeet.syntax.ir.IndexFilter</code>).</p>
+                <p><code>True</code> for the 0/1 boolean compaction specialization (lowers to <code>IndexFilter</code>).</p>
               </div>
             </td>
           </tr>
@@ -11531,7 +11531,7 @@ indices preserve deterministic last-write-wins semantics.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>One :class:<code>ScatterUpdate</code> per destination tensor channel.</p>
+                <p>One <code>ScatterUpdate</code> per destination tensor channel.</p>
               </div>
             </td>
           </tr>
@@ -11706,7 +11706,7 @@ indices preserve deterministic last-write-wins semantics.</p>
 
 
 
-        <p>One value channel accumulated into a destination tensor by :class:<code>Scatter</code>.</p>
+        <p>One value channel accumulated into a destination tensor by <code>Scatter</code>.</p>
 
 
 <p><span class="doc-section-title">Attributes:</span></p>
@@ -11753,7 +11753,7 @@ indices preserve deterministic last-write-wins semantics.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Optional custom :class:<code>~parakeet.syntax.ir.Fold</code> when <code>op == "fold"</code>.</p>
+                <p>Optional custom <code>Fold</code> when <code>op == "fold"</code>.</p>
               </div>
             </td>
           </tr>
@@ -11764,7 +11764,7 @@ indices preserve deterministic last-write-wins semantics.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Whether the combiner is proven associative by :func:<code>~parakeet.transforms.algebraic_properties.analyze_combiner_ir</code>.</p>
+                <p>Whether the combiner is proven associative by <code>analyze_combiner_ir</code>.</p>
               </div>
             </td>
           </tr>
@@ -11775,7 +11775,7 @@ indices preserve deterministic last-write-wins semantics.</p>
             </td>
             <td>
               <div class="doc-md-description">
-                <p>Whether the combiner is proven commutative by :func:<code>~parakeet.transforms.algebraic_properties.analyze_combiner_ir</code>.</p>
+                <p>Whether the combiner is proven commutative by <code>analyze_combiner_ir</code>.</p>
               </div>
             </td>
           </tr>
@@ -11988,7 +11988,7 @@ indices preserve deterministic last-write-wins semantics.</p>
 
 
 
-        <p>Structured SSA conditional merging branch outputs through explicit :class:<code>Phi</code> nodes.</p>
+        <p>Structured SSA conditional merging branch outputs through explicit <code>Phi</code> nodes.</p>
 
 
 
@@ -12038,7 +12038,7 @@ indices preserve deterministic last-write-wins semantics.</p>
 
 
 
-        <p>SSA merge node at the exit of an :class:<code>If</code>.</p>
+        <p>SSA merge node at the exit of an <code>If</code>.</p>
 
 
 
@@ -12088,7 +12088,7 @@ indices preserve deterministic last-write-wins semantics.</p>
 
 
 
-        <p>One SSA loop-carried state variable across a :class:<code>ForRange</code> or :class:<code>While</code> loop.</p>
+        <p>One SSA loop-carried state variable across a <code>ForRange</code> or <code>While</code> loop.</p>
 
 
 
@@ -12140,7 +12140,7 @@ indices preserve deterministic last-write-wins semantics.</p>
 
 
 
-        <p>Structured SSA counted loop <code>for var in range(start, stop, step)</code> with explicit :class:<code>LoopCarry</code> state.</p>
+        <p>Structured SSA counted loop <code>for var in range(start, stop, step)</code> with explicit <code>LoopCarry</code> state.</p>
 
 
 
@@ -12192,7 +12192,7 @@ indices preserve deterministic last-write-wins semantics.</p>
 
 
 
-        <p>Structured SSA <code>while</code> loop with explicit condition block and :class:<code>LoopCarry</code> state.</p>
+        <p>Structured SSA <code>while</code> loop with explicit condition block and <code>LoopCarry</code> state.</p>
 
 
 
