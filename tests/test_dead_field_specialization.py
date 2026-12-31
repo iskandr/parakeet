@@ -379,3 +379,38 @@ def test_dead_field_pruning_cross_process_disk_cache(tmp_path):
   assert d2["out2"] == pytest.approx([17.0, 19.0])
   assert d2["hits"] == 2
   assert d2["misses"] == 0
+
+
+def test_masked_specialization_algebra_and_streaming_plan_introspection():
+  from parakeet.arrow import Table
+  from parakeet.transforms.streaming_plan import analyze_stream_plan
+
+  @par.jit
+  def table_sum_x(t):
+    return np.sum(t["x"])
+
+  x = np.array([1.0, 2.0, 3.0], dtype=np.float64)
+  dead = np.array([9.0, 8.0, 7.0], dtype=np.float64)
+  tbl = Table({"x": x, "dead": dead})
+  spec = table_sum_x.specialize(tbl)
+  assert spec.input_mask is not None
+  # Specialization.algebra re-elaborates with raw unmasked keys cleanly
+  alg = spec.algebra
+  assert alg is not None
+  # Direct analyze_stream_plan(spec) sees all table columns and identifies live column "x"
+  plan = analyze_stream_plan(spec, column_names=("x", "dead"))
+  assert plan.live_columns == ("x",)
+
+  # Non-commutative dict access under reordered keys preserves exact key->value binding via MRU
+  @par.jit
+  def dict_diff(d):
+    return d["a"] - d["b"]
+
+  a = np.array([10.0, 20.0], dtype=np.float64)
+  b = np.array([1.0, 2.0], dtype=np.float64)
+  np.testing.assert_allclose(dict_diff({"a": a, "b": b}), a - b)
+  assert dict_diff._mru is not None
+  hit = dict_diff._check_mru(dict_diff._mru, ({"b": b, "a": a, "extra": a * 0.0},), None)
+  assert hit is not None
+  np.testing.assert_allclose(dict_diff({"b": b, "a": a, "extra": a * 0.0}), a - b)
+  assert len(dict_diff.specializations) == 1

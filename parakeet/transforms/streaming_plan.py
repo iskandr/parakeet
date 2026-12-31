@@ -2300,10 +2300,13 @@ def _resolve_operator_ir(fn_or_spec: Any) -> ir.Function:
     from ..frontend.elab import Elaborator, ElabState, Restart
 
     py_fn, names, options, leaf_shapes = alg_src
+    elab_keys = getattr(fn_or_spec, "_raw_keys", fn_or_spec.keys)
     state = ElabState()
     while True:
       try:
-        elab = Elaborator(py_fn, (names, *fn_or_spec.keys), state, options, leaf_shapes=leaf_shapes).run()
+        elab = Elaborator(
+          py_fn, (names, *elab_keys), state, options, leaf_shapes=leaf_shapes, allow_input_mask=False
+        ).run()
         return elab.function
       except Restart:
         state.restarts += 1

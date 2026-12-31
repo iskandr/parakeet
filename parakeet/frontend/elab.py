@@ -461,7 +461,7 @@ class Elaborator(ArrayMixin):
     options: Options,
     leaf_shapes: dict[int, tuple[int, ...]] | None = None,
     *,
-    allow_input_mask: bool = True,
+    allow_input_mask: bool = False,
   ):
     self.state = state
     self.options = options

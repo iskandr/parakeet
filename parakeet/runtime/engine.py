@@ -1379,12 +1379,51 @@ class ExecutionEngine:
         return sum(_count_array_leaves(x) for x in val.values())
       return 0
 
+    def _elaborate_stream_ir_unmasked(
+      s_args: tuple[Any, ...], s_kwargs: dict[str, Any], spec_obj: Any
+    ) -> tuple[ir.Function, list[Any], tuple[Any, Any]]:
+      from ..api import _passed_leaves
+      from ..frontend import signature as _sig
+      from ..frontend.elab import ElabState
+
+      names, values = jit_fn._bind(s_args, s_kwargs)
+      raw_leaves: list[Any] = []
+      raw_fixups: list[Any] = []
+      with _sig.adapt_scope():
+        raw_arg_keys = tuple([_sig.classify(v, raw_leaves, raw_fixups) for v in values])
+        fn_key = _sig.classify(jit_fn.fn, raw_leaves, raw_fixups)
+      cell_keys = fn_key[3] if isinstance(fn_key[3], tuple) else ()
+      alg_src = getattr(spec_obj, "_algebra_source", None)
+      elab_opts = alg_src[2] if alg_src is not None else jit_fn._options()
+      elaborated, rw_keys, _, _ = jit_fn._elaborate(
+        names, raw_arg_keys, cell_keys, raw_leaves, elab_opts, ElabState(), allow_input_mask=False
+      )
+      unmasked_passed: list[Any] = []
+      pos = [0]
+      for k in rw_keys[0]:
+        _passed_leaves(k, raw_leaves, pos, unmasked_passed)
+      for _, k in rw_keys[1]:
+        _passed_leaves(k, raw_leaves, pos, unmasked_passed)
+      for imp in elaborated.implicits:
+        obj = imp.getter()
+        lv: list[Any] = []
+        k = _sig.classify(obj, lv, [])
+        if imp.static:
+          k = _sig.with_static_leaves(k, lv, imp.static)
+        _passed_leaves(k, lv, [0], unmasked_passed)
+      return elaborated.function, unmasked_passed, rw_keys
+
     def _specialize_with_table(
       tbl: Table, tbl_leaf_specs: list[tuple[str, str]]
-    ) -> tuple[Any, list[Any], ir.Function, list[str], list[tuple[str, str]], set[int]]:
+    ) -> tuple[Any, list[Any], ir.Function, list[str], list[tuple[str, str]], set[int], Any]:
       s_args, s_kwargs = _sub_args(tbl)
       spec, passed_leaves, _ = jit_fn._prepare(s_args, s_kwargs, backend)
-      ir_fn = _resolve_operator_ir(spec)
+      if getattr(spec, "input_mask", None) is None:
+        ir_fn = _resolve_operator_ir(spec)
+        analysis_leaves = passed_leaves
+        analysis_keys = spec.keys
+      else:
+        ir_fn, analysis_leaves, analysis_keys = _elaborate_stream_ir_unmasked(s_args, s_kwargs, spec)
       bound_names, bound_vals = jit_fn._bind(s_args, s_kwargs)
       all_arr_names: list[str] = []
       all_arr_specs: list[tuple[str, str]] = []
@@ -1411,15 +1450,15 @@ class ExecutionEngine:
           if arr_i in streamed_arr_indices:
             streamed_buf_uids.add(p.buf.uid)
           arr_i += 1
-      return spec, passed_leaves, ir_fn, all_arr_names, all_arr_specs, streamed_buf_uids
+      return spec, analysis_leaves, ir_fn, all_arr_names, all_arr_specs, streamed_buf_uids, analysis_keys
 
     def _analyze_spec(
-      spec_obj: Any,
+      analysis_keys: Any,
       ir_fn_obj: ir.Function,
       tbl_leaf_specs: list[tuple[str, str]],
       arr_names: list[str],
     ) -> Any:
-      uflags = _extract_array_unit_flags_from_keys(spec_obj.keys)
+      uflags = _extract_array_unit_flags_from_keys(analysis_keys)
       p_obj, _ = _analyze_fn_stream_plan(
         ir_fn_obj,
         streamed_param_names=list(dict.fromkeys(cn for cn, _ in tbl_leaf_specs)),
@@ -1432,10 +1471,10 @@ class ExecutionEngine:
 
     # 2. Schema-first specialization & static StreamPlan analysis (0 batches read!)
     sample_tbl, leaf_specs = _build_schema_table(source, n_rows=2)
-    spec, passed_leaves, ir_fn, all_arr_names, all_arr_specs, streamed_buf_uids = _specialize_with_table(
+    spec, passed_leaves, ir_fn, all_arr_names, all_arr_specs, streamed_buf_uids, analysis_keys = _specialize_with_table(
       sample_tbl, leaf_specs
     )
-    plan = _analyze_spec(spec, ir_fn, leaf_specs, all_arr_names)
+    plan = _analyze_spec(analysis_keys, ir_fn, leaf_specs, all_arr_names)
     self._last_stream_plan = plan
 
     # 3. Create an isolated per-query scan view (NEVER mutating `source`) (#821)
@@ -1449,10 +1488,10 @@ class ExecutionEngine:
     # Re-specialize on the projected live-column schema (still 0 batches read!)
     if scan_view.column_names != source.column_names:
       sample_tbl, leaf_specs = _build_schema_table(scan_view, n_rows=2)
-      spec, passed_leaves, ir_fn, all_arr_names, all_arr_specs, streamed_buf_uids = _specialize_with_table(
-        sample_tbl, leaf_specs
+      spec, passed_leaves, ir_fn, all_arr_names, all_arr_specs, streamed_buf_uids, analysis_keys = (
+        _specialize_with_table(sample_tbl, leaf_specs)
       )
-      plan = _analyze_spec(spec, ir_fn, leaf_specs, all_arr_names)
+      plan = _analyze_spec(analysis_keys, ir_fn, leaf_specs, all_arr_names)
       self._last_stream_plan = plan
 
     view_fields = scan_view.fields

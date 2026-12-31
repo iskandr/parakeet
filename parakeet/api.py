@@ -658,9 +658,10 @@ def _disjoint_arrays(values):
 class Specialization:
   """One compiled version of a function for specific argument types."""
 
-  def __init__(self, name: str, keys, elaborated: Elaborated, module, backend: Backend, type_key):
+  def __init__(self, name: str, keys, elaborated: Elaborated, module, backend: Backend, type_key, *, raw_keys=None):
     self.name = name
     self.keys = keys
+    self._raw_keys = keys if raw_keys is None else raw_keys
     self.type_key = type_key
     self._elaborated: Elaborated | None = elaborated
     self.module = module
@@ -721,11 +722,13 @@ class Specialization:
     lazy_compile_ctx: tuple,
     algebra_source: tuple,
     input_mask: InputMask | None = None,
+    raw_keys=None,
   ) -> Specialization:
     """Construct a ready-to-execute `Specialization` from disk without running frontend IR passes."""
     spec = object.__new__(cls)
     spec.name = name
     spec.keys = keys
+    spec._raw_keys = keys if raw_keys is None else raw_keys
     spec.type_key = type_key
     spec._elaborated = None
     spec._function = None
@@ -769,7 +772,8 @@ class Specialization:
       if ctx is None:
         raise InternalError(f"specialization {self.name!r} has no IR or lazy compilation context")
       fn, names, options, leaf_shapes, static = ctx[:5]
-      elab_keys = ctx[5] if len(ctx) > 5 else self.keys
+      elab_keys = ctx[5] if len(ctx) > 5 else self._raw_keys
+      aim = self.input_mask is not None
       from dataclasses import replace as _dc_replace
 
       from .transforms import pipeline
@@ -778,7 +782,7 @@ class Specialization:
       state = ElabState(static_leaves=set(static))
       while True:
         try:
-          elab = Elaborator(fn, (names, *elab_keys), state, opts, leaf_shapes=leaf_shapes).run()
+          elab = Elaborator(fn, (names, *elab_keys), state, opts, leaf_shapes=leaf_shapes, allow_input_mask=aim).run()
           break
         except Restart:
           state.restarts += 1
@@ -787,7 +791,7 @@ class Specialization:
               f"type inference for {fn.__name__} did not converge after {MAX_RESTARTS} attempts"
             ) from None
 
-      def _fmt_operators(f=fn, arg_k=(names, *elab_keys), st=state, op=opts, ls=leaf_shapes):
+      def _fmt_operators(f=fn, arg_k=(names, *elab_keys), st=state, op=opts, ls=leaf_shapes, mask_ok=aim):
         st_copy = ElabState(
           eager=set(st.eager),
           strict=set(st.strict),
@@ -800,7 +804,9 @@ class Specialization:
         )
         while True:
           try:
-            return fmt_function(Elaborator(f, arg_k, st_copy, op, leaf_shapes=ls).run().function)
+            return fmt_function(
+              Elaborator(f, arg_k, st_copy, op, leaf_shapes=ls, allow_input_mask=mask_ok).run().function
+            )
           except Restart:
             st_copy.restarts += 1
             if st_copy.restarts > MAX_RESTARTS:
@@ -869,11 +875,14 @@ class Specialization:
 
       if self._algebra_source is not None:
         fn, names, options, leaf_shapes = self._algebra_source
+        elab_keys = self._raw_keys
         with _inspect_lock:
           state = ElabState()
           while True:
             try:
-              elab = Elaborator(fn, (names, *self.keys), state, options, leaf_shapes=leaf_shapes).run()
+              elab = Elaborator(
+                fn, (names, *elab_keys), state, options, leaf_shapes=leaf_shapes, allow_input_mask=False
+              ).run()
               break
             except Restart:
               state.restarts += 1
@@ -881,11 +890,13 @@ class Specialization:
                 raise
         op_fn = elab.function
         result_spec = elab.result_spec
+        alg_arg_keys = elab_keys[0]
       else:
         names = tuple(f"arg{i}" for i in range(len(self.keys[0])))
         op_fn = self.function
         result_spec = self.result_spec
-      self._algebra_cache = summarize_function_ir(op_fn, names, self.keys[0], result_spec)
+        alg_arg_keys = self.keys[0]
+      self._algebra_cache = summarize_function_ir(op_fn, names, alg_arg_keys, result_spec)
     return self._algebra_cache
 
   @property
@@ -3725,6 +3736,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
           lazy_compile_ctx=(self.fn, names, options, raw_leaf_shapes, frozenset(), (raw_arg_keys, cell_keys)),
           algebra_source=(self.fn, names, options, raw_leaf_shapes),
           input_mask=cand_mask,
+          raw_keys=(raw_arg_keys, cell_keys),
         )
         spec_holder.append(spec)
         if self._match(spec, proj_leaves, []) is None:
@@ -3876,11 +3888,6 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
         eff_fixups = []
         eff_backing = {}
 
-    leaf_shapes = {
-      i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
-      for i, lv in enumerate(eff_leaves)
-      if isinstance(lv, (np.ndarray, DeviceArray, _DeferredCopy))
-    }
     from .transforms import pipeline
 
     if config.print_operators or config.print_ir:
@@ -4061,10 +4068,15 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       except Exception:  # noqa: BLE001 - cache publish must never break user execution
         pass
 
-    spec = Specialization(self.fn.__name__, eff_keys, elaborated, module, backend, eff_type_key)
+    raw_leaf_shapes = {
+      i: (lv._host.shape if isinstance(lv, DeviceArray) else lv.shape)
+      for i, lv in enumerate(leaves)
+      if isinstance(lv, (np.ndarray, DeviceArray, _DeferredCopy))
+    }
+    spec = Specialization(self.fn.__name__, eff_keys, elaborated, module, backend, eff_type_key, raw_keys=keys)
     spec.alias_sensitive = alias_sensitive
     spec.torch_cuda = eff_variant[-1]
-    spec._algebra_source = (self.fn, names, options, leaf_shapes)
+    spec._algebra_source = (self.fn, names, options, raw_leaf_shapes)
     spec.compile_phases_ms = {
       "elaborate_ms": round((t_elab - t_start) * 1e3, 3),
       "middle_end_ms": timings.get("middle_end_ms", 0.0),
