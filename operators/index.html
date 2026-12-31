@@ -2474,7 +2474,9 @@ converge directly onto <code>Reduce(fold)</code> (<a href="../ir-reference/#para
 <li><code>lift</code> maps each element (or <code>(value, idx)</code> when <code>indexed=True</code>) to a state.</li>
 <li><code>merge(left, right)</code> combines adjacent states strictly <strong>left-to-right</strong>,
   preserving exact tie-breaking and NaN order.</li>
-<li><code>emit</code> optionally projects the final state.</li>
+<li><code>emit</code> optionally projects the final state (when omitted along an <code>axis</code>,
+  returns the lane state structure directly as a tuple/<code>NamedTuple</code>/record of
+  field arrays).</li>
 </ul>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-5-1" name="__codelineno-5-1" href="#__codelineno-5-1"></a><span class="c1"># Exact argmin carrying (best_dist, best_idx) with first-index tie breaking</span>
 <a id="__codelineno-5-2" name="__codelineno-5-2" href="#__codelineno-5-2"></a><span class="n">par</span><span class="o">.</span><span class="n">fold</span><span class="p">(</span>

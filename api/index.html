@@ -12238,7 +12238,7 @@ add zero startup cost.</p>
             <code>parakeet.jit</code>
 
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L1861" title="View source on GitHub: parakeet/api.py#L1861" target="_blank" rel="noopener">source</a> <a href="#parakeet.jit" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L1862" title="View source on GitHub: parakeet/api.py#L1862" target="_blank" rel="noopener">source</a> <a href="#parakeet.jit" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12258,7 +12258,11 @@ every later call with the same types runs the cached native code.</p>
 <code>fusion</code>
     Fuse array expressions into single loops.
 <code>tiling</code>
-    Tile matmul-shaped loops for cache locality.</p>
+    Tile matmul-shaped loops for cache locality.
+<code>shape_specialization</code>
+    Enable or disable demand-driven shape-bucket and divisibility guards for
+    this function (<code>False</code> avoids shape-dependent specializations on dynamic
+    buffers).</p>
 
 
 
@@ -12289,7 +12293,7 @@ every later call with the same types runs the cached native code.</p>
       <small class="doc doc-label doc-label-property"><code>property</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L3582" title="View source on GitHub: parakeet/api.py#L3582" target="_blank" rel="noopener">source</a> <a href="#parakeet.jit.specializations" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L3591" title="View source on GitHub: parakeet/api.py#L3591" target="_blank" rel="noopener">source</a> <a href="#parakeet.jit.specializations" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -12309,7 +12313,7 @@ every later call with the same types runs the cached native code.</p>
 <h4 id="parakeet.jit.specialize" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">specialize</span><span class="p">(</span><span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L3576" title="View source on GitHub: parakeet/api.py#L3576" target="_blank" rel="noopener">source</a> <a href="#parakeet.jit.specialize" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L3585" title="View source on GitHub: parakeet/api.py#L3585" target="_blank" rel="noopener">source</a> <a href="#parakeet.jit.specialize" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -12327,7 +12331,7 @@ every later call with the same types runs the cached native code.</p>
 <h4 id="parakeet.jit.inspect" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">inspect</span><span class="p">(</span><span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L3590" title="View source on GitHub: parakeet/api.py#L3590" target="_blank" rel="noopener">source</a> <a href="#parakeet.jit.inspect" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L3599" title="View source on GitHub: parakeet/api.py#L3599" target="_blank" rel="noopener">source</a> <a href="#parakeet.jit.inspect" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -12353,7 +12357,7 @@ every later call with the same types runs the cached native code.</p>
 <h3 id="parakeet.record" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">record</span><span class="p">(</span><span class="bp">cls</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L3732" title="View source on GitHub: parakeet/api.py#L3732" target="_blank" rel="noopener">source</a> <a href="#parakeet.record" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L3741" title="View source on GitHub: parakeet/api.py#L3741" target="_blank" rel="noopener">source</a> <a href="#parakeet.record" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12400,7 +12404,7 @@ built-in adverbs, directly from Python.</p>
 <h3 id="parakeet.run" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">run</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L3626" title="View source on GitHub: parakeet/api.py#L3626" target="_blank" rel="noopener">source</a> <a href="#parakeet.run" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L3635" title="View source on GitHub: parakeet/api.py#L3635" target="_blank" rel="noopener">source</a> <a href="#parakeet.run" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12418,7 +12422,7 @@ built-in adverbs, directly from Python.</p>
 <h3 id="parakeet.run_python_fn" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">run_python_fn</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">args</span><span class="p">,</span> <span class="n">kwargs</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">backend</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L3635" title="View source on GitHub: parakeet/api.py#L3635" target="_blank" rel="noopener">source</a> <a href="#parakeet.run_python_fn" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L3644" title="View source on GitHub: parakeet/api.py#L3644" target="_blank" rel="noopener">source</a> <a href="#parakeet.run_python_fn" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12436,7 +12440,7 @@ built-in adverbs, directly from Python.</p>
 <h3 id="parakeet.specialize" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">specialize</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">args</span><span class="p">,</span> <span class="n">kwargs</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">backend</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L3640" title="View source on GitHub: parakeet/api.py#L3640" target="_blank" rel="noopener">source</a> <a href="#parakeet.specialize" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L3649" title="View source on GitHub: parakeet/api.py#L3649" target="_blank" rel="noopener">source</a> <a href="#parakeet.specialize" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12454,7 +12458,7 @@ built-in adverbs, directly from Python.</p>
 <h3 id="parakeet.typed_repr" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">typed_repr</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="n">args</span><span class="p">,</span> <span class="n">kwargs</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L3645" title="View source on GitHub: parakeet/api.py#L3645" target="_blank" rel="noopener">source</a> <a href="#parakeet.typed_repr" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L3654" title="View source on GitHub: parakeet/api.py#L3654" target="_blank" rel="noopener">source</a> <a href="#parakeet.typed_repr" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12518,7 +12522,7 @@ See <a href="../performance/#first-call-and-reuse">first-call timing</a> for fie
             <code>parakeet.Specialization</code>
 
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L648" title="View source on GitHub: parakeet/api.py#L648" target="_blank" rel="noopener">source</a> <a href="#parakeet.Specialization" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L649" title="View source on GitHub: parakeet/api.py#L649" target="_blank" rel="noopener">source</a> <a href="#parakeet.Specialization" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -12556,7 +12560,7 @@ See <a href="../performance/#first-call-and-reuse">first-call timing</a> for fie
       <small class="doc doc-label doc-label-property"><code>property</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L833" title="View source on GitHub: parakeet/api.py#L833" target="_blank" rel="noopener">source</a> <a href="#parakeet.Specialization.operators" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L834" title="View source on GitHub: parakeet/api.py#L834" target="_blank" rel="noopener">source</a> <a href="#parakeet.Specialization.operators" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -12579,7 +12583,7 @@ over index spaces, before the passes of <code>parakeet.transforms.pipeline</code
       <small class="doc doc-label doc-label-property"><code>property</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L828" title="View source on GitHub: parakeet/api.py#L828" target="_blank" rel="noopener">source</a> <a href="#parakeet.Specialization.ir" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L829" title="View source on GitHub: parakeet/api.py#L829" target="_blank" rel="noopener">source</a> <a href="#parakeet.Specialization.ir" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -12601,7 +12605,7 @@ over index spaces, before the passes of <code>parakeet.transforms.pipeline</code
       <small class="doc doc-label doc-label-property"><code>property</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L845" title="View source on GitHub: parakeet/api.py#L845" target="_blank" rel="noopener">source</a> <a href="#parakeet.Specialization.algebra" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L846" title="View source on GitHub: parakeet/api.py#L846" target="_blank" rel="noopener">source</a> <a href="#parakeet.Specialization.algebra" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -12626,7 +12630,7 @@ over index spaces, before the passes of <code>parakeet.transforms.pipeline</code
       <small class="doc doc-label doc-label-property"><code>property</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L877" title="View source on GitHub: parakeet/api.py#L877" target="_blank" rel="noopener">source</a> <a href="#parakeet.Specialization.algebraic_signature" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L878" title="View source on GitHub: parakeet/api.py#L878" target="_blank" rel="noopener">source</a> <a href="#parakeet.Specialization.algebraic_signature" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -12652,7 +12656,7 @@ for array kernels.</p>
       <small class="doc doc-label doc-label-property"><code>property</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L900" title="View source on GitHub: parakeet/api.py#L900" target="_blank" rel="noopener">source</a> <a href="#parakeet.Specialization.footprint" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L901" title="View source on GitHub: parakeet/api.py#L901" target="_blank" rel="noopener">source</a> <a href="#parakeet.Specialization.footprint" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -12677,7 +12681,7 @@ using the specialization's sampled dimensions and cached on this
       <small class="doc doc-label doc-label-property"><code>property</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L914" title="View source on GitHub: parakeet/api.py#L914" target="_blank" rel="noopener">source</a> <a href="#parakeet.Specialization.source" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L915" title="View source on GitHub: parakeet/api.py#L915" target="_blank" rel="noopener">source</a> <a href="#parakeet.Specialization.source" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -12699,7 +12703,7 @@ using the specialization's sampled dimensions and cached on this
       <small class="doc doc-label doc-label-property"><code>property</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L919" title="View source on GitHub: parakeet/api.py#L919" target="_blank" rel="noopener">source</a> <a href="#parakeet.Specialization.kernels" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L920" title="View source on GitHub: parakeet/api.py#L920" target="_blank" rel="noopener">source</a> <a href="#parakeet.Specialization.kernels" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -12721,7 +12725,7 @@ using the specialization's sampled dimensions and cached on this
       <small class="doc doc-label doc-label-property"><code>property</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L925" title="View source on GitHub: parakeet/api.py#L925" target="_blank" rel="noopener">source</a> <a href="#parakeet.Specialization.signature" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L926" title="View source on GitHub: parakeet/api.py#L926" target="_blank" rel="noopener">source</a> <a href="#parakeet.Specialization.signature" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -13309,15 +13313,17 @@ index arguments (<code>lambda i, j: ...</code>) or a single index tuple.</p>
 <h3 id="parakeet.fold" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">fold</span><span class="p">(</span><span class="n">el</span><span class="p">,</span> <span class="n">lift</span><span class="p">,</span> <span class="n">merge</span><span class="p">,</span> <span class="n">x</span><span class="p">,</span> <span class="n">init</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">axis</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="n">indexed</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">emit</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L1362" title="View source on GitHub: parakeet/lib/adverbs.py#L1362" target="_blank" rel="noopener">source</a> <a href="#parakeet.fold" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/lib/adverbs.py#L1360" title="View source on GitHub: parakeet/lib/adverbs.py#L1360" target="_blank" rel="noopener">source</a> <a href="#parakeet.fold" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
 
         <p>Lift elements to scalar/fixed-vector tuple states and merge adjacent states in input order.</p>
 <p>With no axis, lift each leading slice and return one state. With an axis,
-fold the lanes along that axis and project each state with <code>emit</code> (which may
-return a scalar, a fixed-size array, or a tuple/NamedTuple of them).
+fold the lanes along that axis and optionally project each state with <code>emit</code>
+(which may return a scalar, a fixed-size array, or a tuple/<code>NamedTuple</code> of
+them). When <code>emit</code> is omitted along an axis, the lane state structure itself
+is returned as a tuple/<code>NamedTuple</code>/record of field arrays.
 An indexed lift receives (value, index) with the index local to its lane.
 A supplied seed is applied once on the left; an unseeded empty fold raises.</p>
 
@@ -15150,7 +15156,7 @@ writable 1-D <code>uint8</code> NumPy views via <code>ctypes</code>.  Total live
 <h3 id="parakeet.available_backends" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">available_backends</span><span class="p">()</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L1737" title="View source on GitHub: parakeet/api.py#L1737" target="_blank" rel="noopener">source</a> <a href="#parakeet.available_backends" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L1738" title="View source on GitHub: parakeet/api.py#L1738" target="_blank" rel="noopener">source</a> <a href="#parakeet.available_backends" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -15170,7 +15176,7 @@ writable 1-D <code>uint8</code> NumPy views via <code>ctypes</code>.  Total live
 <h3 id="parakeet.target_profile" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">target_profile</span><span class="p">(</span><span class="n">backend</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L1749" title="View source on GitHub: parakeet/api.py#L1749" target="_blank" rel="noopener">source</a> <a href="#parakeet.target_profile" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L1750" title="View source on GitHub: parakeet/api.py#L1750" target="_blank" rel="noopener">source</a> <a href="#parakeet.target_profile" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -15493,7 +15499,7 @@ computes <code>S_acc</code> from <code>profile.tmem_columns</code> on Blackwell 
 <h3 id="parakeet.to_device" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">to_device</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">backend</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L1764" title="View source on GitHub: parakeet/api.py#L1764" target="_blank" rel="noopener">source</a> <a href="#parakeet.to_device" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L1765" title="View source on GitHub: parakeet/api.py#L1765" target="_blank" rel="noopener">source</a> <a href="#parakeet.to_device" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -15514,7 +15520,7 @@ if the current backend is a CPU backend).</p>
 <h3 id="parakeet.to_host" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">to_host</span><span class="p">(</span><span class="n">value</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L1797" title="View source on GitHub: parakeet/api.py#L1797" target="_blank" rel="noopener">source</a> <a href="#parakeet.to_host" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L1798" title="View source on GitHub: parakeet/api.py#L1798" target="_blank" rel="noopener">source</a> <a href="#parakeet.to_host" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -15793,7 +15799,7 @@ bring the contents back to host memory.</p>
 <h3 id="parakeet.seed" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">seed</span><span class="p">(</span><span class="n">value</span><span class="o">=</span><span class="kc">None</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L116" title="View source on GitHub: parakeet/api.py#L116" target="_blank" rel="noopener">source</a> <a href="#parakeet.seed" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L117" title="View source on GitHub: parakeet/api.py#L117" target="_blank" rel="noopener">source</a> <a href="#parakeet.seed" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -15895,7 +15901,7 @@ node class.</p>
 <h3 id="parakeet.algebraic_signature" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">algebraic_signature</span><span class="p">(</span><span class="n">fn</span><span class="p">,</span> <span class="o">*</span><span class="n">args</span><span class="p">,</span> <span class="n">fast_math</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span> <span class="o">**</span><span class="n">kwargs</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L3650" title="View source on GitHub: parakeet/api.py#L3650" target="_blank" rel="noopener">source</a> <a href="#parakeet.algebraic_signature" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/api.py#L3659" title="View source on GitHub: parakeet/api.py#L3659" target="_blank" rel="noopener">source</a> <a href="#parakeet.algebraic_signature" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
