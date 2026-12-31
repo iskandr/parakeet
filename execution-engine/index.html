@@ -2317,7 +2317,7 @@ NumPy:</p>
 <a href="../api/#parakeet.arrow.from_arrow_stream"><code>par.from_arrow_stream(..., lazy=True)</code></a>),
 while keeping <a href="../api/#parakeet.arrow.from_arrow"><code>from_arrow</code></a> eager for backward compatibility and
 <code>from_anndata</code> in-memory until backed <code>.h5ad</code> / Zarr adapters land.
-<a href="../api/#parakeet.StreamedAxis"><code>StreamedAxis</code></a> decomposes data-parallel queries
+<a href="../api/#parakeet.compiler.StreamedAxis"><code>StreamedAxis</code></a> decomposes data-parallel queries
 over unbounded chunk streams via Parakeet's inferred combiner witnesses (<code>analyze_combiner_ir</code> /
 <code>AlgebraicGraph</code>), pushes live columns and conservative row-group min/max
 predicates down to the reader, transfers packed 1-bit Arrow validity bitmaps

@@ -835,6 +835,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#package-layout" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Package layout
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1-specialization" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -1837,6 +1848,17 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
+  <a href="#package-layout" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Package layout
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#1-specialization" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -2071,6 +2093,55 @@ late vendor-library matching.</p>
 <br />
 <figcaption><strong>Figure 2.</strong> Worked graphical abstract of exact Euclidean 1-nearest neighbor (<code>Q[:, None, :] - R[None, :, :]</code>): from Python source through the two-tier specialization key, coordinate-driven operator IR, algebraic fusion + online monoid tiling + <code>OpSchedule</code>, to a single zero-allocation CUDA kernel.</figcaption>
 </figure>
+<h2 id="package-layout">Package layout<a class="headerlink" href="#package-layout" title="Permanent link">&para;</a></h2>
+<p>User-facing entry points, data containers, and library adapters live at the top
+level (<code>parakeet.nn</code>, <code>parakeet.optim</code>, <code>parakeet.arrow</code>, <code>parakeet.pandas</code>,
+<code>parakeet.scipy</code>, <code>parakeet.torch</code>, <code>parakeet.xarray</code>, <code>parakeet.alignment</code>,
+<code>parakeet.atomistic</code>, <code>parakeet.sparse</code>, <code>parakeet.compiler</code>; see the
+<a href="../api/#package-layout">Package &amp; import layout</a> in the API reference). All
+compiler internals are organized into eight subpackages:</p>
+<table>
+<thead>
+<tr>
+<th>Subpackage</th>
+<th>Role in the compiler</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><code>parakeet/frontend/</code></td>
+<td>Python AST elaboration (<code>elab.py</code>), argument classification &amp; container dissolution (<code>signature.py</code>, <code>arrays.py</code>, <code>table_index.py</code>, <code>labeled_time.py</code>, <code>torch_modules.py</code>), direct 5-op SSA emission (<code>ssa_emit.py</code>), and source/diagnostic helpers</td>
+</tr>
+<tr>
+<td><code>parakeet/syntax/</code></td>
+<td>Bufferized <code>Index*</code> operator IR (<code>ir.py</code>), expression constructors (<code>ops.py</code>), compile-time records (<code>records.py</code>), values (<code>values.py</code>), and cloning (<code>clone.py</code>)</td>
+</tr>
+<tr>
+<td><code>parakeet/ssa/</code></td>
+<td>5-op value-level SSA IR (<code>Map</code>, <code>Reduce</code>, <code>Recur</code>, <code>Expand</code>, <code>Scatter</code>), forward/reverse/higher-order AD (<code>autodiff.py</code>, <code>frontend_ad.py</code>), SSA simplifier (<code>simplify.py</code>), loop lifting (<code>loop_lift.py</code>), verifier (<code>verify.py</code>), and alias-safe bufferization (<code>bufferize.py</code>)</td>
+</tr>
+<tr>
+<td><code>parakeet/transforms/</code></td>
+<td>Middle-end pass pipeline (<code>pipeline.py</code>): algebraic property inference (<code>algebraic_properties.py</code>), <code>AlgebraicGraph</code> rewrites (<code>algebraic_graph.py</code>, <code>algebraic_rewrites.py</code>), GVE (<code>index_network.py</code>), fusion (<code>fusion.py</code>), monoidal &amp; pairwise tiling (<code>monoid_tile.py</code>, <code>pairwise_fold.py</code>, <code>tile_scan.py</code>, <code>tiling.py</code>), VRAM budgeting (<code>memory_budget.py</code>), scheduling (<code>schedule.py</code>), lowering (<code>lowering.py</code>), and progressive verification (<code>verify.py</code>, <code>contracts.py</code>)</td>
+</tr>
+<tr>
+<td><code>parakeet/backends/</code></td>
+<td>Target codegen and native toolchains: shared scalar C-family helpers (<code>cfamily.py</code>), host C/multicore (<code>c.py</code>, <code>runtime_c.py</code>, <code>host_plan_exec.py</code>), Apple Metal (<code>metal.py</code>), NVIDIA CUDA / Direct PTX / CUDA Graphs (<code>cuda.py</code>, <code>ptx.py</code>, <code>cuda_rt.py</code>, <code>cuda_overlap.py</code>, <code>kernel_ir.py</code>, <code>kernel_lower_*.py</code>, <code>kernel_emit_*.py</code>), C/disk toolchain (<code>toolchain.py</code>), and late vendor BLAS matching (<code>blas.py</code>, <code>vendor_libs.py</code>)</td>
+</tr>
+<tr>
+<td><code>parakeet/lib/</code></td>
+<td>Staged lowering implementations for Python builtins, NumPy (<code>numpy_lib.py</code>, <code>linalg_lib.py</code>, <code>random_lib.py</code>, <code>complex_lib.py</code>), data-parallel operators (<code>adverbs.py</code>, <code>expand_lib.py</code>, <code>ragged_lib.py</code>, <code>spatial_lib.py</code>, <code>wavefront_lib.py</code>), <code>einops</code>, and byte/table expressions</td>
+</tr>
+<tr>
+<td><code>parakeet/core_ops/</code></td>
+<td>Shared precompiled Tier-1 core operations (<code>ops.py</code>, <code>registry.py</code>) cached under <code>PARAKEET_CACHE_DIR/core/</code></td>
+</tr>
+<tr>
+<td><code>parakeet/runtime/</code></td>
+<td>Unified <code>ExecutionEngine</code> (<code>engine.py</code>) coordinating VRAM-budgeted chunking, streaming execution, and device lifecycle</td>
+</tr>
+</tbody>
+</table>
 <hr />
 <h2 id="1-specialization">1. Specialization<a class="headerlink" href="#1-specialization" title="Permanent link">&para;</a></h2>
 <p>Calling <code>@par.jit</code> classifies arguments — array dtype, rank, <code>LayoutKey</code>

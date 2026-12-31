@@ -2085,7 +2085,7 @@ the host:</p>
 <h2 id="custom-autograd-ops-with-partorch_op">3. Custom autograd ops with <code>@par.torch_op</code><a class="headerlink" href="#custom-autograd-ops-with-partorch_op" title="Permanent link">&para;</a></h2>
 <p>To embed a pure Parakeet / NumPy kernel (such as a custom pairwise fold,
 segmented log-sum-exp, or wavefront DP) directly inside a PyTorch model,
-decorate it with <a href="../api/#parakeet.torch_op"><code>@par.torch_op</code></a>:</p>
+decorate it with <a href="../api/#parakeet.torch.torch_op"><code>@par.torch_op</code></a>:</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-1-1" name="__codelineno-1-1" href="#__codelineno-1-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
 <a id="__codelineno-1-2" name="__codelineno-1-2" href="#__codelineno-1-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 <a id="__codelineno-1-3" name="__codelineno-1-3" href="#__codelineno-1-3"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
