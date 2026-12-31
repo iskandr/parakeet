@@ -124,15 +124,20 @@ def test_pytree_mru_invalidations():
   # Fortran layout change -> miss
   a_f = np.asfortranarray(a)
   assert fn._check_mru(mru, ({"a": a_f, "b": b}, ns, "inc", None, StaticInt(3)), None) is None
-  # Dict key reorder -> miss
-  assert fn._check_mru(mru, ({"b": b, "a": a}, ns, "inc", None, StaticInt(3)), None) is None
-  # Dict extra key -> miss
-  assert fn._check_mru(mru, ({"a": a, "b": b, "c": a}, ns, "inc", None, StaticInt(3)), None) is None
-  # Plain record extra attr -> miss
-  assert fn._check_mru(mru, (d, pytypes.SimpleNamespace(x=a, y=b, z=a), "inc", None, StaticInt(3)), None) is None
-  # Plain record renamed attr -> miss
+  # Dead-field / order-independent masking (#895): fn only reads d["a"], d["b"], rec.x, rec.y,
+  # so dict key reorder, extra unused dict key, and extra unused record attr all HIT MRU.
+  hit_dict_reord = fn._check_mru(mru, ({"b": b, "a": a}, ns, "inc", None, StaticInt(3)), None)
+  assert hit_dict_reord is not None and hit_dict_reord[2] is True
+  np.testing.assert_allclose(
+    fn({"b": b, "a": a}, ns, "inc", None, StaticInt(3)), np.full((4, 3), 10.0, dtype=np.float32)
+  )
+  hit_dict_extra = fn._check_mru(mru, ({"a": a, "b": b, "c": a}, ns, "inc", None, StaticInt(3)), None)
+  assert hit_dict_extra is not None and hit_dict_extra[2] is True
+  hit_rec_extra = fn._check_mru(mru, (d, pytypes.SimpleNamespace(x=a, y=b, z=a), "inc", None, StaticInt(3)), None)
+  assert hit_rec_extra is not None and hit_rec_extra[2] is True
+  # Plain record renamed/missing live attr -> miss
   assert fn._check_mru(mru, (d, pytypes.SimpleNamespace(x=a, z=b), "inc", None, StaticInt(3)), None) is None
-  # Plain record different __dict__ insertion order with SAME sorted keys -> HIT!
+  # Plain record different __dict__ insertion order with SAME keys -> HIT!
   ns_reordered = pytypes.SimpleNamespace(y=b, x=a)
   hit_reord = fn._check_mru(mru, (d, ns_reordered, "inc", None, StaticInt(3)), None)
   assert hit_reord is not None and hit_reord[2] is True
@@ -142,6 +147,27 @@ def test_pytree_mru_invalidations():
   assert fn._check_mru(mru, (d, ns, "inc", 1, StaticInt(3)), None) is None
   # StaticInt change -> miss
   assert fn._check_mru(mru, (d, ns, "inc", None, StaticInt(4)), None) is None
+
+  # When a function observes dict key order/length or returns the whole record,
+  # dict key reorder, extra dict keys, and extra record attrs MUST still miss MRU.
+  @par.jit
+  def fn_obs(d: dict, rec):
+    acc = np.zeros_like(d["a"])
+    w = np.float32(1.0)
+    for k in d:
+      acc = acc + d[k] * w
+      w = w * np.float32(2.0)
+    return acc, rec
+
+  fn_obs(d, ns)
+  mru_obs = fn_obs._mru
+  assert mru_obs is not None
+  # Dict key reorder -> miss (iteration order affects weights)
+  assert fn_obs._check_mru(mru_obs, ({"b": b, "a": a}, ns), None) is None
+  # Dict extra key -> miss
+  assert fn_obs._check_mru(mru_obs, ({"a": a, "b": b, "c": a}, ns), None) is None
+  # Plain record extra attr -> miss (whole record is returned)
+  assert fn_obs._check_mru(mru_obs, (d, pytypes.SimpleNamespace(x=a, y=b, z=a)), None) is None
 
 
 def test_pytree_mru_plain_class_and_keyword_simplenamespace():

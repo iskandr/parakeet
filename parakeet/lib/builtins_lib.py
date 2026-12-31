@@ -73,16 +73,25 @@ def _len(el, x):
       raise el.error(TypeInferenceError, "len() of a 0-d structured array")
     return x.shape[0]
   if isinstance(x, RaggedArray):
+    tracker = getattr(el, "_input_tracker", None)
+    if tracker is not None:
+      tracker.note_field_read(x, "offsets")
     if el.options.bounds_check:
       el.check(cmp("ge", x.offsets.shape[0], ops.ONE), "ValueError", "RaggedArray offsets must have length >= 1")
     return ops.isub(x.offsets.shape[0], ops.ONE)
   if isinstance(x, (SortedIndex, FrozenHashTable)):
+    tracker = getattr(el, "_input_tracker", None)
+    if tracker is not None:
+      tracker.mark_opaque(x)
     return x.keys.shape[0]
   if isinstance(x, ListVal):
     return Const(len(x.items), I)
   if isinstance(x, (VecVal, FixedListVal)):
     return x.length
   if isinstance(x, (tuple, str, dict, set, frozenset)):
+    tracker = getattr(el, "_input_tracker", None)
+    if tracker is not None and isinstance(x, (dict, tuple)):
+      tracker.mark_opaque(x)
     return Const(len(x), I)
   if isinstance(x, RangeVal):
     return el.range_length(x)
@@ -914,7 +923,14 @@ def _has_attr_static(el, obj, name: str) -> bool:
 def _hasattr(el, obj, name):
   if not isinstance(name, str):
     raise el.error(StaticValueError, f"hasattr() attribute name must be a compile-time string, got {describe(name)}")
-  return Const(_has_attr_static(el, obj, name), WeakBool)
+  present = _has_attr_static(el, obj, name)
+  tracker = getattr(el, "_input_tracker", None)
+  if tracker is not None:
+    if present:
+      tracker.note_key_present(obj, name)
+    else:
+      tracker.note_key_absent(obj, name)
+  return Const(present, WeakBool)
 
 
 _NO_DEFAULT = object()
@@ -926,6 +942,9 @@ def _getattr_builtin(el, obj, name, default=_NO_DEFAULT):
     raise el.error(StaticValueError, f"getattr() attribute name must be a compile-time string, got {describe(name)}")
   if _has_attr_static(el, obj, name):
     return el.getattr(obj, name)
+  tracker = getattr(el, "_input_tracker", None)
+  if tracker is not None:
+    tracker.note_key_absent(obj, name)
   if default is not _NO_DEFAULT:
     return default
   raise el.error(TypeInferenceError, f"{describe(obj)} has no attribute {name!r}")

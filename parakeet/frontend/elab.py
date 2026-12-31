@@ -239,6 +239,10 @@ class Elaborated:
   _operators_thunk: Any = None
   ssa_function: Any = None  # directly emitted Level-0 5-op ssa.Function when complete & verified
   ssa_bailout_reason: str | None = None
+  input_mask: Any = None  # InputMask when record/dict fields were pruned or dict keys canonicalized
+  projected_arg_keys: tuple | None = None
+  projected_static: frozenset | None = None
+  keep_arg_leaves: tuple[int, ...] | None = None
 
 
 _MISSING_FACT = object()
@@ -456,10 +460,13 @@ class Elaborator(ArrayMixin):
     state: ElabState,
     options: Options,
     leaf_shapes: dict[int, tuple[int, ...]] | None = None,
+    *,
+    allow_input_mask: bool = False,
   ):
     self.state = state
     self.options = options
     self.leaf_shapes: dict[int, tuple[int, ...]] = {} if leaf_shapes is None else leaf_shapes
+    self._allow_input_mask: bool = allow_input_mask
     self.dim_facts: dict[int, tuple] = {}
     self.dim_samples: dict[int, int] = {}
     self.root_fn = fn
@@ -475,6 +482,8 @@ class Elaborator(ArrayMixin):
     self.node_stack: list[ast.AST] = []
     self.params: list = []
     self.param_origin: dict[int, tuple] = {}
+    self._input_tracker: Any = None
+    self._leaf_to_param_slice: dict[int, tuple[int, int]] = {}
     self.implicits: list[Implicit] = []
     self.implicit_cache: dict = {}
     self.array_params: list[ArrayParam] = []
@@ -976,9 +985,15 @@ class Elaborator(ArrayMixin):
       self.ssa_emitter.record_target_assign(snap_assign, sn, v)
       return sn
     if record := record_type(v):
-      return self._preserve_dict_origin(v, record.build(self.snapshot(x) for x in record.values(v)))
+      built = self._preserve_dict_origin(v, record.build(self.snapshot(x) for x in record.values(v)))
+      if self._input_tracker is not None:
+        self._input_tracker.propagate(v, built)
+      return built
     if isinstance(v, tuple):
-      return tuple(self.snapshot(x) for x in v)
+      built = tuple(self.snapshot(x) for x in v)
+      if self._input_tracker is not None:
+        self._input_tracker.propagate(v, built)
+      return built
     return v
 
   @staticmethod
@@ -1005,18 +1020,25 @@ class Elaborator(ArrayMixin):
     tag = key[0]
     name = _sanitize(name)
     if tag == "s":
+      li = pos[0]
+      p0 = len(self.params)
       v = Var(name, key[1])
       self.params.append(v)
-      self.param_origin[v.uid] = (source, pos[0])
+      self.param_origin[v.uid] = (source, li)
+      if source == "arg":
+        self._leaf_to_param_slice[li] = (p0, len(self.params))
       pos[0] += 1
       return v
     if tag == "literal_int":
       return Const(key[1], WeakInt)
     if tag == "c":
+      if source == "arg":
+        self._leaf_to_param_slice[pos[0]] = (len(self.params), len(self.params))
       pos[0] += 1
       return Const(key[2], key[1])
     if tag == "a":
       leaf = pos[0]
+      p0 = len(self.params)
       pos[0] += 1
       elt, rank, layout, ones = key[1], key[2], key[3], key[4]
       fixed = key[5] if len(key) > 5 else (None,) * rank  # dimensions this specialization is keyed on
@@ -1076,6 +1098,8 @@ class Elaborator(ArrayMixin):
         is_packed = False
       param = ArrayParam(buf, off, shape_vars, stride_vars, stride_axes=stride_axes)
       self.params.append(param)
+      if source == "arg":
+        self._leaf_to_param_slice[leaf] = (p0, len(self.params))
       self.array_params.append(param)
       root = Root(None, name, param)
       arr = ArrayVal(
@@ -1318,6 +1342,14 @@ class Elaborator(ArrayMixin):
   # ================================================================== entry
 
   def run(self) -> Elaborated:
+    from .input_mask import (
+      InputAccessTracker,
+      param_var_uids,
+      prune_dead_entry_stmts,
+      remap_dim_facts,
+      remap_static_leaves,
+    )
+
     # variable names only need to be unique within one function; restarting
     # the numbering makes the generated source (and so the on-disk cache
     # key) independent of what was compiled before
@@ -1325,14 +1357,24 @@ class Elaborator(ArrayMixin):
     fn = self.root_fn
     src = get_source(fn)
     pos = [0]
-    arg_values = [self.value_from_key(k, "arg", pos, n) for k, n in zip(self.arg_keys[1], self.arg_keys[0])]
+    tracker = InputAccessTracker() if self._allow_input_mask else None
+    self._input_tracker = tracker
+    arg_values = []
+    for k, n in zip(self.arg_keys[1], self.arg_keys[0]):
+      leaf_start = pos[0]
+      val = self.value_from_key(k, "arg", pos, n)
+      if tracker is not None:
+        tracker.register_arg(k, val, leaf_start)
+      arg_values.append(val)
     self.n_arg_leaves = pos[0]
+    cell_params_start = len(self.params)
     cells = {}
     for cname, ckey in self.arg_keys[2]:
       if ckey == ("unbound",):
         cells[cname] = Undefined(cname, "is a closure variable that has not been assigned yet")
       else:
         cells[cname] = self.value_from_key(ckey, "arg", pos, cname)
+    total_leaves = pos[0]
     if self.options.disjoint_inputs:
       for param in self.array_params:
         param.disjoint = True
@@ -1353,6 +1395,53 @@ class Elaborator(ArrayMixin):
       raise
     if self._deferred_restart is not None:
       raise Restart(self._deferred_restart)
+
+    # Prune dead pure entry-block stride computations and cross-check tracked
+    # record/dict field accesses against actual IR variable references.
+    input_mask = None
+    proj_arg_keys: tuple | None = None
+    proj_static: frozenset | None = None
+    keep_arg_leaves_t: tuple[int, ...] | None = None
+    if tracker is not None:
+      self.entry_block, used_uids = prune_dead_entry_stmts(
+        self.entry_block, self.body_block, self.results, self.subfunctions
+      )
+      static_leaf_indices: set[int] = set()
+      for st_entry in self.state.static_leaves:
+        if isinstance(st_entry, int):
+          static_leaf_indices.add(st_entry)
+        elif isinstance(st_entry, tuple) and len(st_entry) == 2:
+          static_leaf_indices.add(int(st_entry[0]))
+      used_arg_leaves: set[int] = set()
+      for li in range(self.n_arg_leaves):
+        if li in static_leaf_indices:
+          used_arg_leaves.add(li)
+          continue
+        pslice = self._leaf_to_param_slice.get(li)
+        if pslice is not None:
+          p0, p1 = pslice
+          for p in self.params[p0:p1]:
+            if any(u in used_uids for u in param_var_uids(p)):
+              used_arg_leaves.add(li)
+              break
+
+      cand_mask = tracker.finalize(used_arg_leaves)
+      if not cand_mask.is_identity:
+        input_mask = cand_mask
+        proj_arg_keys, keep_arg_leaves = input_mask.project_key_and_leaf_order(self.arg_keys[1])
+        keep_arg_leaves_t = tuple(keep_arg_leaves)
+        old_to_new_leaf: dict[int, int] = {old_i: new_i for new_i, old_i in enumerate(keep_arg_leaves)}
+        for offset, old_i in enumerate(range(self.n_arg_leaves, total_leaves)):
+          old_to_new_leaf[old_i] = len(keep_arg_leaves) + offset
+        new_params: list = []
+        for old_li in keep_arg_leaves:
+          p0, p1 = self._leaf_to_param_slice[old_li]
+          new_params.extend(self.params[p0:p1])
+        new_params.extend(self.params[cell_params_start:])
+        self.params = new_params
+        self.dim_facts = remap_dim_facts(self.dim_facts, old_to_new_leaf)
+        proj_static = remap_static_leaves(frozenset(self.state.static_leaves), old_to_new_leaf)
+
     function = Function(
             _sanitize(fn.__name__), self.params, self.entry_block + self.body_block,
             self.results, self.fn_scope, src.location(),
@@ -1369,6 +1458,10 @@ class Elaborator(ArrayMixin):
       self.writes_unknown,
       ssa_function=ssa_fn,
       ssa_bailout_reason=ssa_bailout,
+      input_mask=input_mask,
+      projected_arg_keys=proj_arg_keys,
+      projected_static=proj_static,
+      keep_arg_leaves=keep_arg_leaves_t,
     )
 
   def _check_returned_delayed_views(self, v) -> None:
@@ -1440,6 +1533,8 @@ class Elaborator(ArrayMixin):
       self.results.append(ArrayResult(c.buf, c.offset, c.shape, c.strides, c.elt))
       return ("a", c.elt, c.rank, True) if v.readonly else ("a", c.elt, c.rank)
     if record := record_type(v):
+      if self._input_tracker is not None:
+        self._input_tracker.mark_opaque(v)
       return ("rec", record, self.export(record.values(v)))
     if isinstance(v, tuple):
       return ("t", *[self.export(x) for x in v])
@@ -1578,6 +1673,9 @@ class Elaborator(ArrayMixin):
         parent_path,
         sig,
       )
+      if mod_ok and self._input_tracker is not None:
+        for mv in env.values():
+          self._input_tracker.mark_opaque(mv)
       if mod_ok:
         return mod_res
     path = parent_path + ((id(node) if node is not None else 0, id(fnode), sig),)
@@ -1981,7 +2079,14 @@ class Elaborator(ArrayMixin):
           key_arg = args[0]
           default_arg = args[1] if len(args) == 2 else None
           if isinstance(key_arg, str):
+            if self._input_tracker is not None:
+              if key_arg in fn.obj:
+                self._input_tracker.note_field_read(fn.obj, key_arg)
+              else:
+                self._input_tracker.note_key_absent(fn.obj, key_arg)
             return fn.obj.get(key_arg, default_arg)
+          if self._input_tracker is not None:
+            self._input_tracker.mark_opaque(fn.obj)
           lut = self._char_dict_lut(fn.obj, key_arg, default=default_arg, node=node)
           if lut is not None:
             return lut
@@ -1991,6 +2096,8 @@ class Elaborator(ArrayMixin):
         if fn.name in ("keys", "values", "items"):
           if args or kwargs:
             raise self.error(TypeInferenceError, f"dict.{fn.name}() takes no arguments", node)
+          if self._input_tracker is not None:
+            self._input_tracker.mark_opaque(fn.obj)
           if fn.name == "keys":
             return tuple(fn.obj.keys())
           if fn.name == "values":
@@ -2197,9 +2304,15 @@ class Elaborator(ArrayMixin):
     if isinstance(v, Expr) and not is_trivial(v):
       return self.tmp(v, _sanitize(name))
     if record := record_type(v):
-      return self._preserve_dict_origin(v, record.build(self.bindable(x, name) for x in record.values(v)))
+      built = self._preserve_dict_origin(v, record.build(self.bindable(x, name) for x in record.values(v)))
+      if self._input_tracker is not None:
+        self._input_tracker.propagate(v, built)
+      return built
     if isinstance(v, tuple):
-      return tuple(self.bindable(x, name) for x in v)
+      built = tuple(self.bindable(x, name) for x in v)
+      if self._input_tracker is not None:
+        self._input_tracker.propagate(v, built)
+      return built
     return v
 
   def bind(self, name: str, v) -> None:
@@ -2261,6 +2374,8 @@ class Elaborator(ArrayMixin):
             target,
           )
         if rec.cls is dict and isinstance(index, str):
+          if self._input_tracker is not None:
+            self._input_tracker.mark_opaque(obj)
           updated = dict(obj)
           updated[index] = v
           self.bind(target.value.id, updated)
@@ -2358,6 +2473,8 @@ class Elaborator(ArrayMixin):
         raise self.error(TypeInferenceError, f"{rec.cls.__name__} has no field {fname!r}", target)
       updated = new_leaf if len(path) == 1 else _rebuild(getattr(obj, fname), path[1:], new_leaf)
       vals = [updated if n == fname else getattr(obj, n) for n in rec.names]
+      if self._input_tracker is not None:
+        self._input_tracker.mark_opaque(obj)
       return rec.build(vals)
 
     self.bind(root_name, _rebuild(root_val, attrs, v))
@@ -2372,6 +2489,8 @@ class Elaborator(ArrayMixin):
     elif isinstance(v, RangeVal):
       v = self.range_array(v)
     if isinstance(v, tuple):
+      if self._input_tracker is not None and record_type(v) is not None:
+        self._input_tracker.note_all_fields_read(v)
       if len(v) != n:
         raise self.error(
           TypeInferenceError,
@@ -2401,6 +2520,8 @@ class Elaborator(ArrayMixin):
     elif isinstance(v, RangeVal):
       v = self.range_array(v)
     if isinstance(v, tuple):
+      if self._input_tracker is not None and record_type(v) is not None:
+        self._input_tracker.note_all_fields_read(v)
       if len(v) < min_len:
         raise self.error(
           StaticValueError,
@@ -2992,9 +3113,15 @@ class Elaborator(ArrayMixin):
     for k_node, sub_p in zip(pat.keys, pat.patterns):
       kv = self.eval(k_node)
       if not isinstance(kv, str):
+        if self._input_tracker is not None:
+          self._input_tracker.mark_opaque(subject)
         return ops.FALSE, []
       if kv not in subject:
+        if self._input_tracker is not None:
+          self._input_tracker.note_key_absent(subject, kv)
         return ops.FALSE, []
+      if self._input_tracker is not None:
+        self._input_tracker.note_field_read(subject, kv)
       matched_keys.add(kv)
       c, b = self._match_pattern(sub_p, subject[kv])
       if isinstance(c, Const) and not c.value:
@@ -3002,6 +3129,8 @@ class Elaborator(ArrayMixin):
       cond = ops.land(cond, c)
       binds.extend(b)
     if pat.rest is not None:
+      if self._input_tracker is not None:
+        self._input_tracker.mark_opaque(subject)
       rest_dict = {k: v for k, v in subject.items() if k not in matched_keys}
       binds.append((pat.rest, rest_dict))
     return cond, binds
@@ -3294,6 +3423,9 @@ class Elaborator(ArrayMixin):
     return merged
 
   def merge_values(self, name: str, va, blk_a: list, vb, blk_b: list):
+    if self._input_tracker is not None:
+      self._input_tracker.mark_opaque(va)
+      self._input_tracker.mark_opaque(vb)
     ta, tb = self.vtype(va), self.vtype(vb)
     vt = self.join_vtypes(ta, tb)
     if vt is None or vt[0] not in ("s", "a", "t", "sl", "rec", "n"):
@@ -3630,6 +3762,8 @@ class Elaborator(ArrayMixin):
 
     it = self.eval(node.iter)
     if isinstance(it, dict):
+      if self._input_tracker is not None:
+        self._input_tracker.mark_opaque(it)
       it = tuple(it.keys())
     elif isinstance(it, SortedIndex):
       it = it.keys
@@ -4153,6 +4287,8 @@ class Elaborator(ArrayMixin):
 
   def unpack_star(self, v, node) -> list:
     if isinstance(v, tuple):
+      if self._input_tracker is not None and record_type(v) is not None:
+        self._input_tracker.note_all_fields_read(v)
       return list(v)
     if isinstance(v, ListVal):
       return list(v.items)
@@ -4346,6 +4482,8 @@ class Elaborator(ArrayMixin):
             f"'**' dict unpacking requires a compile-time dict, got {describe(mapping)}",
             v_node,
           )
+        if self._input_tracker is not None:
+          self._input_tracker.mark_opaque(mapping)
         for mk, mv in mapping.items():
           if not isinstance(mk, str):
             has_non_str = True
@@ -4856,7 +4994,11 @@ class Elaborator(ArrayMixin):
       return local_dicts.getitem(self, obj, index)
     if isinstance(obj, dict):
       if isinstance(index, str) and index in obj:
+        if self._input_tracker is not None:
+          self._input_tracker.note_field_read(obj, index)
         return obj[index]
+      if self._input_tracker is not None:
+        self._input_tracker.mark_opaque(obj)
       lut = self._char_dict_lut(obj, index, default=None, node=node)
       if lut is not None:
         return lut
@@ -5071,6 +5213,8 @@ class Elaborator(ArrayMixin):
 
   def tuple_index(self, tup: tuple, index, node=None):
     if isinstance(index, slice):
+      if self._input_tracker is not None:
+        self._input_tracker.mark_opaque(tup)
       parts = [
         None if p is None else self.static_int(p, "tuple slice bounds") for p in (index.start, index.stop, index.step)
       ]
@@ -5083,7 +5227,11 @@ class Elaborator(ArrayMixin):
       i = int(index.value)
       if not -len(tup) <= i < len(tup):
         raise self.error(StaticValueError, f"tuple index {i} out of range for tuple of length {len(tup)}", node)
+      if self._input_tracker is not None and (rec := record_type(tup)) is not None:
+        self._input_tracker.note_field_read(tup, rec.names[i if i >= 0 else len(tup) + i])
       return tup[i]
+    if self._input_tracker is not None:
+      self._input_tracker.mark_opaque(tup)
     # run-time index: possible when all elements have one scalar type
     vts = [self.vtype(x) for x in tup]
     joined = vts[0] if vts else None
@@ -5207,14 +5355,22 @@ class Elaborator(ArrayMixin):
       raise self.error(TypeInferenceError, f"structured row has no field {name!r}", node)
     if isinstance(obj, RaggedArray):
       if name == "values":
+        if self._input_tracker is not None:
+          self._input_tracker.note_field_read(obj, "values")
         return obj.values
       if name == "offsets":
+        if self._input_tracker is not None:
+          self._input_tracker.note_field_read(obj, "offsets")
         return obj.offsets
       if name == "num_segments":
+        if self._input_tracker is not None:
+          self._input_tracker.note_field_read(obj, "offsets")
         if self.options.bounds_check:
           self.check(cmp("ge", obj.offsets.shape[0], ONE), "ValueError", "RaggedArray offsets must have length >= 1")
         return isub(obj.offsets.shape[0], ONE)
       if name == "lengths":
+        if self._input_tracker is not None:
+          self._input_tracker.note_field_read(obj, "offsets")
         if self.options.bounds_check:
           self.check(cmp("ge", obj.offsets.shape[0], ONE), "ValueError", "RaggedArray offsets must have length >= 1")
         return self.binop(
@@ -5253,19 +5409,27 @@ class Elaborator(ArrayMixin):
         if isinstance(raw_attr, pytypes.MemberDescriptorType) and not is_cls_target:
           rec_obj = record_type(obj.obj)
           if rec_obj is not None and name in rec_obj.names:
+            if self._input_tracker is not None:
+              self._input_tracker.note_field_read(obj.obj, name)
             return getattr(obj.obj, name)
           raise self.error(TypeInferenceError, f"{target_cls.__name__} has no initialized slot {name!r}", node)
         if not hasattr(raw_attr, "__get__"):
           return self.lift(raw_attr)
       raise self.error(TypeInferenceError, f"'super' object has no supported attribute {name!r}", node)
     if (record := record_type(obj)) and record.cls is not dict and name in record.names:
+      if self._input_tracker is not None:
+        self._input_tracker.note_field_read(obj, name)
       return getattr(obj, name)
     if record is not None and issubclass(record.cls, tuple) and name == "_replace":
+      if self._input_tracker is not None:
+        self._input_tracker.mark_opaque(obj)
       return BoundMethod(obj, "_replace")
     if record is not None and record.cls.__module__ == "parakeet.index":
       if (record.cls.__name__ == "SortedIndex" and name in ("get", "range", "items")) or (
         record.cls.__name__ == "FrozenHashTable" and name == "get"
       ):
+        if self._input_tracker is not None:
+          self._input_tracker.mark_opaque(obj)
         return BoundMethod(obj, name)
     if record is not None and record.cls is not dict:
       raw_attr = inspect.getattr_static(record.cls, name, _MISSING)
@@ -5288,6 +5452,8 @@ class Elaborator(ArrayMixin):
       if not (name.startswith("__") and name.endswith("__")):
         raw_ga = inspect.getattr_static(record.cls, "__getattr__", _MISSING)
         if isinstance(raw_ga, pytypes.FunctionType):
+          if self._input_tracker is not None:
+            self._input_tracker.mark_opaque(obj)
           pos = len(self.block)
           res = self.call_user(self.lift(raw_ga), [obj, name], {}, node)
           if res is None and len(self.block) > pos and isinstance(self.block[-1], Check):
@@ -5635,7 +5801,11 @@ class Elaborator(ArrayMixin):
     if v is None:
       return ops.FALSE
     if isinstance(v, (tuple, str)):
+      if isinstance(v, tuple) and self._input_tracker is not None and record_type(v) is not None:
+        self._input_tracker.mark_opaque(v)
       return Const(len(v) > 0, WeakBool)
+    if isinstance(v, dict) and self._input_tracker is not None:
+      self._input_tracker.mark_opaque(v)
     if isinstance(v, Undefined):
       raise self.error(CompileError, f"variable '{v.name}' {v.reason}", node)
     return ops.TRUE
@@ -5854,6 +6024,9 @@ class Elaborator(ArrayMixin):
         return acc if name == "eq" else ops.lnot(acc)
       raise self.error(UnsupportedError, "ordering comparisons between tuples are not supported", node)
     if (ra := record_type(a)) is not None and (rb := record_type(b)) is not None and name in ("eq", "ne"):
+      if self._input_tracker is not None:
+        self._input_tracker.mark_opaque(a)
+        self._input_tracker.mark_opaque(b)
       if ra != rb:
         return Const(name == "ne", WeakBool)
       acc = ops.TRUE
@@ -5915,6 +6088,8 @@ class Elaborator(ArrayMixin):
           raise self.error(
             TypeInferenceError, f"'**' argument unpacking requires a compile-time dict, got {describe(mapping)}", node
           )
+        if self._input_tracker is not None:
+          self._input_tracker.mark_opaque(mapping)
         for mk, mv in mapping.items():
           if mk in kwargs:
             raise self.error(TypeInferenceError, f"got multiple values for keyword argument {mk!r}", node)

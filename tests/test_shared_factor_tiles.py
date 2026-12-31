@@ -116,8 +116,10 @@ def test_reshaped_map_shares_projected_fold_input(monkeypatch, rows):
   with par.options(backend="cuda", device_threshold=1, device_fallback="error"):
     spec = flatten_and_sum.specialize(a, b)
     assert any(
-      k.loop.column_reduce and any(isinstance(s, ir.Store) for s in k.loop.column_reduce.reduce.body)
-      for k in spec.module.kernels
+      isinstance(st, ir.ParLoop)
+      and st.column_reduce
+      and any(isinstance(s, ir.Store) for s in st.column_reduce.reduce.body)
+      for st in ir.walk_stmts(spec.function.body)
     )
     actual = flatten_and_sum(a, b)
   for observed, expected in zip(actual, flatten_and_sum.fn(a, b), strict=True):
