@@ -1998,6 +1998,18 @@ Misspelled attribute names raise <code>AttributeError</code> listing every valid
 <td>Directory for cached compiled binaries and CUBINs</td>
 </tr>
 <tr>
+<td><code>disk_cache</code></td>
+<td><code>True</code></td>
+<td><code>PARAKEET_DISK_CACHE</code></td>
+<td>Persist frontend <code>@par.jit</code> specializations across processes under <code>user/specs/</code> (set <code>0</code> to disable)</td>
+</tr>
+<tr>
+<td><code>cache_max_bytes</code></td>
+<td><code>536870912</code> (512 MiB)</td>
+<td><code>PARAKEET_CACHE_MAX_BYTES</code></td>
+<td>Soft size ceiling for <code>user/</code> cache before bounded LRU eviction down to 80% (<code>0</code> / <code>"off"</code> disables eviction; <code>core/</code> is never evicted)</td>
+</tr>
+<tr>
 <td><code>print_operators</code></td>
 <td><code>False</code></td>
 <td><code>PARAKEET_PRINT_OPERATORS</code></td>
