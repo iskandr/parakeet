@@ -243,3 +243,115 @@ def test_cuda_sim_simt_interior_and_warp_row_unroll(monkeypatch):
 def test_dim_info_top_sanity():
   assert TOP.is_top
   assert TOP.matches(0) and TOP.matches(1) and TOP.matches(999999)
+
+
+def test_ragged_1d_and_alignment_batch_no_alignment_guard_churn():
+  """Regression for #872: indirectly indexed ragged 1D buffers and dynamic batch row counts
+  must not attach spurious alignment guards or recompile across varying lengths."""
+  aa = par.Alphabet("ACDEFGHIKLMNPQRSTVWY", ignore_case=True, unknown=20)
+
+  @par.jit(bounds_check=False)
+  def ragged_len_sum(values, offsets):
+    n = len(offsets) - 1
+    out = np.empty(n, dtype=np.int64)
+
+    def _one(i):
+      s = offsets[i]
+      e = offsets[i + 1]
+      acc = 0
+      for k in range(s, e):
+        acc += int(aa[values[k]])
+      out[i] = acc
+
+    par.parfor(_one, n)
+    return out
+
+  for n_bytes in (204, 202, 201, 64, 17, 2):
+    vals = np.full(n_bytes, ord("C"), dtype=np.uint8)
+    offs = np.array([0, n_bytes], dtype=np.int64)
+    got = ragged_len_sum(vals, offs)
+    assert got.shape == (1,) and int(got[0]) == n_bytes
+  assert len(ragged_len_sum.specializations) == 1
+  assert ragged_len_sum.specializations[0].dim_guards == ()
+
+  @par.jit
+  def batch_cov(starts, cigar_ops, cigar_lens, cigar_offs):
+    n = len(starts)
+    out = np.zeros(128, dtype=np.int64)
+    for i in range(n):
+      p = starts[i]
+      for k in range(cigar_offs[i], cigar_offs[i + 1]):
+        if cigar_ops[k] == 0:
+          ln = cigar_lens[k]
+          for d in range(ln):
+            out[p + d] += 1
+          p += ln
+    return out
+
+  @par.jit
+  def batch_spans(starts, cigar_ops, cigar_lens, cigar_offs):
+    n = len(starts)
+    ends = np.empty(n, dtype=np.int64)
+
+    def _one(i):
+      p = starts[i]
+      for k in range(cigar_offs[i], cigar_offs[i + 1]):
+        if cigar_ops[k] == 0:
+          p += cigar_lens[k]
+      ends[i] = p
+
+    par.parfor(_one, n)
+    return ends
+
+  for nrows in (5872, 6001, 33, 2):
+    st = np.full(nrows, 10, dtype=np.int64)
+    ops = np.zeros(nrows * 2, dtype=np.uint8)
+    lens = np.full(nrows * 2, 5, dtype=np.int32)
+    offs = np.arange(0, (nrows + 1) * 2, 2, dtype=np.int64)
+    cov = batch_cov(st, ops, lens, offs)
+    assert int(cov[10]) == nrows and int(cov[19]) == nrows
+    ends = batch_spans(st, ops, lens, offs)
+    assert ends.shape == (nrows,) and int(ends[0]) == 20 and int(ends[-1]) == 20
+  assert len(batch_cov.specializations) == 1
+  assert batch_cov.specializations[0].dim_guards == ()
+  assert len(batch_spans.specializations) == 1
+  assert batch_spans.specializations[0].dim_guards == ()
+
+
+def test_weakened_clamp_guard_and_per_function_shape_specialization_flag():
+  """Regression for #872: clamp-positive guard weakens to lo>=1 (align=1), and
+  @par.jit(shape_specialization=False) opts a single function out of shape guards."""
+
+  @par.jit(shape_specialization=True)
+  def clamped_spec(x, idx):
+    c = np.minimum(np.maximum(idx, 0), len(x) - 1)
+    return x[c]
+
+  @par.jit(shape_specialization=False)
+  def clamped_no_spec(x, idx):
+    c = np.minimum(np.maximum(idx, 0), len(x) - 1)
+    return x[c]
+
+  idx = np.array([-5, 0, 1, 999], dtype=np.int64)
+  for n in (256, 201, 17, 2):
+    x = np.arange(n, dtype=np.float32)
+    ref = x[np.clip(idx, 0, n - 1)]
+    np.testing.assert_allclose(clamped_spec(x, idx), ref)
+    np.testing.assert_allclose(clamped_no_spec(x, idx), ref)
+
+  # Even with shape_specialization=True, the weakened guard is DimInfo(lo=1, hi=None, align=1)
+  # so all non-empty shapes share 1 specialization with zero alignment-driven recompilations.
+  assert len(clamped_spec.specializations) == 1
+  guards = clamped_spec.specializations[0].dim_guards
+  assert all(req.align == 1 and req.lo <= 1 and req.hi is None for _, _, req in guards)
+
+  # Per-function shape_specialization=False emits zero dim_guards even when global config is True.
+  assert len(clamped_no_spec.specializations) == 1
+  assert clamped_no_spec.specializations[0].dim_guards == ()
+
+
+def test_py_typed_marker_shipped():
+  """Regression for #872: PEP 561 py.typed marker is shipped inside the parakeet package."""
+  from pathlib import Path
+
+  assert Path(par.__file__).with_name("py.typed").is_file()

@@ -17,26 +17,16 @@ from parakeet.transforms.verify import verify
 
 
 def _inspect_after_tile_scan(fn, args, probe, **opts):
-  """Run ``probe(ir_fn)`` immediately after the ``chunkwise scan`` pass."""
+  """Run `probe(ir_fn)` immediately after the `chunkwise scan` pass."""
   result: dict[str, object] = {}
-  orig_run = pipeline.run
 
-  def hooked(ir_fn, options, trace=None):
-    def tr(name, f):
-      if name == "chunkwise scan":
-        result["val"] = probe(f)
-        result["dump"] = ir.fmt_function(f)
-      if trace is not None:
-        trace(name, f)
+  def tr(name, f):
+    if name == "chunkwise scan":
+      result["val"] = probe(f)
+      result["dump"] = ir.fmt_function(f)
 
-    orig_run(ir_fn, options, trace=tr)
-
-  pipeline.run = hooked
-  try:
-    with pk.options(**opts):
-      fn.specialize(*args)
-  finally:
-    pipeline.run = orig_run
+  with pk.options(**opts):
+    fn.trace_passes(*args, _trace=tr)
   return result["val"], result["dump"]
 
 

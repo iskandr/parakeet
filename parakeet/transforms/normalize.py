@@ -106,22 +106,32 @@ def _try_lift_check(
   def _is_positive_ext(e: Expr) -> bool:
     if isinstance(e, Const) and isinstance(e.value, int) and e.value > 0:
       return True
-    if facts.is_proven_positive(e):
-      return True
-    # Any provably non-negative factor of an active non-empty loop bound is strictly > 0 inside the loop
-    if facts.is_proven_nonneg(e):
+    # Check active loop bounds first (unconditional, zero dim_guards needed).
+    if facts.is_proven_nonneg(e, commit_guards=False):
       ke = facts.expr_key(e)
+      matched = False
       for d in bound_dims.values():
         if facts.expr_key(d) == ke:
-          return True
+          matched = True
+          break
         rd = facts.resolve(d)
         if any(facts.expr_key(f) == ke for f in _mul_factors(rd)):
-          return True
-      for gdims, ga, gb in facts.guarded_eqs:
-        if gdims <= frozenset(facts.expr_key(d) for d in bound_dims.values()):
-          for g_side in (ga, gb):
-            if any(facts.expr_key(f) == ke for f in _mul_factors(g_side)):
-              return True
+          matched = True
+          break
+      if not matched:
+        for gdims, ga, gb in facts.guarded_eqs:
+          if gdims <= frozenset(facts.expr_key(d) for d in bound_dims.values()):
+            for g_side in (ga, gb):
+              if any(facts.expr_key(f) == ke for f in _mul_factors(g_side)):
+                matched = True
+                break
+          if matched:
+            break
+      if matched:
+        facts.is_proven_nonneg(e, commit_guards=True)
+        return True
+    if facts.is_proven_positive(e):
+      return True
     return False
 
   def _bounded_nonneg_max(expr: Expr, used_uids: set[int]) -> Expr | None:
@@ -2055,9 +2065,10 @@ def simplify_euclidean_divmod_map(s: IndexMap, facts: IndexFacts) -> bool:
           rhs = local_defs[e.uid]
           if rhs is not e:
             return _const_interval_no_wrap(rhs, ty_lo, ty_hi, depth - 1)
-        if loc.is_proven_nonneg(e):
-          di, _ = loc.dim_info(e)
+        if loc.is_proven_nonneg(e, commit_guards=False):
+          di, deps = loc.dim_info(e)
           if di.hi is not None and ty_lo <= di.lo and di.hi <= ty_hi:
+            loc.commit_range_guards(e, deps, lo_ge=max(0, ty_lo), hi_le=ty_hi)
             return (int(di.lo), int(di.hi))
         return None
       if isinstance(e, ir.Cast):
@@ -2819,12 +2830,12 @@ def _is_positive_sym(e: Expr, bound_dims: dict[int, Expr], facts: IndexFacts) ->
   c = _affine_const_val(e, facts)
   if c is not None:
     return c > 0
-  if facts.is_proven_positive(e):
-    return True
   ke = facts.expr_key(e)
   for d in bound_dims.values():
     if facts.expr_key(d) == ke:
       return True
+  if facts.is_proven_positive(e):
+    return True
   return False
 
 
@@ -3232,7 +3243,7 @@ def _proven_in_range_inner(
     ):
       e = _strip_lossless_int_cast(raw)
   # 1. Clamped expression: clamp(x, 0, N - 1) with N > 0
-  if _is_positive_sym(n_expr, bound_dims, facts) and _match_clamp_0_n(e, n_expr, facts):
+  if _match_clamp_0_n(e, n_expr, facts) and _is_positive_sym(n_expr, bound_dims, facts):
     return True
   # 1.5. General min/max interval bounds (e.g. max(i - 1, 0), min(i + 1, N - 1), min(N - j, N - 1))
   if (

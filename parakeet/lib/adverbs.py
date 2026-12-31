@@ -1028,8 +1028,6 @@ def _fold_impl(el, lift_cb, merge_cb, x, init=None, *, axis=None, indexed=False,
     raise el.error(TypeInferenceError, "fold needs an array with at least one dimension")
   indexed = indexed if isinstance(indexed, bool) else el.static_bool(indexed, "indexed")
   k = None if axis is None else norm_axis(el, axis, x.rank)
-  if k is not None and x.rank > 1 and emit_cb is None:
-    raise el.error(TypeInferenceError, "fold along an axis needs emit= to project each state to an output")
 
   init_tree = None
   init_flat: list[Expr] | None = None
@@ -1364,8 +1362,10 @@ def fold(el, lift, merge, x, init=None, *, axis=None, indexed=False, emit=None):
   """Lift elements to scalar/fixed-vector tuple states and merge adjacent states in input order.
 
   With no axis, lift each leading slice and return one state. With an axis,
-  fold the lanes along that axis and project each state with `emit` (which may
-  return a scalar, a fixed-size array, or a tuple/NamedTuple of them).
+  fold the lanes along that axis and optionally project each state with `emit`
+  (which may return a scalar, a fixed-size array, or a tuple/`NamedTuple` of
+  them). When `emit` is omitted along an axis, the lane state structure itself
+  is returned as a tuple/`NamedTuple`/record of field arrays.
   An indexed lift receives (value, index) with the index local to its lane.
   A supplied seed is applied once on the left; an unseeded empty fold raises.
   """

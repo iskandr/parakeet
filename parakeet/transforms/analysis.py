@@ -519,8 +519,8 @@ class IndexFacts:
     """Return True iff `e` is soundly proven `>= 0` (never True for unknown signed ints)."""
     extra = {u: DIM_TOP for u in extra_nonneg} if extra_nonneg else None
     info, deps, nn = self._dim_info_checked(e, extra=extra)
-    if nn and commit_guards and info.lo > 0:
-      self.commit_dim_guards(deps)
+    if nn and commit_guards and deps:
+      self.commit_weakened_dim_guards(e, deps, lambda _info, is_nn: is_nn, extra=extra, keep_align=False)
     return nn
 
   def is_proven_positive(
@@ -530,18 +530,195 @@ class IndexFacts:
     extra_nonneg: set[int] | None = None,
     commit_guards: bool = True,
   ) -> bool:
-    """Return True iff `e` is soundly proven `>= 1` (committing any dim guards used)."""
+    """Return True iff `e` is soundly proven `>= 1` (committing minimal dim guards used)."""
     extra = {u: DIM_TOP for u in extra_nonneg} if extra_nonneg else None
     info, deps, nn = self._dim_info_checked(e, extra=extra)
     if nn and info.lo >= 1:
-      if commit_guards:
-        self.commit_dim_guards(deps)
+      if commit_guards and deps:
+        self.commit_weakened_dim_guards(
+          e, deps, lambda inf, is_nn: is_nn and inf.lo >= 1, extra=extra, keep_align=False
+        )
       return True
     return False
 
   def commit_dim_guards(self, deps: frozenset[tuple]) -> None:
     if deps:
       self.used_guards.update(deps)
+
+  def commit_weakened_dim_guards(
+    self,
+    e: Expr,
+    deps: frozenset[tuple],
+    predicate,
+    *,
+    extra: dict[int, DimInfo] | None = None,
+    extra_defs: dict[int, Expr] | None = None,
+    budget: int = 24,
+    keep_align: bool = False,
+    hint_hi: int | None = None,
+  ) -> None:
+    """Commit the weakest sound `DimInfo` guard per contributing input dimension in `deps`
+    that still proves `predicate(info, known_nonneg)` on `e`.
+
+    Never attaches alignment (`align > 1`) when `keep_align=False`, and drops guards
+    entirely when `predicate` already holds under `DIM_TOP`.
+    """
+    if not deps:
+      return
+
+    # Group contributing guards by (leaf_idx, axis), meeting if multiple exist.
+    raw_by_key: dict[tuple[int, int], DimInfo] = {}
+    for li, ax, info in deps:
+      k = (li, ax)
+      prev = raw_by_key.get(k)
+      raw_by_key[k] = info if prev is None else prev.meet(info)
+
+    # Identify which uids in self.dim_facts are direct single-guard facts vs derived/multi-guard facts.
+    direct_uids: dict[tuple[int, int], list[int]] = {}
+    derived_keys: set[tuple[int, int]] = set()
+    derived_uids: list[int] = []
+    for uid, (df_info, df_guards) in self.dim_facts.items():
+      if not df_guards:
+        continue
+      relevant = [g for g in df_guards if (g[0], g[1]) in raw_by_key]
+      if not relevant:
+        continue
+      if len(df_guards) == 1 and len(relevant) == 1 and df_info == relevant[0][2]:
+        k = (relevant[0][0], relevant[0][1])
+        direct_uids.setdefault(k, []).append(uid)
+      else:
+        for g in relevant:
+          derived_keys.add((g[0], g[1]))
+        derived_uids.append(uid)
+
+    cur_map: dict[tuple[int, int], DimInfo] = dict(raw_by_key)
+
+    def _holds_under(cand_map: dict[tuple[int, int], DimInfo]) -> bool:
+      patched = dict(self.dim_facts)
+      for k, c_info in cand_map.items():
+        if k in derived_keys:
+          continue
+        for uid in direct_uids.get(k, ()):
+          g_tuple = frozenset() if c_info.is_top else frozenset({(k[0], k[1], c_info)})
+          patched[uid] = (c_info, g_tuple)
+      if not keep_align and derived_uids:
+        for uid in derived_uids:
+          df_info, df_guards = self.dim_facts[uid]
+          w_info = df_info if df_info.hi == df_info.lo else DimInfo(df_info.lo, df_info.hi, 1)
+          patched[uid] = (w_info, df_guards)
+      saved = self.dim_facts
+      self.dim_facts = patched
+      try:
+        inf, _d, nn = self._dim_info_checked(e, extra, extra_defs, budget)
+        return bool(predicate(inf, nn))
+      finally:
+        self.dim_facts = saved
+
+    for k in sorted(raw_by_key):
+      raw = raw_by_key[k]
+      if k in derived_keys:
+        if not keep_align and raw.hi != raw.lo and raw.align > 1:
+          cur_map[k] = DimInfo(raw.lo, raw.hi, 1)
+        continue
+
+      # 1. Try dropping this guard completely (DIM_TOP).
+      cur_map[k] = DIM_TOP
+      if _holds_under(cur_map):
+        continue
+
+      if not keep_align:
+        # 2. Try lower-bound-only guard (no hi, no align) with minimal lo.
+        if raw.lo >= 1:
+          cur_map[k] = DimInfo(raw.lo, None, 1)
+          if _holds_under(cur_map):
+            # Fast paths for the two overwhelmingly common cases: >= 1 and >= 2.
+            cur_map[k] = DimInfo(1, None, 1)
+            if _holds_under(cur_map):
+              continue
+            if raw.lo >= 2:
+              cur_map[k] = DimInfo(2, None, 1)
+              if _holds_under(cur_map):
+                continue
+            lo_low, lo_high = 2 if raw.lo >= 2 else 1, raw.lo
+            while lo_low + 1 < lo_high:
+              mid = (lo_low + lo_high) // 2
+              cur_map[k] = DimInfo(mid, None, 1)
+              if _holds_under(cur_map):
+                lo_high = mid
+              else:
+                lo_low = mid
+            cur_map[k] = DimInfo(lo_high, None, 1)
+            continue
+        # 3. Try upper-bound-only guard (no lo, no align).
+        if raw.hi is not None:
+          if hint_hi is not None and hint_hi >= raw.hi:
+            cur_map[k] = DimInfo(0, hint_hi, 1)
+            if _holds_under(cur_map):
+              continue
+          cur_map[k] = DimInfo(0, raw.hi, 1)
+          if _holds_under(cur_map):
+            continue
+        # 4. Try stripping alignment only.
+        if raw.hi != raw.lo and raw.align > 1:
+          cur_map[k] = DimInfo(raw.lo, raw.hi, 1)
+          if _holds_under(cur_map):
+            continue
+        cur_map[k] = raw
+      else:
+        # Alignment-sensitive predicate: try pure alignment guard (no lo/hi) with minimal power-of-2 divisor.
+        found = False
+        a = 2
+        while a <= MAX_ALIGN:
+          if raw.align == 0 or (a <= raw.align and (raw.align % a) == 0):
+            cur_map[k] = DimInfo(0, None, a)
+            if _holds_under(cur_map):
+              found = True
+              break
+          a *= 2
+        if found:
+          continue
+        # Try keeping range bounds with minimal alignment.
+        a = 1
+        while a <= MAX_ALIGN:
+          if a == 1 or raw.align == 0 or (a <= raw.align and (raw.align % a) == 0):
+            cur_map[k] = DimInfo(raw.lo, raw.hi, a)
+            if _holds_under(cur_map):
+              found = True
+              break
+          a *= 2
+        if not found:
+          cur_map[k] = raw
+
+    for (li, ax), g_info in cur_map.items():
+      if not g_info.is_top:
+        self.used_guards.add((li, ax, g_info))
+
+  def commit_range_guards(
+    self,
+    e: Expr,
+    deps: frozenset[tuple],
+    *,
+    lo_ge: int | None = None,
+    hi_le: int | None = None,
+    hi_lt: int | None = None,
+    extra: dict[int, DimInfo] | None = None,
+    extra_defs: dict[int, Expr] | None = None,
+  ) -> None:
+    """Commit minimal alignment-free range guards proving `e` satisfies `[lo_ge, hi_le]`."""
+    eff_hi = hi_le
+    if hi_lt is not None:
+      eff_hi = hi_lt - 1 if eff_hi is None else min(eff_hi, hi_lt - 1)
+
+    def _pred(inf: DimInfo, is_nn: bool) -> bool:
+      if lo_ge is not None and not (is_nn and inf.lo >= lo_ge):
+        return False
+      if eff_hi is not None and not (inf.hi is not None and inf.hi <= eff_hi):
+        return False
+      return True
+
+    self.commit_weakened_dim_guards(
+      e, deps, _pred, extra=extra, extra_defs=extra_defs, keep_align=False, hint_hi=eff_hi
+    )
 
   def require_dim_info(self, e: Expr) -> DimInfo:
     """Evaluate `dim_info(e)` and commit its contributing input guards when
@@ -559,7 +736,7 @@ class IndexFacts:
     slow_var: Var,
   ) -> bool:
     """Return True if `raw_idx` is provably divisible by 4 whenever
-    `fast_var` is a multiple of 4 (committing contributing guards if True)."""
+    `fast_var` is a multiple of 4 (committing minimal divisibility guards if True)."""
     local_defs = {s.var.uid: s.value for s in stage_body if isinstance(s, Assign)}
     extra = {
       fast_var.uid: DimInfo(0, None, 4),
@@ -567,7 +744,14 @@ class IndexFacts:
     }
     info, deps = self.dim_info(raw_idx, extra=extra, extra_defs=local_defs)
     if info.divisible_by(4):
-      self.commit_dim_guards(deps)
+      self.commit_weakened_dim_guards(
+        raw_idx,
+        deps,
+        lambda inf, _nn: inf.divisible_by(4),
+        extra=extra,
+        extra_defs=local_defs,
+        keep_align=True,
+      )
       return True
     return False
 

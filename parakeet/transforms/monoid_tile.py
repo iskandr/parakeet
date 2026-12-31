@@ -8637,10 +8637,10 @@ def _tile_pairwise_cpu(
       assert facts is not None
       info, deps = facts.dim_info(pw_plan.k_dim)
       if info.hi is not None and info.hi < CPU_DISTANCE_BLAS_MIN_K:
-        facts.commit_dim_guards(deps)
+        facts.commit_range_guards(pw_plan.k_dim, deps, hi_lt=CPU_DISTANCE_BLAS_MIN_K)
         pw_plan = None
       elif info.lo >= CPU_DISTANCE_BLAS_MIN_K:
-        facts.commit_dim_guards(deps)
+        facts.commit_range_guards(pw_plan.k_dim, deps, lo_ge=CPU_DISTANCE_BLAS_MIN_K)
       else:
         # One specialization can serve both 128 and 512 features. Choose
         # once outside the parallel loops when the interval spans both.
@@ -9050,7 +9050,7 @@ def _try_fuse_pairwise_producer(
             ref_info, ref_deps = local_f.dim_info(match[0].shape[0])
             if ref_info.hi is not None and ref_info.hi <= 8:
               if ref_deps:
-                local_f.commit_dim_guards(ref_deps)
+                local_f.commit_range_guards(match[0].shape[0], ref_deps, hi_le=8)
               return absorbed_indices, absorbed_bufs, [s_cur]
           if not options.target.is_gpu:
             return (
@@ -9091,7 +9091,7 @@ def tile_pairwise_folds(fn: ir.Function, options, *, only_uncarried: bool = Fals
         ref_info, ref_deps = local_f.dim_info(match[0].shape[0])
         if ref_info.hi is not None and ref_info.hi <= 8:
           if ref_deps:
-            local_f.commit_dim_guards(ref_deps)
+            local_f.commit_range_guards(match[0].shape[0], ref_deps, hi_le=8)
           match = None
       if match is not None:
         if not options.target.is_gpu:

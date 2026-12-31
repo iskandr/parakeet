@@ -100,7 +100,9 @@ Ordered associative reduction over multi-field tuple or `NamedTuple` states:
 * `lift` maps each element (or `(value, idx)` when `indexed=True`) to a state.
 * `merge(left, right)` combines adjacent states strictly **left-to-right**,
   preserving exact tie-breaking and NaN order.
-* `emit` optionally projects the final state.
+* `emit` optionally projects the final state (when omitted along an `axis`,
+  returns the lane state structure directly as a tuple/`NamedTuple`/record of
+  field arrays).
 
 ```python
 # Exact argmin carrying (best_dist, best_idx) with first-index tie breaking
