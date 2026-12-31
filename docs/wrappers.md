@@ -58,9 +58,9 @@ Unsupported Arrow types (`Decimal`, timezone-aware timestamps, `Utf8View`,
 PyCapsules on pandas 3+ and via Arrow / ExtensionArray / NumPy adapters on
 pandas 2.x:
 
-* **Compile-time `Table` dissolution:** column schemas dissolve during
-  elaboration so generated loops access only referenced leaf buffers (automatic
-  dead-parameter pruning on `spec.function.params` is planned in `#284`).
+* **Compile-time `Table` dissolution & dead-column pruning:** column schemas dissolve during
+  elaboration and unused columns are pruned before specialization via `InputMask`, so generated
+  loops access only referenced leaf buffers and reuse specializations across varying unused columns.
 * **Row labels & index alignment (`RowLabels`):** columns sharing a default
   `RangeIndex` take the dense positional path; unequal ranges and non-null
   numeric, string, or matching multi-level indexes outer-align, and filtering
@@ -110,7 +110,7 @@ molecular structures:
 | RDKit | `par.from_molecules(mols)`, `par.from_fingerprint(fp)` | Packs molecular graphs ([`MolGraph`](api.md#parakeet.MolGraph)) and bit fingerprints ([`BitPackedArray`](api.md#parakeet.BitPackedArray)) for Tanimoto and message passing |
 | ASE & Biotite | `par.from_atoms(atoms)`, `par.from_biotite_sequence(seq)`, `par.from_sequence_alignment(aln)` | Coordinates and annotations ([`AtomTable`](api.md#parakeet.AtomTable)), periodic neighbor lists (`Neighbors`, `periodic_neighbors`, differentiable `pair_energy`), and ordered symbol domains (`SymbolArray`, `SequenceAlignment`) |
 | PyTorch Geometric | `par.from_graph(data)` | Homogeneous [`MolGraph`](api.md#parakeet.MolGraph) message passing (`message_sum`) |
-| pysam / FASTA / FASTQ / tokenizers | [`par.from_pysam`](api.md#parakeet.from_pysam), [`par.from_alignment_arrow`](api.md#parakeet.from_alignment_arrow), [`par.read_sequences`](api.md#parakeet.read_sequences), `par.TokenBatch` | Alignment snapshots, coverage/pileup, FASTA/FASTQ batches ([`RaggedArray`](api.md#parakeet.RaggedArray)), and ragged token IDs |
+| pysam / FASTA / FASTQ / tokenizers | [`par.from_pysam`](api.md#parakeet.from_pysam), [`par.iter_pysam`](api.md#parakeet.iter_pysam), [`par.from_alignment_arrow`](api.md#parakeet.from_alignment_arrow), [`par.read_sequences`](api.md#parakeet.read_sequences), `par.TokenBatch` | Streaming BAM/CRAM alignment batches (`AlignmentGeometry`, optional QNAME & raw aux bytes), compiled BAM aux tag extractors (`integer_tag`, `float_tag`, `char_tag`, `string_tag`, `array_tag`), multi-locus CIGAR primitives (`cigar_geometry`, `project_loci`, `soft_clip_bounds`, `splice_junctions`, `decode_bases`), FASTA/FASTQ batches ([`RaggedArray`](api.md#parakeet.RaggedArray)), and ragged token IDs |
 
 ---
 
