@@ -19,26 +19,16 @@ from parakeet.transforms import pipeline
 
 
 def _inspect_ir_at(fn, args, stage: str, probe, **opts):
-  """Run ``probe(ir_fn)`` immediately after ``stage`` (before later passes mutate it)."""
+  """Run `probe(ir_fn)` immediately after `stage` (before later passes mutate it)."""
   result: dict[str, object] = {}
-  orig_run = pipeline.run
 
-  def hooked(ir_fn, options, trace=None):
-    def tr(name, f):
-      if name == stage:
-        result["val"] = probe(f)
-        result["dump"] = ir.fmt_function(f)
-      if trace is not None:
-        trace(name, f)
+  def tr(name, f):
+    if name == stage:
+      result["val"] = probe(f)
+      result["dump"] = ir.fmt_function(f)
 
-    orig_run(ir_fn, options, trace=tr)
-
-  pipeline.run = hooked
-  try:
-    with parakeet.options(**opts):
-      fn.specialize(*args)
-  finally:
-    pipeline.run = orig_run
+  with parakeet.options(**opts):
+    fn.trace_passes(*args, _trace=tr)
   return result["val"], result["dump"]
 
 

@@ -30,6 +30,7 @@ from .frontend.arrays import Restart
 from .frontend.elab import Elaborated, Elaborator, ElabState, Options
 from .frontend.signature import _DeferredCopy
 from .ndtypes import ScalarType, StaticInt
+from .shape_lattice import coalesce_dim_guards
 from .syntax.ir import ArrayParam, fmt_function
 from .syntax.records import RecordArrayRecord, invalidate_record_cache, record_type
 from .target import TargetProfile
@@ -665,7 +666,7 @@ class Specialization:
     self._disjoint_param_indices: tuple[int, ...] = tuple(
       i for i, p in enumerate(elaborated.function.params) if isinstance(p, ArrayParam) and p.disjoint
     )
-    self.dim_guards = tuple(sorted(elaborated.function.dim_guards, key=lambda g: (g[0], g[1])))
+    self.dim_guards = coalesce_dim_guards(elaborated.function.dim_guards)
     if elaborated.writes_unknown:
       for p in self._function.params:
         if isinstance(p, ArrayParam):
@@ -1876,6 +1877,10 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       Fuse array expressions into single loops.
   `tiling`
       Tile matmul-shaped loops for cache locality.
+  `shape_specialization`
+      Enable or disable demand-driven shape-bucket and divisibility guards for
+      this function (`False` avoids shape-dependent specializations on dynamic
+      buffers).
   """
 
   __parakeet_decorator__ = True
@@ -1902,6 +1907,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     bounds_check: bool | None = None,
     fusion: bool | None = None,
     tiling: bool | None = None,
+    shape_specialization: bool | None = None,
     jvp=None,
     vjp=None,
   ):
@@ -1918,6 +1924,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
     self.bounds_check = bounds_check
     self.fusion = fusion
     self.tiling = tiling
+    self.shape_specialization = shape_specialization
     if jvp is not None:
       from .lib.adverbs import register_custom_jvp
 
@@ -1993,7 +2000,9 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       tile_bytes=config.tile_bytes,
       blas=bool(config.blas and config.vendor_libs),
       skip=tuple(sorted(config.skip_transforms)),
-      shape_specialization=config.shape_specialization,
+      shape_specialization=(
+        config.shape_specialization if self.shape_specialization is None else self.shape_specialization
+      ),
       fast_math=config.fast_math,
       verify=config.verify_analysis,
       verify_contracts=config.verify_contracts,
@@ -3335,7 +3344,7 @@ class jit:  # noqa: N801 - decorator, lower-case by convention
       full_key_hash = spec_cache.compute_full_key_hash(type_key_hash, keys[0], keys[1])
       if res_spec_ser is not None and imps_ser is not None and og_ser is not None and full_key_hash is not None:
         static_mask = spec_cache.serialize_static_mask(static)
-        dim_guards = tuple(sorted(fn_ir.dim_guards, key=lambda g: (g[0], g[1])))
+        dim_guards = coalesce_dim_guards(fn_ir.dim_guards)
         dim_guards_ser = spec_cache.serialize_dim_guards(dim_guards)
         live_fields_ser = spec_cache.serialize_live_fields(analyze_live_fields(fn_ir))
         has_disjoint = bool(fn_ir.disjoint_params)

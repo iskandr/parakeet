@@ -1147,21 +1147,46 @@ class _IRAbstractInterpreter:
 
   def _apply_committed_dim_guard(self, uid: int) -> None:
     """Seed interval/non-zero bounds from runtime-committed `fn.dim_guards`."""
+    from ..shape_lattice import DimInfo
+
     entry = self.fn.dim_facts.get(uid)
     if entry is None:
       return
+
+    def _committed_for(li: int, ax: int) -> DimInfo | None:
+      acc: DimInfo | None = None
+      for g in self.fn.dim_guards:
+        if len(g) == 3 and g[0] == li and g[1] == ax and isinstance(g[2], DimInfo):
+          acc = g[2] if acc is None else acc.meet(g[2])
+      return acc
+
     if len(entry) == 2:
       info, guards = entry
-      guard_set = frozenset(guards)
+      for g in guards:
+        if not (len(g) == 3 and isinstance(g[2], DimInfo)):
+          if g not in self.fn.dim_guards:
+            return
+          continue
+        li, ax, raw = g
+        comm = _committed_for(li, ax)
+        if comm is None:
+          return
+        if comm.lo < raw.lo:
+          return
+        if raw.hi is not None and (comm.hi is None or comm.hi > raw.hi):
+          return
     else:
-      info = entry[2]
-      guard_set = frozenset({entry})
-    if guard_set <= self.fn.dim_guards:
-      cur = self.intervals.get(uid, SIGNED_TOP)
-      bound = SignedInterval(info.lo, info.hi)
-      self.intervals[uid] = cur.meet(bound)
-      if info.lo is not None and info.lo >= 1:
-        self.nonzero.add(uid)
+      li, ax, _raw = entry
+      comm = _committed_for(li, ax)
+      if comm is None:
+        return
+      info = comm
+
+    cur = self.intervals.get(uid, SIGNED_TOP)
+    bound = SignedInterval(info.lo, info.hi)
+    self.intervals[uid] = cur.meet(bound)
+    if info.lo is not None and info.lo >= 1:
+      self.nonzero.add(uid)
 
   def run(self) -> IRAbstractState:
     param_sig: list[tuple[str, bool]] = []

@@ -17,6 +17,7 @@ alignment soundly.
 from __future__ import annotations
 
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 MAX_ALIGN = 128
@@ -198,11 +199,24 @@ def describe_dim(info: DimInfo) -> str:
   return f"{rng}" if info.align <= 1 else f"{rng}%{info.align}==0"
 
 
+def coalesce_dim_guards(guards: Iterable[tuple]) -> tuple[tuple[int, int, DimInfo], ...]:
+  """Merge multiple guards on the same `(leaf_idx, axis)` via `DimInfo.meet` and drop `TOP`."""
+  by_key: dict[tuple[int, int], DimInfo] = {}
+  for li, ax, info in guards:
+    if isinstance(info, DimInfo) and info.is_top:
+      continue
+    k = (li, ax)
+    prev = by_key.get(k)
+    by_key[k] = info if prev is None else prev.meet(info)
+  return tuple(sorted(((li, ax, info) for (li, ax), info in by_key.items()), key=lambda g: (g[0], g[1])))
+
+
 __all__ = [
   "MAX_ALIGN",
   "TOP",
   "DimInfo",
   "classify_dim",
+  "coalesce_dim_guards",
   "describe_dim",
   "math",
   "pow2_align",

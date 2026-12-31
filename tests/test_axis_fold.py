@@ -107,3 +107,81 @@ def test_cuda_simulated_custom_tile_fold(tmp_path):
     tmp_path, "from tests.test_axis_fold import check_pairwise\ncheck_pairwise('cuda')", PARAKEET_CUDA_SIMULATE="1"
   )
   assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_axis_fold_namedtuple_without_emit():
+  """Regression for #872: par.fold(..., axis=k) on a NamedTuple/tuple state without emit=
+  returns a NamedTuple/tuple of field arrays directly (including seeded, empty-lane, and pairwise forms)."""
+  from typing import NamedTuple
+
+  class BestHit(NamedTuple):
+    score: float
+    index: int
+
+  def _better(a: BestHit, b: BestHit) -> BestHit:
+    return a if a.score >= b.score else b
+
+  @pk.jit
+  def best_rows(mat):
+    return pk.fold(BestHit, _better, mat, axis=1, indexed=True)
+
+  @pk.jit
+  def best_rows_seeded(mat):
+    return pk.fold(BestHit, _better, mat, init=BestHit(-1e9, -1), axis=1, indexed=True)
+
+  @pk.jit
+  def best_cols_tuple(mat):
+    return pk.fold(
+      lambda v, i: (v, i),
+      lambda a, b: a if a[0] <= b[0] else b,
+      mat,
+      axis=0,
+      indexed=True,
+    )
+
+  @pk.jit
+  def pairwise_nearest_both(q, r):
+    d2 = pk.allpairs(squared_distance, q, r)
+    return pk.fold(
+      BestHit,
+      lambda a, b: a if a.score <= b.score else b,
+      d2,
+      axis=1,
+      indexed=True,
+    )
+
+  m = np.array([[1.0, 5.0, 5.0, 3.0], [9.0, 2.0, 4.0, 1.0], [-3.0, -1.0, -2.0, -4.0]], dtype=np.float64)
+  hit = best_rows(m)
+  scores, indices = hit
+  assert isinstance(hit, BestHit) and isinstance(hit, tuple)
+  np.testing.assert_allclose(scores, [5.0, 9.0, -1.0])
+  np.testing.assert_array_equal(indices, [1, 0, 1])
+  np.testing.assert_allclose(hit.score, scores)
+  np.testing.assert_array_equal(hit.index, indices)
+
+  # Standalone Python call (outside @par.jit) also works without emit=
+  hit_direct = pk.fold(BestHit, _better, m, axis=1, indexed=True)
+  assert isinstance(hit_direct, BestHit)
+  np.testing.assert_allclose(hit_direct.score, scores)
+  np.testing.assert_array_equal(hit_direct.index, indices)
+
+  # Seeded + empty-lane fold without emit=
+  empty = np.zeros((3, 0), dtype=np.float64)
+  hit_empty = best_rows_seeded(empty)
+  np.testing.assert_allclose(hit_empty.score, [-1e9, -1e9, -1e9])
+  np.testing.assert_array_equal(hit_empty.index, [-1, -1, -1])
+
+  # Plain tuple state along axis=0
+  col_vals, col_idx = best_cols_tuple(m)
+  np.testing.assert_allclose(col_vals, [-3.0, -1.0, -2.0, -4.0])
+  np.testing.assert_array_equal(col_idx, [2, 2, 2, 2])
+
+  # Composed with par.allpairs (pairwise fold tiling with multi-field NamedTuple return)
+  rng = np.random.default_rng(872)
+  q = rng.standard_normal((16, 5)).astype(np.float32)
+  r = rng.standard_normal((40, 5)).astype(np.float32)
+  d_ref = np.sum((q[:, None, :] - r[None, :, :]) ** 2, axis=2)
+  pw = pairwise_nearest_both(q, r)
+  assert isinstance(pw, BestHit)
+  np.testing.assert_allclose(pw.score, np.min(d_ref, axis=1), rtol=1e-5, atol=1e-5)
+  np.testing.assert_array_equal(pw.index, np.argmin(d_ref, axis=1))

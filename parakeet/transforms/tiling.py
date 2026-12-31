@@ -868,13 +868,15 @@ def should_split_gpu_reduce(
   if all(isinstance(d, Const) for d in s.shape) and math.prod(d.value for d in s.shape) >= min_threads:
     return False
   if facts is not None and facts.has_dim_facts():
-    red_info, red_deps = facts.dim_info(iprod(m.extent))
+    red_expr = iprod(m.extent)
+    red_info, red_deps = facts.dim_info(red_expr)
     if red_info.hi is not None and red_info.hi < 128:
-      facts.commit_dim_guards(red_deps)
+      facts.commit_range_guards(red_expr, red_deps, hi_lt=128)
       return False
-    out_info, out_deps = facts.dim_info(iprod(s.shape))
+    out_expr = iprod(s.shape)
+    out_info, out_deps = facts.dim_info(out_expr)
     if out_info.lo >= min_threads:
-      facts.commit_dim_guards(out_deps)
+      facts.commit_range_guards(out_expr, out_deps, lo_ge=min_threads)
       return False
   # Leave 2D+ contractions (matmul / allpairs / einsum) for SharedTilePlan GPU tiling!
   if len(s.shape) >= 2 and extract_shared_tile_plan(s, m, s.shape, m.extent) is not None:
@@ -970,15 +972,22 @@ def split_gpu_reduce(
   row_thresh = max(target.num_compute_units * 8, 256) if is_warp_row else min_threads
   always_split = False
   if facts is not None and facts.has_dim_facts():
-    out_info, out_deps = facts.dim_info(iprod(s.shape))
-    red_info, red_deps = facts.dim_info(iprod(m.extent))
+    out_expr = iprod(s.shape)
+    red_expr = iprod(m.extent)
+    out_info, out_deps = facts.dim_info(out_expr)
+    red_info, red_deps = facts.dim_info(red_expr)
     if (
       out_info.lo >= 1
       and out_info.hi is not None
       and out_info.hi < row_thresh
       and (red_info.lo >= 1024 or (red_info.lo >= 128 and red_info.lo > out_info.hi))
     ):
-      facts.commit_dim_guards(out_deps | red_deps)
+      if red_info.lo >= 1024:
+        facts.commit_range_guards(out_expr, out_deps, lo_ge=1, hi_lt=row_thresh)
+        facts.commit_range_guards(red_expr, red_deps, lo_ge=1024)
+      else:
+        facts.commit_range_guards(out_expr, out_deps, lo_ge=1, hi_lt=min(row_thresh, red_info.lo))
+        facts.commit_range_guards(red_expr, red_deps, lo_ge=max(128, out_info.hi + 1))
       always_split = True
   # Only pay for a Split-K reduction when the outer grid truly under-fills
   # the GPU AND the reduction is long enough to amortize it
@@ -2825,15 +2834,15 @@ def tiled(
       m_deps = n_deps = frozenset()
     if m_hi is not None and m_hi < UNROLL_I:
       if facts is not None and m_deps:
-        facts.commit_dim_guards(m_deps)
+        facts.commit_range_guards(m_dim_e, m_deps, hi_lt=UNROLL_I)
       return [s]
     if n_hi is not None and n_hi < UNROLL_J:
       if facts is not None and n_deps:
-        facts.commit_dim_guards(n_deps)
+        facts.commit_range_guards(n_dim_e, n_deps, hi_lt=UNROLL_J)
       return [s]
     if in_parallel and not s.parallel and m_hi is not None and n_hi is not None and m_hi * n_hi <= 64:
       if facts is not None and (m_deps or n_deps):
-        facts.commit_dim_guards(m_deps | n_deps)
+        facts.commit_range_guards(ops.imul(m_dim_e, n_dim_e), m_deps | n_deps, hi_le=64)
       return [s]
   col_tile = tile_size(
     lp,
