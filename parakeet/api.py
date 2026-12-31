@@ -1672,7 +1672,9 @@ class Backend:
     ptx_arch = None
     if self.device_kind == "cuda":
       dev = self.device()
-      if not getattr(dev, "simulated", False):
+      if getattr(dev, "simulated", False):
+        ptx_arch = "sm_80"
+      else:
         ptx_arch = getattr(getattr(dev, "driver", None), "_ptx_arch", None)
     return encode_c_module_payload(module_or_emitter, self.device_kind, store, ptx_arch=ptx_arch)
 
