@@ -206,6 +206,7 @@ Concurrent CUDA Graph DAGs). Late-matches remaining dense contractions to
 | Goal | Start here |
 |---|---|
 | Write and profile your first `@par.jit` kernel | [Quickstart](quickstart.md) · [Arrays, types &amp; Python subset](language.md) |
+| Browse what to import (`par.*`, submodules, adapters, `par.compiler`) | [Package &amp; import layout](api.md#package-layout) · [API reference](api.md) |
 | Use data-parallel operators and autodiff | [Data-parallel operators](operators.md) · [Automatic differentiation](autodiff.md) |
 | Use library adapters (PyTorch, pandas, Arrow, SciPy, xarray, bio) | [Library adapters](wrappers.md) · [PyTorch &amp; autograd](pytorch.md) · [Bioinformatics](bioinformatics.md) |
 | Inspect IR, algebraic laws, tiling, and measured benchmarks | [Compiler pipeline](internals.md) · [Algebraic optimization](algebra.md) · [Release benchmarks](release-benchmarks.md) |

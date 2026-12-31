@@ -26,6 +26,26 @@ late vendor-library matching.
   <figcaption><strong>Figure 2.</strong> Worked graphical abstract of exact Euclidean 1-nearest neighbor (<code>Q[:, None, :] - R[None, :, :]</code>): from Python source through the two-tier specialization key, coordinate-driven operator IR, algebraic fusion + online monoid tiling + <code>OpSchedule</code>, to a single zero-allocation CUDA kernel.</figcaption>
 </figure>
 
+## Package layout {#package-layout}
+
+User-facing entry points, data containers, and library adapters live at the top
+level (`parakeet.nn`, `parakeet.optim`, `parakeet.arrow`, `parakeet.pandas`,
+`parakeet.scipy`, `parakeet.torch`, `parakeet.xarray`, `parakeet.alignment`,
+`parakeet.atomistic`, `parakeet.sparse`, `parakeet.compiler`; see the
+[Package & import layout](api.md#package-layout) in the API reference). All
+compiler internals are organized into eight subpackages:
+
+| Subpackage | Role in the compiler |
+|---|---|
+| `parakeet/frontend/` | Python AST elaboration (`elab.py`), argument classification & container dissolution (`signature.py`, `arrays.py`, `table_index.py`, `labeled_time.py`, `torch_modules.py`), direct 5-op SSA emission (`ssa_emit.py`), and source/diagnostic helpers |
+| `parakeet/syntax/` | Bufferized `Index*` operator IR (`ir.py`), expression constructors (`ops.py`), compile-time records (`records.py`), values (`values.py`), and cloning (`clone.py`) |
+| `parakeet/ssa/` | 5-op value-level SSA IR (`Map`, `Reduce`, `Recur`, `Expand`, `Scatter`), forward/reverse/higher-order AD (`autodiff.py`, `frontend_ad.py`), SSA simplifier (`simplify.py`), loop lifting (`loop_lift.py`), verifier (`verify.py`), and alias-safe bufferization (`bufferize.py`) |
+| `parakeet/transforms/` | Middle-end pass pipeline (`pipeline.py`): algebraic property inference (`algebraic_properties.py`), `AlgebraicGraph` rewrites (`algebraic_graph.py`, `algebraic_rewrites.py`), GVE (`index_network.py`), fusion (`fusion.py`), monoidal & pairwise tiling (`monoid_tile.py`, `pairwise_fold.py`, `tile_scan.py`, `tiling.py`), VRAM budgeting (`memory_budget.py`), scheduling (`schedule.py`), lowering (`lowering.py`), and progressive verification (`verify.py`, `contracts.py`) |
+| `parakeet/backends/` | Target codegen and native toolchains: shared scalar C-family helpers (`cfamily.py`), host C/multicore (`c.py`, `runtime_c.py`, `host_plan_exec.py`), Apple Metal (`metal.py`), NVIDIA CUDA / Direct PTX / CUDA Graphs (`cuda.py`, `ptx.py`, `cuda_rt.py`, `cuda_overlap.py`, `kernel_ir.py`, `kernel_lower_*.py`, `kernel_emit_*.py`), C/disk toolchain (`toolchain.py`), and late vendor BLAS matching (`blas.py`, `vendor_libs.py`) |
+| `parakeet/lib/` | Staged lowering implementations for Python builtins, NumPy (`numpy_lib.py`, `linalg_lib.py`, `random_lib.py`, `complex_lib.py`), data-parallel operators (`adverbs.py`, `expand_lib.py`, `ragged_lib.py`, `spatial_lib.py`, `wavefront_lib.py`), `einops`, and byte/table expressions |
+| `parakeet/core_ops/` | Shared precompiled Tier-1 core operations (`ops.py`, `registry.py`) cached under `PARAKEET_CACHE_DIR/core/` |
+| `parakeet/runtime/` | Unified `ExecutionEngine` (`engine.py`) coordinating VRAM-budgeted chunking, streaming execution, and device lifecycle |
+
 ---
 
 ## 1. Specialization {#1-specialization}

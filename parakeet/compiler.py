@@ -1,0 +1,138 @@
+"""Compiler inspection, algebraic-graph, rewrite-report, and verification APIs.
+
+Groups Parakeet's specialization introspection, inferred algebraic property
+signatures, algebraic-graph boundary types, memory-footprint estimation, and
+progressive-lowering verifiers under one dedicated `parakeet.compiler`
+namespace (keeping the top-level `parakeet` namespace focused on everyday
+user APIs).
+"""
+
+from __future__ import annotations
+
+from .api import TargetProfile, algebraic_signature, target_profile, typed_repr
+from .dsl import RewriteReport, show_rewrite
+from .frontend.diagnose import find_broken_transform
+from .target import MatrixUnit
+from .transforms.algebraic_graph import (
+  AlgebraicGraph,
+  BoundaryAction,
+  BoundaryProfile,
+  CallNode,
+  CondExpr,
+  CoordNode,
+  EqualReduction,
+  ExpandExpr,
+  Extent,
+  FrontierPort,
+  InputNode,
+  LoopExpr,
+  MapExpr,
+  Normalized,
+  OpaqueOp,
+  RecurrenceExpr,
+  ReduceExpr,
+  ScatterExpr,
+  SegmentedAxis,
+  Separable,
+  SharedInputs,
+  StreamedAxis,
+  classify_call_boundary,
+  compute_boundary_profile,
+)
+from .transforms.algebraic_properties import (
+  PRIMITIVE_AXIOMS,
+  AlgebraicSignature,
+  AxisRole,
+  CoupledGroupLaw,
+  ElementProof,
+  Exactness,
+  FoldAlgebraicSummary,
+  FunctionAlgebraicSummary,
+  OperatorAlgebraicProfile,
+  PrimarySummary,
+  PrimitiveAxiom,
+  PropertyProof,
+  RecordSummary,
+  SemiringLaw,
+  SharedIntermediate,
+  StabilityFacts,
+  StaticSummary,
+  StructuralInvariant,
+  TupleSummary,
+  inspect_algebraic_properties,
+)
+from .transforms.live_fields import LiveFieldsInfo, analyze_live_fields
+from .transforms.memory_budget import FootprintReport, estimate_memory_footprint
+from .transforms.verify import (
+  LoweringLevel,
+  TargetHullViolation,
+  check_target_hull,
+  verify,
+  verify_level,
+  verify_target_hull,
+)
+
+__all__ = [
+  "AlgebraicGraph",
+  "AlgebraicSignature",
+  "AxisRole",
+  "BoundaryAction",
+  "BoundaryProfile",
+  "CallNode",
+  "CondExpr",
+  "CoordNode",
+  "CoupledGroupLaw",
+  "ElementProof",
+  "EqualReduction",
+  "Exactness",
+  "ExpandExpr",
+  "Extent",
+  "FoldAlgebraicSummary",
+  "FootprintReport",
+  "FrontierPort",
+  "FunctionAlgebraicSummary",
+  "InputNode",
+  "LiveFieldsInfo",
+  "LoopExpr",
+  "LoweringLevel",
+  "MapExpr",
+  "MatrixUnit",
+  "Normalized",
+  "OpaqueOp",
+  "OperatorAlgebraicProfile",
+  "PRIMITIVE_AXIOMS",
+  "PrimarySummary",
+  "PrimitiveAxiom",
+  "PropertyProof",
+  "RecordSummary",
+  "RecurrenceExpr",
+  "ReduceExpr",
+  "RewriteReport",
+  "ScatterExpr",
+  "SegmentedAxis",
+  "SemiringLaw",
+  "Separable",
+  "SharedInputs",
+  "SharedIntermediate",
+  "StabilityFacts",
+  "StaticSummary",
+  "StreamedAxis",
+  "StructuralInvariant",
+  "TargetHullViolation",
+  "TargetProfile",
+  "TupleSummary",
+  "algebraic_signature",
+  "analyze_live_fields",
+  "check_target_hull",
+  "classify_call_boundary",
+  "compute_boundary_profile",
+  "estimate_memory_footprint",
+  "find_broken_transform",
+  "inspect_algebraic_properties",
+  "show_rewrite",
+  "target_profile",
+  "typed_repr",
+  "verify",
+  "verify_level",
+  "verify_target_hull",
+]

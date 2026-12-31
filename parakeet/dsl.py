@@ -29,7 +29,8 @@ from dataclasses import dataclass
 
 import numpy as _np
 
-from . import api, config, prims
+from . import api, prims
+from .config import options as _config_options
 from .index import FrozenHashTable, SortedIndex
 from .lib.adverbs import (
   _DSL_MAX,
@@ -327,7 +328,7 @@ def show_rewrite(fn, *args, backend: str | None = None, blas: bool = False, **op
   if backend is not None:
     run_opts["backend"] = backend
 
-  with config.options(**run_opts):
+  with _config_options(**run_opts):
     if isinstance(fn, Gradient):
       call_args = (fn.fn, *args)
       call_kwargs = {"argnum": fn.argnum}

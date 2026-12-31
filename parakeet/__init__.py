@@ -23,22 +23,15 @@ import math as _math
 import numpy as _np
 
 from . import (
+  alignment,
   arrow,
-  core_ops,
-  dsl,
+  atomistic,
   einops,
   errors,
-  frontend,
-  lib,
-  ndtypes,
   nn,
   numpy,
   optim,
-  pandas,
-  prims,
-  ssa,
-  syntax,
-  transforms,
+  sparse,
 )
 from ._version import __version__
 from .alignment import (
@@ -201,56 +194,7 @@ from .sequence_inputs import (
 from .sparse import AnnotatedMatrix, CompressedMatrix, from_anndata, from_scipy, normalize_rows
 from .spatial import BlockMask
 from .target import MatrixUnit
-from .torch import torch_op
-from .transforms.algebraic_graph import (
-  AlgebraicGraph,
-  BoundaryAction,
-  BoundaryProfile,
-  CallNode,
-  CondExpr,
-  CoordNode,
-  EqualReduction,
-  ExpandExpr,
-  Extent,
-  FrontierPort,
-  InputNode,
-  LoopExpr,
-  MapExpr,
-  Normalized,
-  OpaqueOp,
-  RecurrenceExpr,
-  ReduceExpr,
-  ScatterExpr,
-  SegmentedAxis,
-  Separable,
-  SharedInputs,
-  StreamedAxis,
-  classify_call_boundary,
-  compute_boundary_profile,
-)
-from .transforms.algebraic_properties import (
-  PRIMITIVE_AXIOMS,
-  AlgebraicSignature,
-  AxisRole,
-  CoupledGroupLaw,
-  ElementProof,
-  Exactness,
-  FoldAlgebraicSummary,
-  FunctionAlgebraicSummary,
-  OperatorAlgebraicProfile,
-  PrimarySummary,
-  PrimitiveAxiom,
-  PropertyProof,
-  RecordSummary,
-  SemiringLaw,
-  SharedIntermediate,
-  StabilityFacts,
-  StaticSummary,
-  StructuralInvariant,
-  TupleSummary,
-  inspect_algebraic_properties,
-)
-from .transforms.live_fields import LiveFieldsInfo, analyze_live_fields
+from .transforms.algebraic_properties import inspect_algebraic_properties
 from .transforms.memory_budget import FootprintReport, estimate_memory_footprint
 from .transforms.verify import (
   LoweringLevel,
@@ -338,23 +282,101 @@ norm = _np.linalg.norm
 erf, erfc = _math.erf, _math.erfc
 
 
+# Public user-facing submodules loaded lazily on attribute access (avoiding
+# startup cost for optional/large adapters until actually referenced).
+_LAZY_PUBLIC_SUBMODULES = frozenset({"compiler", "pandas", "scipy", "testing", "torch", "xarray"})
+
+# Internal compiler subpackages kept importable as `parakeet.<name>` for
+# backward compatibility, but intentionally omitted from `__all__` / `dir()`.
+_LAZY_INTERNAL_SUBMODULES = frozenset(
+  {"backends", "core_ops", "dsl", "frontend", "lib", "ndtypes", "prims", "runtime", "ssa", "syntax", "transforms"}
+)
+
+# Compiler-inspection / algebraic-graph types whose canonical public home is
+# `parakeet.compiler`, kept lazily accessible on `parakeet.<Name>` for compatibility.
+_LAZY_COMPILER_EXPORTS = frozenset(
+  {
+    "AlgebraicGraph",
+    "AlgebraicSignature",
+    "AxisRole",
+    "BoundaryAction",
+    "BoundaryProfile",
+    "CallNode",
+    "CondExpr",
+    "CoordNode",
+    "CoupledGroupLaw",
+    "ElementProof",
+    "EqualReduction",
+    "Exactness",
+    "ExpandExpr",
+    "Extent",
+    "FoldAlgebraicSummary",
+    "FrontierPort",
+    "FunctionAlgebraicSummary",
+    "InputNode",
+    "LiveFieldsInfo",
+    "LoopExpr",
+    "MapExpr",
+    "Normalized",
+    "OpaqueOp",
+    "OperatorAlgebraicProfile",
+    "PRIMITIVE_AXIOMS",
+    "PrimarySummary",
+    "PrimitiveAxiom",
+    "PropertyProof",
+    "RecordSummary",
+    "RecurrenceExpr",
+    "ReduceExpr",
+    "ScatterExpr",
+    "SegmentedAxis",
+    "SemiringLaw",
+    "Separable",
+    "SharedInputs",
+    "SharedIntermediate",
+    "StabilityFacts",
+    "StaticSummary",
+    "StreamedAxis",
+    "StructuralInvariant",
+    "TupleSummary",
+    "analyze_live_fields",
+    "classify_call_boundary",
+    "compute_boundary_profile",
+  }
+)
+
+
 def __getattr__(name: str):
   if name == "openmp_available":  # finding out needs the C compiler, so only on request
     from . import api
 
     return api.openmp_available
-  if name == "scipy":  # lazy submodule so `import parakeet` never pays scipy startup cost
+  if name == "torch_op":  # lazy so `import parakeet` never loads parakeet.torch / parakeet.scipy
+    from .torch import torch_op
+
+    globals()["torch_op"] = torch_op
+    return torch_op
+  if name in _LAZY_PUBLIC_SUBMODULES or name in _LAZY_INTERNAL_SUBMODULES:
     import importlib
 
-    mod = importlib.import_module(".scipy", __name__)
-    globals()["scipy"] = mod
+    mod = importlib.import_module(f".{name}", __name__)
+    globals()[name] = mod
     return mod
+  if name in _LAZY_COMPILER_EXPORTS:
+    import importlib
+
+    comp = importlib.import_module(".compiler", __name__)
+    val = getattr(comp, name)
+    globals()[name] = val
+    return val
   raise AttributeError(f"module 'parakeet' has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+  return sorted(set(__all__))
 
 
 def clear_cache(include_core: bool = False) -> int:
   """Remove compiled user modules from `PARAKEET_CACHE_DIR/user/` (and legacy flat files).
-
   Preserves `PARAKEET_CACHE_DIR/core/` (runtime libraries, precompiled
   headers, support objects, core GPU binaries, and Tier-1 `@core_op`
   binaries) unless `include_core=True`.
@@ -377,37 +399,50 @@ def inspect_cache_entry(path) -> dict:
 
 
 __all__ = [
-  "EventStream", "Intervals", "SequenceAlignment", "SequenceReads", "from_awkward", "from_sequence_alignment", "from_sequence_rows", "read_sequences",
-  "AtomTable", "MolGraph", "Neighbors", "from_atoms", "from_fingerprint", "from_graph", "from_molecules",
-  "AlignmentBatch", "AlignmentGeometry", "AnnotatedMatrix", "CigarGeometry", "CompressedMatrix", "LocusProjection", "array_tag", "char_tag", "cigar_geometry", "decode_bases", "float_tag", "from_alignment_arrow", "from_anndata", "from_packed_columns", "from_pysam", "from_scipy", "integer_tag", "iter_pysam", "normalize_rows", "project_loci", "soft_clip_bounds", "splice_junctions", "string_tag",
-  "from_dlpack",
-  "torch_op",
-  "AlgebraicGraph", "BoundaryAction", "BoundaryProfile", "CallNode", "CondExpr", "CoordNode", "EqualReduction",
-  "ExpandExpr", "Extent", "FrontierPort", "InputNode", "LiveFieldsInfo", "LoopExpr",
-  "MapExpr", "Normalized", "OpaqueOp", "RecurrenceExpr", "ReduceExpr", "ScatterExpr", "SegmentedAxis", "Separable",
-  "SharedInputs", "StreamedAxis", "analyze_live_fields", "classify_call_boundary", "compute_boundary_profile",
-  "PRIMITIVE_AXIOMS", "AlgebraicSignature", "AxisRole", "CoupledGroupLaw", "ElementProof", "Exactness",
-  "FoldAlgebraicSummary", "FunctionAlgebraicSummary", "OperatorAlgebraicProfile", "PrimarySummary",
-  "PrimitiveAxiom", "PropertyProof", "RecordSummary",
-  "SemiringLaw", "SharedIntermediate", "StabilityFacts", "StaticSummary", "StructuralInvariant", "TupleSummary",
-  "algebraic_signature", "inspect_algebraic_properties", "FootprintReport", "estimate_memory_footprint",
-    "Alphabet", "ArrowStreamSource", "BackendError", "BackendUnavailable", "BitPackedArray", "DictionaryRemapper", "PackedRows", "PackedValidityColumn", "StaticInt", "packed_hamming", "packed_tanimoto", "reverse_complement_words", "rolling_codes", "BlockMask", "CompileError", "DeviceArray", "EncodedArray", "SymbolArray", "TokenBatch", "rolling_symbol_ids", "from_biotite_sequence", "FallbackWarning",
-    "FrozenHashTable", "MaskedArray", "MatrixUnit", "ParakeetError", "RaggedArray", "RecordArray", "RewriteReport", "SortedIndex",
-    "Specialization", "StaticValueError", "Table", "TargetHullViolation", "TargetProfile",
-    "TypeInferenceError", "UnsupportedError", "Vocab", "__version__",
-    "allpairs", "arrow", "available_backends", "batched_wavefront", "bf16_to_f32", "block_sparse_attention",
-    "bswap", "check_target_hull", "checkpoint", "clear_cache", "clz", "config", "core_ops", "ctz", "custom_jvp", "custom_vjp", "each", "einops", "errors",
-    "f32_to_bf16", "filter", "filter_pairs", "filter_reduce", "fixed_list", "flatmap", "fold", "from_arrow", "from_arrow_stream", "hessian", "hvp", "ifilter_reduce",
-    "imap", "inspect_cache_entry", "ipa_attention", "ireduce", "iscan", "iscatter", "jacfwd", "jacrev", "jit", "jvp", "jvp_for", "lib",
-    "linear_transpose", "linearize", "map", "measure_compilation", "morton_order", "nn", "numpy", "optim",
-    "options", "outer_map", "pandas", "parfor", "parse_float32", "parse_float64", "parse_int64", "partition_by_size", "pmap1", "pmap2",
-    "pmap2_trim", "popcount", "prewarm_core", "ragged_matmul", "ragged_partition", "record", "reduce", "rotl", "rotr", "run", "scan", "scan_parquet", "scatter", "scatter_add", "scatter_reduce", "scipy", "seed",
-    "grouped_matmul", "segment_ids", "segmented_histogram2d", "segmented_map", "segmented_parfor", "segmented_reduce", "segmented_scan", "segmented_softmax", "nested_segmented_logsumexp", "segmented_log_softmax", "segmented_logsumexp",
-    "show_rewrite", "soft_align", "spatial_cutoff_sum", "split_bytes", "stop_gradient", "tanimoto_topk", "topk", "topk_fold",
-    "to_arrow", "to_arrow_stream", "tree_array_leaves", "tree_leaves", "tree_map", "tree_map_arrays",
-    "varlen_flash_attention", "LoweringLevel", "verify", "verify_level", "verify_target_hull", "vjp", "vjp_for", "wavefront",
-    "ndtypes", "openmp_available", "prims", "run_python_fn", "specialize", "target_profile",
-    "to_device", "to_host", "typed_repr",
-    "find_broken_transform", "frontend", "macro", "ssa", "syntax", "transforms", "grad", "value_and_grad",
-    "Bool", "Float32", "Float64", "Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64",
+  # Public user-facing submodules
+  "alignment", "arrow", "atomistic", "compiler", "einops", "errors", "nn", "numpy", "optim",
+  "pandas", "scipy", "sparse", "testing", "torch", "xarray",
+  # Core compilation, configuration & runtime
+  "__version__", "DeviceArray", "FootprintReport", "LoweringLevel", "MatrixUnit", "RewriteReport",
+  "Specialization", "TargetHullViolation", "TargetProfile",
+  "algebraic_signature", "available_backends", "check_target_hull", "clear_cache", "config",
+  "estimate_memory_footprint", "find_broken_transform", "from_dlpack", "inspect_algebraic_properties",
+  "inspect_cache_entry", "jit", "macro", "measure_compilation", "openmp_available", "options",
+  "prewarm_core", "record", "run", "run_python_fn", "seed", "show_rewrite", "specialize",
+  "target_profile", "to_device", "to_host", "typed_repr", "verify", "verify_level", "verify_target_hull",
+  # Automatic differentiation
+  "checkpoint", "custom_jvp", "custom_vjp", "grad", "hessian", "hvp", "jacfwd", "jacrev",
+  "jvp", "jvp_for", "linear_transpose", "linearize", "stop_gradient", "value_and_grad", "vjp", "vjp_for",
+  # Data-parallel operators & primitives
+  "allpairs", "batched_wavefront", "block_sparse_attention", "each", "filter", "filter_pairs",
+  "filter_reduce", "fixed_list", "flatmap", "fold", "grouped_matmul", "ifilter_reduce", "imap",
+  "ipa_attention", "ireduce", "iscan", "iscatter", "map", "morton_order", "nested_segmented_logsumexp",
+  "outer_map", "parfor", "partition_by_size", "pmap1", "pmap2", "pmap2_trim", "ragged_matmul",
+  "ragged_partition", "reduce", "scan", "scatter", "scatter_add", "scatter_reduce", "segment_ids",
+  "segmented_histogram2d", "segmented_log_softmax", "segmented_logsumexp", "segmented_map",
+  "segmented_parfor", "segmented_reduce", "segmented_scan", "segmented_softmax", "soft_align",
+  "spatial_cutoff_sum", "tanimoto_topk", "topk", "topk_fold", "varlen_flash_attention", "wavefront",
+  # Bitwise, sequence & parsing helpers
+  "bf16_to_f32", "bswap", "clz", "ctz", "f32_to_bf16", "packed_hamming", "packed_tanimoto",
+  "parse_float32", "parse_float64", "parse_int64", "popcount", "reverse_complement_words",
+  "rolling_codes", "rolling_symbol_ids", "rotl", "rotr", "split_bytes",
+  # Trees, containers & boundary adapters
+  "AlignmentBatch", "AlignmentGeometry", "Alphabet", "AnnotatedMatrix", "ArrowStreamSource",
+  "AtomTable", "BitPackedArray", "BlockMask", "CigarGeometry", "CompressedMatrix",
+  "DictionaryRemapper", "EncodedArray", "EventStream", "FrozenHashTable", "Intervals",
+  "LocusProjection", "MaskedArray", "MolGraph", "Neighbors", "PackedRows", "PackedValidityColumn",
+  "RaggedArray", "RecordArray", "SequenceAlignment", "SequenceReads", "SortedIndex", "SymbolArray",
+  "Table", "TokenBatch", "Vocab",
+  "array_tag", "char_tag", "cigar_geometry", "decode_bases", "float_tag", "from_alignment_arrow",
+  "from_anndata", "from_arrow", "from_arrow_stream", "from_atoms", "from_awkward",
+  "from_biotite_sequence", "from_fingerprint", "from_graph", "from_molecules", "from_packed_columns",
+  "from_pysam", "from_scipy", "from_sequence_alignment", "from_sequence_rows", "integer_tag",
+  "iter_pysam", "normalize_rows", "project_loci", "read_sequences", "scan_parquet",
+  "soft_clip_bounds", "splice_junctions", "string_tag", "to_arrow", "to_arrow_stream", "torch_op",
+  "tree_array_leaves", "tree_leaves", "tree_map", "tree_map_arrays",
+  # Scalar types & exceptions
+  "Bool", "Float32", "Float64", "Int8", "Int16", "Int32", "Int64", "StaticInt",
+  "UInt8", "UInt16", "UInt32", "UInt64",
+  "BackendError", "BackendUnavailable", "CompileError", "FallbackWarning", "ParakeetError",
+  "StaticValueError", "TypeInferenceError", "UnsupportedError",
 ]  # fmt: skip

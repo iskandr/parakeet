@@ -220,7 +220,7 @@ Parakeet provides lazy, schema-first disk-to-GPU streaming via
 [`par.from_arrow_stream(..., lazy=True)`](api.md#parakeet.arrow.from_arrow_stream)),
 while keeping [`from_arrow`](api.md#parakeet.arrow.from_arrow) eager for backward compatibility and
 `from_anndata` in-memory until backed `.h5ad` / Zarr adapters land.
-[`StreamedAxis`](api.md#parakeet.StreamedAxis) decomposes data-parallel queries
+[`StreamedAxis`](api.md#parakeet.compiler.StreamedAxis) decomposes data-parallel queries
 over unbounded chunk streams via Parakeet's inferred combiner witnesses (`analyze_combiner_ir` /
 `AlgebraicGraph`), pushes live columns and conservative row-group min/max
 predicates down to the reader, transfers packed 1-bit Arrow validity bitmaps

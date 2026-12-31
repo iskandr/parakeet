@@ -13,7 +13,6 @@ import numpy as np
 
 from ..api import jit
 from ..config import config, normalize_backend, options
-from ..testing import eq
 from ..transforms import pipeline
 
 # (name, settings switched on at this step), applied cumulatively
@@ -50,6 +49,8 @@ def find_broken_transform(fn, inputs, expected=None, print_transforms: bool = Tr
   Returns `None` if the compiled function is right with everything on, and
   `"frontend"` if it is already wrong with every optimization off."""
   fn = getattr(fn, "__parakeet_fn__", fn)
+  from ..testing import eq
+
   inputs = list(inputs)
   if expected is None:
     expected = fn(*[_copy(a) for a in inputs])

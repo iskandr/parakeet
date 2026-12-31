@@ -4,11 +4,11 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .arrow import MaskedArray
-from .lib.core import register
-from .ndtypes import WeakBool
-from .ragged import RaggedArray
-from .syntax import ir
+from ..arrow import MaskedArray
+from ..lib.core import register
+from ..ndtypes import WeakBool
+from ..ragged import RaggedArray
+from ..syntax import ir
 
 
 @dataclass(frozen=True)
@@ -59,7 +59,7 @@ def shared_labels(left, right):
 
 
 def from_index(index):
-  from .pandas import _import_pandas_column
+  from ..pandas import _import_pandas_column
 
   if type(index).__name__ == "RangeIndex" and index.start == 0 and index.step == 1 and index.name is None:
     return RangeAxis(len(index))
@@ -76,7 +76,7 @@ def from_index(index):
 def to_index(labels):
   import pandas as pd
 
-  from .pandas import _col_to_pandas_values
+  from ..pandas import _col_to_pandas_values
 
   if isinstance(labels, RangeAxis):
     return pd.RangeIndex(labels.size)

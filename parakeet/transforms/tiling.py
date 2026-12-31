@@ -4125,7 +4125,7 @@ def tiling(fn: ir.Function, options, ctx=None) -> None:
     invert_injective_scatters(fn, options, ctx=ctx)
     before = tuple(id(s) for s in ir.walk_stmts(fn.body)) if ctx is not None else ()
     facts = ctx.fork_index_facts() if ctx is not None else IndexFacts.from_function(fn)
-    from .. import config as _cfg
+    from ..config import config as _cfg
 
     allow_split = bool(_cfg.blas and _cfg.vendor_libs)
     fn.body[:] = tile_block(

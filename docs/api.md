@@ -1,12 +1,57 @@
 # API reference
 
-Complete public API exported on the top-level `parakeet` module, its runtime
-modules (`parakeet.runtime`, `parakeet.backends.vendor_libs`,
-`parakeet.backends.cuda_overlap`), and its library adapters.
+Complete public API exported on the top-level `parakeet` module, its
+user-facing submodules, its compiler-inspection namespace (`parakeet.compiler`),
+and its runtime modules (`parakeet.runtime`, `parakeet.backends.vendor_libs`,
+`parakeet.backends.cuda_overlap`).
 
 For conceptual guides and runnable examples, see [Operators](operators.md),
 [Autodiff](autodiff.md), [Execution Engine](execution-engine.md),
 [Library adapters](wrappers.md), and the [IR reference](ir-reference.md).
+
+## Package & import layout {#package-layout}
+
+Most programs only need `import parakeet as par`. Optional library and domain
+adapters activate lazily on attribute access or import so unused dependencies
+add zero startup cost.
+
+### Everyday user imports
+
+| Import | Purpose |
+|---|---|
+| `import parakeet as par` | `@par.jit`, autodiff (`grad`, `value_and_grad`, `jvp`, `vjp`, `hvp`), data-parallel operators (`map`, `reduce`, `fold`, `scan`, `filter`, `scatter_reduce`, `wavefront`, `parfor`), `config` / `options`, core containers (`RaggedArray`, `RecordArray`, `Table`, `MaskedArray`, `SortedIndex`, `FrozenHashTable`, `BlockMask`) |
+| `par.nn` | Compile-time neural-network modules (`Module`, `Linear`, `LayerNorm`, `RMSNorm`, `CausalSelfAttention`, `TransformerBlock`) and activations / losses |
+| `par.optim` | Compiled optimizers (`sgd_step`, `adam_init`, `adam_step`, `Adam`) |
+| `par.einops` | Zero-dependency `rearrange`, `repeat`, and `reduce` inside `@par.jit` and NumPy |
+| `par.numpy` | Explicit NumPy API namespace (identical to `import numpy as np` inside `@par.jit`) |
+| `par.errors` | Exception hierarchy (`ParakeetError`, `UnsupportedError`, `BackendUnavailable`, `CompileError`) |
+| `par.testing` | Differential test helpers comparing compiled backends against NumPy (`check`, `expect`, `eq`, `same`) |
+
+### Optional library & domain adapters (lazy)
+
+| Import | Purpose |
+|---|---|
+| `par.arrow` | Zero-dependency Apache Arrow C Data / PyCapsule adapter (`from_arrow`, `to_arrow`, `scan_parquet`, `Table`, `MaskedArray`) |
+| `par.pandas` | pandas `DataFrame` / `Series` interop (`from_pandas`, `to_pandas`, `update_inplace`) |
+| `par.scipy` | SciPy `special`, `linalg`, `spatial`, and `signal` operations inside `@par.jit` |
+| `par.torch` | PyTorch tensor / `nn.Module` interop and `torch_op` autograd bridge |
+| `par.xarray` | Labeled `DataArray` / `Dataset` interop (`from_xarray`) |
+| `par.alignment` | Columnar BAM/CRAM/Arrow alignments (`from_pysam`, `iter_pysam`, `AlignmentGeometry`), compiled BAM aux tag extractors (`integer_tag`, `float_tag`, `string_tag`, `array_tag`), and multi-locus CIGAR primitives (`cigar_geometry`, `project_loci`, `decode_bases`) |
+| `par.atomistic` | Atomic coordinates, molecular graphs, and periodic neighbor lists (ASE / Biotite / RDKit / PyG) |
+| `par.sparse` | CSR/CSC `CompressedMatrix` and `AnnotatedMatrix` adapters (SciPy sparse / AnnData) |
+
+### Compiler inspection & runtime
+
+| Import | Purpose |
+|---|---|
+| `par.compiler` | Specialization inspection (`typed_repr`, `show_rewrite`, `RewriteReport`), inferred algebraic laws (`AlgebraicSignature`, `AlgebraicGraph`, `OperatorAlgebraicProfile`, `PropertyProof`), memory footprints (`FootprintReport`), and progressive-lowering verifiers (`LoweringLevel`, `verify`, `verify_level`, `verify_target_hull`) |
+| `parakeet.runtime` | `ExecutionEngine`, VRAM chunking plans (`ExecutionPlan`, `ExecutionMode`, `PressureStep`) |
+| `parakeet.backends.*` | Low-level runtime hooks (`VendorLibRegistry`, `TwoStreamChunkPipeline`) |
+
+Internal compiler packages (`parakeet.frontend`, `parakeet.syntax`,
+`parakeet.ssa`, `parakeet.transforms`, `parakeet.backends`, `parakeet.lib`,
+`parakeet.core_ops`) are omitted from `par.__all__` and documented in the
+[Compiler pipeline & package layout](internals.md#package-layout) guide.
 
 ---
 
@@ -316,48 +361,50 @@ Lazy module-level boolean attribute (`bool`) that probes the local C toolchain o
 
 ---
 
-## Data-parallel inspection & rewrites {#algebraic-inspection-rewrites}
+## Data-parallel inspection & rewrites (`parakeet.compiler`) {#algebraic-inspection-rewrites}
 
 Algebraic properties, post-specialization algebraic type signatures, and peak memory footprints
 are inferred per specialization on [`Specialization.algebra`](#parakeet.Specialization.algebra),
 [`Specialization.algebraic_signature`](#parakeet.Specialization.algebraic_signature), and
-[`Specialization.footprint`](#parakeet.Specialization.footprint). See the
+[`Specialization.footprint`](#parakeet.Specialization.footprint). Compiler-inspection and
+algebraic-graph types are grouped under `parakeet.compiler` (and remain lazily accessible
+on top-level `parakeet` for compatibility). See the
 [IR reference](ir-reference.md) for every `AlgebraicGraph`, `Index*`, and `parakeet.ssa.ir`
 node class.
 
 ::: parakeet.algebraic_signature
 
-::: parakeet.AlgebraicSignature
+::: parakeet.compiler.AlgebraicSignature
 
-::: parakeet.OperatorAlgebraicProfile
+::: parakeet.compiler.OperatorAlgebraicProfile
 
-::: parakeet.PropertyProof
+::: parakeet.compiler.PropertyProof
 
-::: parakeet.ElementProof
+::: parakeet.compiler.ElementProof
 
 ::: parakeet.inspect_algebraic_properties
 
-::: parakeet.AlgebraicGraph
+::: parakeet.compiler.AlgebraicGraph
 
-::: parakeet.StreamedAxis
+::: parakeet.compiler.StreamedAxis
 
-::: parakeet.CallNode
+::: parakeet.compiler.CallNode
 
-::: parakeet.FrontierPort
+::: parakeet.compiler.FrontierPort
 
-::: parakeet.BoundaryProfile
+::: parakeet.compiler.BoundaryProfile
 
-::: parakeet.BoundaryAction
+::: parakeet.compiler.BoundaryAction
 
-::: parakeet.compute_boundary_profile
+::: parakeet.compiler.compute_boundary_profile
 
-::: parakeet.classify_call_boundary
+::: parakeet.compiler.classify_call_boundary
 
-::: parakeet.LiveFieldsInfo
+::: parakeet.compiler.LiveFieldsInfo
 
-::: parakeet.analyze_live_fields
+::: parakeet.compiler.analyze_live_fields
 
-::: parakeet.FunctionAlgebraicSummary
+::: parakeet.compiler.FunctionAlgebraicSummary
 
 ::: parakeet.show_rewrite
 
@@ -486,7 +533,7 @@ the offending row. [Input conversion](https://github.com/iskandr/parakeet/blob/v
 See [Library adapters](wrappers.md) and [PyTorch & autograd](pytorch.md) for
 full adapter tables and version compatibility details.
 
-::: parakeet.torch_op
+::: parakeet.torch.torch_op
 
 ::: parakeet.arrow
     options:

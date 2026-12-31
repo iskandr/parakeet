@@ -3455,6 +3455,53 @@ def audit_bounds_and_algebra_soundness() -> list[str]:
   return errors
 
 
+def audit_markdown_docstrings(root_dir: Path | None = None) -> list[str]:
+  """Verify all docstrings under `parakeet/` use Markdown rather than rST/Sphinx markup."""
+  import re
+
+  pkg_root = (Path(root_dir) if root_dir is not None else Path(__file__).resolve().parents[1]).resolve()
+  if pkg_root.name != "parakeet" and (pkg_root / "parakeet").is_dir():
+    pkg_root = pkg_root / "parakeet"
+
+  role_re = re.compile(r":(?:py:|c:)?(?:mod|class|func|meth|attr|data|exc|obj|const|math):`[^`\n]+`")
+  dbt_re = re.compile(r"(?<!`)``[^`\n]+``(?!`)")
+  directive_re = re.compile(r"(?m)^\s*\.\.\s+code-block::")
+  fence_re = re.compile(r"```[\s\S]*?```")
+
+  errors: list[str] = []
+  for py in sorted(pkg_root.rglob("*.py")):
+    src = py.read_text(encoding="utf-8")
+    if "``" not in src and ":`" not in src and "code-block::" not in src:
+      continue
+    tree = ast.parse(src, filename=str(py))
+    for node in ast.walk(tree):
+      body = getattr(node, "body", None)
+      if not isinstance(body, list):
+        continue
+      for idx, stmt in enumerate(body):
+        if (
+          isinstance(stmt, ast.Expr)
+          and isinstance(stmt.value, ast.Constant)
+          and isinstance(stmt.value.value, str)
+          and (
+            (idx == 0 and isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)))
+            or (idx > 0 and isinstance(body[idx - 1], (ast.Assign, ast.AnnAssign)))
+          )
+        ):
+          doc = fence_re.sub("", stmt.value.value)
+          for label, pat in (
+            ("Sphinx role", role_re),
+            ("rST double-backticks", dbt_re),
+            ("rST directive", directive_re),
+          ):
+            m = pat.search(doc)
+            if m:
+              rel = py.relative_to(pkg_root.parent) if pkg_root.parent in py.parents else py
+              errors.append(f"non-Markdown docstring in {rel}:{stmt.lineno} ({label}): {m.group(0)!r}")
+              break
+  return errors
+
+
 def audit_compiler_invariants(root_dir: Path | None = None) -> list[str]:
   """Run all zero-runtime-cost static compiler invariant audits and return any violations."""
   from ..backends.gpu_static_audit import audit_gpu_backends
@@ -3474,6 +3521,7 @@ def audit_compiler_invariants(root_dir: Path | None = None) -> list[str]:
     *audit_delayed_roots_and_cost(root_dir, _ast_cache=ast_cache),
     *audit_id_memo_pinning(root_dir, _ast_cache=ast_cache),
     *audit_bounds_and_algebra_soundness(),
+    *audit_markdown_docstrings(root_dir),
     *audit_gpu_backends(root_dir),
   ]
 
@@ -3500,6 +3548,7 @@ __all__ = [
   "audit_id_memo_pinning",
   "audit_ir_attribute_accesses",
   "audit_ir_visitor_completeness",
+  "audit_markdown_docstrings",
   "audit_pass_contract_coverage",
   "audit_prim_op_coverage",
   "audit_rtcall_runtime_symbols",
