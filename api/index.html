@@ -27,7 +27,7 @@
     
     
       
-        <title>API - Parakeet v2.4.0</title>
+        <title>API - Parakeet v2.5.0</title>
       
     
     
@@ -98,7 +98,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v2.4.0" class="md-header__button md-logo" aria-label="Parakeet v2.4.0" data-md-component="logo">
+    <a href=".." title="Parakeet v2.5.0" class="md-header__button md-logo" aria-label="Parakeet v2.5.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -112,7 +112,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v2.4.0
+            Parakeet v2.5.0
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -406,13 +406,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v2.4.0" class="md-nav__button md-logo" aria-label="Parakeet v2.4.0" data-md-component="logo">
+    <a href=".." title="Parakeet v2.5.0" class="md-nav__button md-logo" aria-label="Parakeet v2.5.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v2.4.0
+    Parakeet v2.5.0
   </label>
   
     <div class="md-nav__source">
@@ -1433,7 +1433,35 @@
   <span class="md-ellipsis">
     
   
-    Current
+    Highlights
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../benchmark-results/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Full results
   
 
     
@@ -12490,7 +12518,7 @@ and includes the time spent waiting for the compiler's parallel workers.</p>
 
     </div>
 
-</div><p>Use this <a href="https://github.com/iskandr/parakeet/blob/v2.4.0/parakeet/compilation.py#L112">context manager</a>
+</div><p>Use this <a href="https://github.com/iskandr/parakeet/blob/v2.5.0/parakeet/compilation.py#L112">context manager</a>
 to measure how much compilation a call triggers. For a compiled function
 <code>f</code>, the first block can include specialization and device preparation.
 Calling it again with the same input types usually reuses both.</p>
@@ -12753,13 +12781,13 @@ Use <code>combined_compile_ms</code> for the total across the lifetime of that s
 For a single call or a group of calls, use
 <a href="#parakeet.measure_compilation"><code>par.measure_compilation</code></a>.</p>
 <p>Two functions with different specializations can still share some build
-work. With GCC or Clang, the CPU backend can <a href="https://github.com/iskandr/parakeet/blob/v2.4.0/parakeet/backends/toolchain.py#L706">reuse compiled <code>-O3</code> runtime support</a>
+work. With GCC or Clang, the CPU backend can <a href="https://github.com/iskandr/parakeet/blob/v2.5.0/parakeet/backends/toolchain.py#L706">reuse compiled <code>-O3</code> runtime support</a>
 (slab allocator, runtime allocation/release helpers, parallel radix <code>argsort</code>, finite checks, and incremental dense/micro
 GEMM/GEMV and outlined Jacobi SVD/eigh support compiled on demand) alongside a single unified, header-trimmed precompiled
 header while keeping each module's buffers, locks and counters separate.
 Multi-worker CPU specializations also split (when non-trivial or reusing cached workers, including loop-free dispatch entries
 <code>&gt;= 8 KiB</code>) into a cold orchestration unit plus
-<a href="https://github.com/iskandr/parakeet/blob/v2.4.0/parakeet/backends/toolchain.py#L863">alpha-canonical per-worker <code>.o</code> objects</a>
+<a href="https://github.com/iskandr/parakeet/blob/v2.5.0/parakeet/backends/toolchain.py#L863">alpha-canonical per-worker <code>.o</code> objects</a>
 compiled in parallel at full <code>-O3 -march=native</code> (batching large sets of small cache-missed workers) and reused across shapes and
 model depths that share the same compiler, flags and runtime code.
 Each call still reads its own thread settings. To measure a cold build, start a new process with an empty <code>PARAKEET_CACHE_DIR</code> before
@@ -12768,7 +12796,7 @@ importing Parakeet.</p>
 multi-array expressions on the first elaboration pass without restarts. If a
 loop still indexes several arrays formed by earlier expressions, the compiler
 can discover them together before it restarts elaboration.
-<a href="https://github.com/iskandr/parakeet/blob/v2.4.0/parakeet/frontend/arrays.py#L310">This optimization</a>
+<a href="https://github.com/iskandr/parakeet/blob/v2.5.0/parakeet/frontend/arrays.py#L310">This optimization</a>
 preserves the values the arrays held when they were created, including
 when the loop mutates an input.</p>
 <hr />
@@ -16922,7 +16950,7 @@ executing <code>fn</code> or mutating global compiler state.</p>
 <h3 id="parakeet.packed_hamming" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">packed_hamming</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/packed.py#L108" title="View source on GitHub: parakeet/packed.py#L108" target="_blank" rel="noopener">source</a> <a href="#parakeet.packed_hamming" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/packed.py#L177" title="View source on GitHub: parakeet/packed.py#L177" target="_blank" rel="noopener">source</a> <a href="#parakeet.packed_hamming" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -16940,7 +16968,7 @@ executing <code>fn</code> or mutating global compiler state.</p>
 <h3 id="parakeet.packed_tanimoto" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">packed_tanimoto</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/packed.py#L182" title="View source on GitHub: parakeet/packed.py#L182" target="_blank" rel="noopener">source</a> <a href="#parakeet.packed_tanimoto" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/packed.py#L251" title="View source on GitHub: parakeet/packed.py#L251" target="_blank" rel="noopener">source</a> <a href="#parakeet.packed_tanimoto" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -16958,7 +16986,7 @@ executing <code>fn</code> or mutating global compiler state.</p>
 <h3 id="parakeet.reverse_complement_words" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">reverse_complement_words</span><span class="p">(</span><span class="n">view</span><span class="p">,</span> <span class="n">xor_mask</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/packed.py#L223" title="View source on GitHub: parakeet/packed.py#L223" target="_blank" rel="noopener">source</a> <a href="#parakeet.reverse_complement_words" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/packed.py#L292" title="View source on GitHub: parakeet/packed.py#L292" target="_blank" rel="noopener">source</a> <a href="#parakeet.reverse_complement_words" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -16977,7 +17005,7 @@ executing <code>fn</code> or mutating global compiler state.</p>
 <h3 id="parakeet.rolling_codes" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">parakeet</span><span class="o">.</span><span class="n">rolling_codes</span><span class="p">(</span><span class="n">view</span><span class="p">,</span> <span class="n">k</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/packed.py#L134" title="View source on GitHub: parakeet/packed.py#L134" target="_blank" rel="noopener">source</a> <a href="#parakeet.rolling_codes" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/packed.py#L203" title="View source on GitHub: parakeet/packed.py#L203" target="_blank" rel="noopener">source</a> <a href="#parakeet.rolling_codes" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">
@@ -18580,7 +18608,7 @@ sharing a leading domain shape <code>shape</code>.</p>
 offsets. For example, <code>["AC", "", "T"]</code> yields the bytes <code>b"ACT"</code> and
 offsets <code>[0, 2, 2, 3]</code>. Lists that mix strings and bytes retain the
 original byte values. A non-ASCII string reports the position inside
-the offending row. <a href="https://github.com/iskandr/parakeet/blob/v2.4.0/parakeet/frontend/signature.py#L695">Input conversion</a>.</p>
+the offending row. <a href="https://github.com/iskandr/parakeet/blob/v2.5.0/parakeet/frontend/signature.py#L695">Input conversion</a>.</p>
 
 
 <div class="doc doc-object doc-class">
@@ -18737,7 +18765,7 @@ partway through a word. Padding before and after the view is never a logical ite
 <h4 id="parakeet.BitPackedArray.window" class="doc doc-heading">
             <code class="highlight language-python"><span class="n">window</span><span class="p">(</span><span class="n">start</span><span class="p">,</span> <span class="n">stop</span><span class="p">)</span></code>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/packed.py#L92" title="View source on GitHub: parakeet/packed.py#L92" target="_blank" rel="noopener">source</a> <a href="#parakeet.BitPackedArray.window" class="headerlink" title="Permanent link">&para;</a></h4>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/packed.py#L161" title="View source on GitHub: parakeet/packed.py#L161" target="_blank" rel="noopener">source</a> <a href="#parakeet.BitPackedArray.window" class="headerlink" title="Permanent link">&para;</a></h4>
 
 
     <div class="doc doc-contents ">
@@ -19630,7 +19658,7 @@ Law 2 <code>dK</code>/<code>dV</code> backward passes.</p>
       <small class="doc doc-label doc-label-dataclass"><code>dataclass</code></small>
   </span>
 
- <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/packed.py#L150" title="View source on GitHub: parakeet/packed.py#L150" target="_blank" rel="noopener">source</a> <a href="#parakeet.PackedRows" class="headerlink" title="Permanent link">&para;</a></h3>
+ <a class="doc-source-link" href="https://github.com/iskandr/parakeet/blob/master/parakeet/packed.py#L219" title="View source on GitHub: parakeet/packed.py#L219" target="_blank" rel="noopener">source</a> <a href="#parakeet.PackedRows" class="headerlink" title="Permanent link">&para;</a></h3>
 
 
     <div class="doc doc-contents first">

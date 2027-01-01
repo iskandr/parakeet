@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v2.4.0</title>
+        <title>Changelog - Parakeet v2.5.0</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v2.4.0" class="md-header__button md-logo" aria-label="Parakeet v2.4.0" data-md-component="logo">
+    <a href=".." title="Parakeet v2.5.0" class="md-header__button md-logo" aria-label="Parakeet v2.5.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v2.4.0
+            Parakeet v2.5.0
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v2.4.0" class="md-nav__button md-logo" aria-label="Parakeet v2.4.0" data-md-component="logo">
+    <a href=".." title="Parakeet v2.5.0" class="md-nav__button md-logo" aria-label="Parakeet v2.5.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v2.4.0
+    Parakeet v2.5.0
   </label>
   
     <div class="md-nav__source">
@@ -1431,7 +1431,35 @@
   <span class="md-ellipsis">
     
   
-    Current
+    Highlights
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../benchmark-results/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Full results
   
 
     
@@ -1686,6 +1714,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#250" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.5.0
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#240" class="md-nav__link">
@@ -4102,6 +4141,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#250" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.5.0
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#240" class="md-nav__link">
@@ -6546,6 +6596,19 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="250">2.5.0<a class="headerlink" href="#250" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>General <code>BitPackedArray</code> indexing, arbitrary-rank &amp; arbitrary-ufunc <code>np.&lt;ufunc&gt;.at</code>, variable-length <code>np.repeat</code>, and nested-reduce VJP soundness fix (<code>parakeet/packed.py</code>, <code>parakeet/lib/numpy_lib.py</code>, <code>parakeet/frontend/elab.py</code>, <code>parakeet/ssa/autodiff.py</code>, <code>tests/test_packed_and_nd_ufunc_at.py</code>):</strong></li>
+<li>Generalized <a href="https://rubinsteyn.com/parakeet/api/#parakeet.BitPackedArray"><code>BitPackedArray.__getitem__</code></a> to support N-D integer array indexing, boolean masks, and slices (including negative steps) in both plain Python and <code>@par.jit</code>, lifting <code>view[indices]</code> directly to parallel <code>IndexMap</code> on CPU and CUDA.</li>
+<li>Generalized <a href="https://rubinsteyn.com/parakeet/api/"><code>np.&lt;ufunc&gt;.at</code></a> to arbitrary-rank concrete destination arrays (<code>&gt;= 1</code>), tuple indices (including full <code>:</code> slices), NumPy broadcasting, view-safe <code>dest_size</code>, N-D reverse- and forward-mode AD, and arbitrary binary ufuncs analyzed via <code>analyze_combiner_ir</code> (supporting <code>np.logaddexp.at</code>, <code>np.subtract.at</code>, <code>np.bitwise_*.at</code>, and <code>np.logical_*.at</code> without a fixed operator allowlist).</li>
+<li>Generalized <code>np.repeat(a, repeats, axis=None)</code> to support 1-D integer array <code>repeats</code> via <code>IndexExpand</code> for both 1-D and N-D arrays along any axis (CPU, CUDA, and AD).</li>
+<li>Fixed a silent reverse-mode AD bug in <code>parakeet/ssa/autodiff.py</code> (<code>_vjp_map</code>) where sequential nested <code>ssa.Reduce</code> operations inside an outer <code>ssa.Map</code> (such as <code>m = np.max(col); m + np.log(np.sum(np.exp(col - m)))</code> inside a comprehension) omitted cotangents flowing from later reductions back into earlier materialized reductions (<a href="https://github.com/iskandr/parakeet/issues/903">#903</a>).</li>
+<li><strong>Idiomatic Python / NumPy / <code>@dataclass</code> / comprehension benchmark arms (<code>benchmarks/{atomistic_inputs,ragged_inputs,segmented_normalization,packed_sequences,wavefront_stencils,pandas_suite,bio_head_to_head,diverse_suite,columnar_inputs}.py</code>, <code>examples/{bio_gallery,diverse_algorithms}.py</code>):</strong> added symmetric CPU and CUDA idiomatic Python arms across 9 suites alongside existing helper/<code>par.*</code> variants, verifying that plain NumPy (<code>np.add.at</code>, <code>np.maximum.at</code>, <code>np.bitwise_count</code>, <code>np.repeat</code>), standard library <code>@dataclass</code>, plain <code>view[indices]</code>, list comprehensions, and plain 3-D nested <code>for</code> loops (auto-lifted to blocked <code>IndexWavefront</code> + <code>par.jvp</code>) compile natively and match or beat specialized helpers (<a href="https://github.com/iskandr/parakeet/issues/903">#903</a>).</li>
+<li>Matched release benchmarks (<code>v2.4.0 → v2.5.0</code>, measured commit <code>60f4a26bc20b</code>; strict audit <strong><code>0</code> failures, <code>0</code> row failures, <code>0</code> cross-backend parity gaps</strong> across all 22 suites in both default and <code>PARAKEET_BLAS=0</code>):</li>
+<li><strong>NVIDIA A100 (<code>a2-highgpu-1g</code>, <code>us-central1-a</code>, Flex-start):</strong> across 148 matched Parakeet arms, warm geomean was <code>1.0081×</code> (median <code>+0.47%</code>, identical to External <code>1.0101×</code>, median <code>+0.47%</code>), matched compile <code>67.73 → 69.24 s</code> (<code>+2.23%</code>), matched first-call <code>173.48 → 176.40 s</code> (<code>+1.68%</code>), and total suite first-call (including 18 new idiomatic arms) <code>185.47 s</code> default / <code>158.97 s</code> <code>PARAKEET_BLAS=0</code>. Headline A100 idiomatic parity: <code>bio.bam_pileup_2m</code> plain 4-line <code>np.add.at</code> <strong><code>0.726 ms</code></strong> (<code>1.62×</code> faster than <code>single_pass_pileup</code> <code>1.174 ms</code>), <code>atomistic_inputs.angular</code> plain <code>np.add.at</code> + <code>value_and_grad</code> <strong><code>0.482 ms</code></strong> (exact tie with helper <code>0.482 ms</code>), <code>packed_sequences.gather2</code> plain <code>view[indices]</code> <strong><code>0.356 ms</code></strong> (exact tie with <code>par.imap</code> <code>0.356 ms</code>), <code>ragged_inputs.histories</code> comprehension <strong><code>0.524 ms</code></strong> (vs. <code>par.imap</code> <code>0.547 ms</code>), <code>pandas.record_portfolio</code> stdlib <code>@dataclass</code> <strong><code>0.477 ms</code></strong> (vs. <code>@par.record</code> <code>0.480 ms</code>), <code>diverse.dtw</code> comprehension <strong><code>0.624 ms</code></strong> (vs. <code>par.parfor</code> <code>0.648 ms</code>), <code>diverse.viterbi</code> comprehension <strong><code>4.034 ms</code></strong> (vs. <code>4.013 ms</code>), and <code>wavefront_stencils</code> plain 3-D nested loop <strong><code>3.709 / 6.427 ms</code></strong> (vs. <code>par.wavefront</code> <code>3.369 / 6.033 ms</code>).</li>
+<li><strong>32-core Ice Lake CPU (<code>n2-standard-64 --threads-per-core=1</code>, <code>us-east1-b</code>, standard):</strong> across 141 matched Parakeet arms, warm median was <code>+3.20%</code> vs. External <code>+2.72%</code> (geomean <code>1.0611×</code> vs. External <code>1.0241×</code>), matched compile <code>18.64 → 19.01 s</code> (<code>+2.02%</code>), matched first-call <code>76.60 → 77.83 s</code> (<code>+1.60%</code>), and total suite first-call (including new idiomatic arms) <code>81.80 s</code> default / <code>83.00 s</code> <code>PARAKEET_BLAS=0</code>. Headline CPU32 idiomatic wins: <code>atomistic_inputs.messages</code> plain <code>np.add.at</code> <strong><code>2.006 ms</code></strong> (<code>2.47×</code> faster than <code>message_sum</code> <code>4.964 ms</code>), <code>columnar_inputs.coverage</code> plain NumPy (<code>np.repeat</code> + <code>np.add.at</code>) <strong><code>2.832 ms</code></strong> (<code>1.88×</code> faster than <code>alignment.coverage</code> <code>5.333 ms</code>), <code>atomistic_inputs.resident</code> plain <code>np.bitwise_count</code> <strong><code>0.043 ms</code></strong> (vs. <code>0.121 ms</code>), <code>packed_sequences.gather2</code> plain <code>view[indices]</code> <strong><code>2.356 ms</code></strong> (vs. <code>2.436 ms</code>), <code>ragged_inputs</code> per-group loop <strong><code>5.594 ms</code></strong> / histories comprehension <strong><code>2.521 ms</code></strong>, and <code>pandas.record_portfolio</code> stdlib <code>@dataclass</code> <strong><code>4.472 ms</code></strong> (vs. <code>4.487 ms</code>).</li>
+<li><strong>Estimated GCP benchmark cost (not a measured billing export; pricing source: GCP Compute Engine list rates in <code>tools/gcp_release_bench.py</code>, <code>n2-standard-64</code> standard <code>$3.10784/hr</code> in <code>us-east1-b</code> + <code>100 GiB</code> balanced PD, <code>a2-highgpu-1g</code> Flex-start <code>$2.40/hr</code> in <code>us-central1-a</code> + <code>200 GiB</code> balanced PD <code>$0.10/GiB-mo</code>):</strong> CPU32 3-shard run (<code>60f4a26b</code>, <code>2,571.41</code> VM-s total) <strong><code>$2.2297</code></strong> (<code>$1.5114</code> default + <code>$0.7182</code> <code>BLAS=0</code> incl. <code>$0.0098</code> disk + shared provisioning/teardown) + A100 run (<code>60f4a26b</code>, <code>5,469.0</code> VM-s total including <code>~47.5 min</code> idle wait after completion while awaiting <code>gcloud auth login</code> reauthentication prior to <code>scp</code>/deletion) <strong><code>$3.6876</code></strong> (<code>$0.7451</code> <code>verify_pytest</code> + <code>$1.7325</code> default + <code>$1.2099</code> <code>BLAS=0</code> incl. <code>$0.0416</code> disk + shared provisioning/idle/teardown; 0 retries) = <strong><code>$5.92</code></strong> estimated combined total. Verified <code>0</code> temporary <code>parakeet-bench-*</code> VMs and <code>0</code> temporary disks remaining via <code>gcloud</code>.</li>
+</ul>
 <h2 id="240">2.4.0<a class="headerlink" href="#240" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Compute-dominated <code>--scale suite</code> benchmark sizing (<code>benchmarks/{atomistic_inputs,torch_interop,labeled_arrays,ragged_inputs,index_networks,bio_inputs,bio_head_to_head,pandas_suite,columnar_inputs,dictionary_columns,diverse_suite,graph_sequence_gpu}.py</code>, <code>docs/release-benchmarks.md</code>):</strong> scaled up sub-millisecond <code>--scale suite</code> benchmark inputs across 10 suites so release workloads run in a compute-dominated regime on both 32-core Ice Lake CPU and NVIDIA A100 while preserving matched cross-device shapes and fast <code>--scale default</code> runs (<a href="https://github.com/iskandr/parakeet/issues/902">#902</a>):</li>
