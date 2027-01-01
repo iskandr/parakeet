@@ -264,3 +264,54 @@ def test_estimate_peak_footprint_accounts_for_outlined_subfunctions():
   assert rep_outlined.peak_temp_bytes > 0
   # Outlined peak temp bytes should be in the same ballpark as inlined (not near-zero)
   assert rep_outlined.peak_temp_bytes >= rep_inlined.peak_temp_bytes * 0.25
+
+
+@pytest.mark.parametrize("backend", ["c", "multicore"])
+def test_chunked_map_structures_match_direct(backend):
+  from collections import namedtuple
+  from dataclasses import dataclass
+
+  Pair = namedtuple("Pair", "a b")
+
+  @dataclass(frozen=True)
+  class Record:
+    a: np.ndarray
+    b: np.ndarray
+
+  @par.jit
+  def mapping(x):
+    return {"z": x + 1, "a": x + 2}
+
+  @par.jit
+  def nested(x):
+    return x + 1, (x + 2, x + 3)
+
+  @par.jit
+  def named(x):
+    return Pair(x + 1, x + 2)
+
+  @par.jit
+  def record(x):
+    return Record(x + 1, x + 2)
+
+  def compare(got, want):
+    assert type(got) is type(want)
+    if isinstance(want, dict):
+      assert list(got) == list(want)
+      for k in want:
+        compare(got[k], want[k])
+    elif isinstance(want, tuple):
+      for a, b in zip(got, want, strict=True):
+        compare(a, b)
+    elif isinstance(want, Record):
+      compare(got.a, want.a)
+      compare(got.b, want.b)
+    else:
+      np.testing.assert_array_equal(got, want, strict=True)
+
+  x = np.arange(131, dtype=np.int64)
+  for f in (mapping, nested, named, record):
+    with par.options(backend=backend, disk_cache=False, vram_budget_bytes=0):
+      expected = f(x)
+    with par.options(backend=backend, disk_cache=False, vram_budget_bytes=512):
+      compare(f(x), expected)
