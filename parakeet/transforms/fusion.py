@@ -2847,16 +2847,12 @@ def _fuse_keyed_updates(a: IndexScatter, b: IndexScatter, facts: IndexFacts, all
     return False
   if not facts.same_shape(a.shape, b.shape) or not facts.same_expr(a.dest_size, b.dest_size):
     return False
-  ra, wa = buffer_accesses([a])
-  rb, wb = buffer_accesses([b])
+  ra, wa = buffer_accesses([a], implicit_scatter_reads=False)
+  rb, wb = buffer_accesses([b], implicit_scatter_reads=False)
   local = allocs.local_allocs if isinstance(allocs, BufferInfo) else allocs
   if not (wa | wb) <= local:
     return False
-  # Reads in a/b must not alias buffers written by the other (ignoring the
-  # implicit read-modify-write of a scatter's own destination buffers).
-  ra_pure = ra - wa
-  rb_pure = rb - wb
-  if buffers_may_alias(wa, rb_pure, allocs) or buffers_may_alias(wb, ra_pure, allocs):
+  if buffers_may_alias(wa, rb, allocs) or buffers_may_alias(wb, ra, allocs):
     return False
   shared_dst = wa & wb
   if shared_dst:
@@ -2904,6 +2900,8 @@ def _fuse_keyed_updates(a: IndexScatter, b: IndexScatter, facts: IndexFacts, all
     isinstance(t, ir.Check) for t in (*a.body[common:], *b.body[common:])
   ):
     return False
+  # Bind suffix locals before translating the target or any update overrides.
+  suffix = cl.block(b.body[common:])
   b_target_c = cl.expr(b.target)
   same_target = _same_expr(a.target, b_target_c)
   # Only merge scatters with different targets when they actually share a
@@ -2916,11 +2914,11 @@ def _fuse_keyed_updates(a: IndexScatter, b: IndexScatter, facts: IndexFacts, all
   # unless all updates in a and b are simple single-channel updates.
   if not same_target and any(u.op == "fold_carry" or (u.fold is not None and u.fold.carries) for u in b.updates):
     return False
-  a.body.extend(cl.block(b.body[common:]))
+  updates = []
   for u in b.updates:
     ut_c = b_target_c if u.target is None else cl.expr(u.target)
     u_tgt = None if _same_expr(a.target, ut_c) else ut_c
-    a.updates.append(
+    updates.append(
       ir.ScatterUpdate(
         u.buf,
         cl.expr(u.value),
@@ -2931,6 +2929,8 @@ def _fuse_keyed_updates(a: IndexScatter, b: IndexScatter, facts: IndexFacts, all
         u_tgt,
       )
     )
+  a.body.extend(suffix)
+  a.updates.extend(updates)
   return True
 
 

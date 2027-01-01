@@ -1430,8 +1430,12 @@ def is_pure_expr(e: Expr) -> bool:
   return True
 
 
-def buffer_accesses(stmts: list) -> tuple[set[int], set[int]]:
-  """Return `(reads, writes)` buffer uids touched anywhere in `stmts`."""
+def buffer_accesses(stmts: list, *, implicit_scatter_reads: bool = True) -> tuple[set[int], set[int]]:
+  """Return the buffers read and written, including accumulator reads by default.
+
+  Sibling fusion checks the implicit accumulator separately from explicit
+  loads, even if both refer to the same destination.
+  """
   reads: set[int] = set()
   writes: set[int] = set()
   load_t = Load
@@ -1511,8 +1515,15 @@ def buffer_accesses(stmts: list) -> tuple[set[int], set[int]]:
     elif st is scatter_t:
       for u in s.updates:  # type: ignore[union-attr]
         add_w(u.buf.uid)
-        if u.op != "assign":
+        if implicit_scatter_reads and u.op != "assign":
           add_r(u.buf.uid)
+        if u.fold is not None:
+          # walk_stmts visits the combiner statements but not their yields.
+          for field in (u.fold, *u.fold.carries):
+            _scan_expr_all(field.value)
+            _scan_expr_all(field.combined)
+            if field.init is not None:
+              _scan_expr_all(field.init)
         _scan_expr_all(u.value)
         if u.target is not None:
           _scan_expr_all(u.target)

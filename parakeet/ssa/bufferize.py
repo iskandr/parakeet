@@ -1502,9 +1502,66 @@ class _Bufferizer:
           elif isinstance(lst, ir.IndexScatter):
             if any(_may_alias_buf(u.buf.uid) for u in lst.updates):
               return True
-          elif isinstance(lst, (ir.RtCall, ir.CallSub)):
+          elif isinstance(lst, ir.IndexTile) and lst.monoidal_tile is not None:
+            if any(_may_alias_buf(v.uid) for v in lst.monoidal_tile.out_bufs.values()):
+              return True
+          elif isinstance(lst, ir.Assign) and isinstance(lst.var.type, BufType):
+            # A buffer assignment can introduce another name for a later write.
+            return True
+          elif isinstance(lst, ir.CallSub) or any(
+            isinstance(e, ir.RtCall) and not e.pure for expr in ir.stmt_exprs(lst) for e in ir.walk_expr(expr)
+          ):
             return True
     return False
+
+  def _export_tensor(
+    self, export: ssa.BridgeToBuf, tail: list[ssa.Stmt] | None, scope: ir.Scope, out: list[ir.Stmt]
+  ) -> None:
+    """Choose between an identical read-only view and an independent strided copy."""
+    src = self.tensor_bindings[export.tensor.uid]
+    dst = export.buf
+    offset = ops.ZERO if export.offset is None else self._lower_expr(export.offset)
+    strides = (
+      _row_major_strides(src.shape) if export.strides is None else tuple(self._lower_expr(st) for st in export.strides)
+    )
+    same_layout = (
+      _expr_eq(src.offset, offset)
+      and len(strides) == len(src.strides)
+      and all(_expr_eq(a, b) for a, b in zip(src.strides, strides))
+    )
+    if src.buf_var.uid == dst.uid:
+      if same_layout:
+        return
+      # Copy from a snapshot if the destination overlaps a differently strided source.
+      snapshot = ir.Var("export_snapshot", src.buf_var.type)
+      out.append(ir.Alloc(snapshot, _flat_size(src.shape), zero=False))
+      self._own_buf(scope, snapshot)
+      contiguous = _row_major_strides(src.shape)
+      self._emit_copy_tensor(src, snapshot, ops.ZERO, contiguous, scope, out)
+      src = _BufferBinding(snapshot, ops.ZERO, src.shape, contiguous, writable=False)
+    if export.define_buf and dst.uid not in self.allocated_buf_uids:
+      self.allocated_buf_uids.add(dst.uid)
+      if (
+        same_layout
+        and src.buf_var.type == dst.type
+        and tail is not None
+        and not self._buf_may_be_written_in(dst.uid, tail)
+        and not self._buf_may_be_written_in(src.buf_var.uid, tail)
+      ):
+        out.append(ir.Assign(dst, src.buf_var))
+        return
+      # One past the largest reachable offset, including gaps in padded layouts.
+      if export.strides is None:
+        extent = ops.iadd(offset, _flat_size(src.shape))
+      else:
+        extent = ops.iadd(offset, ops.ONE)
+        for dim, stride in zip(src.shape, strides, strict=True):
+          span = ops.imul(ops.imax(ops.ZERO, ops.isub(dim, ops.ONE)), ops.imax(ops.ZERO, stride))
+          extent = ops.iadd(extent, span)
+        extent = ops.select(ops.cmp("eq", _flat_size(src.shape), ops.ZERO), ops.ZERO, extent)
+      out.append(ir.Alloc(dst, extent, zero=False))
+      self._own_buf(scope, dst)
+    self._emit_copy_tensor(src, dst, offset, strides, scope, out)
 
   def _try_fuse_map_bridge_to_buf(
     self,
@@ -1617,47 +1674,7 @@ class _Bufferizer:
         )
 
       elif isinstance(s, ssa.BridgeToBuf):
-        src = self.tensor_bindings[s.tensor.uid]
-        if src.buf_var.uid != s.buf.uid:
-          dst_off = ops.ZERO if s.offset is None else self._lower_expr(s.offset)
-          src_rm = _row_major_strides(src.shape)
-          src_contig = len(src.strides) == len(src_rm) and all(_expr_eq(a, b) for a, b in zip(src.strides, src_rm))
-          off_ok = _is_const(src.offset, 0) or _expr_eq(src.offset, dst_off) or src.buf_var.uid in self._param_buf_uids
-          # Check whether `s.buf` is ever mutated later in this block (if read-only, we can zero-copy alias!)
-          buf_mutated = False
-          if s.define_buf and src_contig and off_ok:
-            for later in block[idx + 1 :]:
-              for sub_l in walk_ssa_stmts([later]):
-                if isinstance(sub_l, ssa.LegacyStmt):
-                  for ls in ir.walk_stmts([sub_l.stmt]):
-                    if isinstance(ls, ir.Store) and ls.buf.uid == s.buf.uid:
-                      buf_mutated = True
-                      break
-                    if isinstance(ls, ir.IndexScatter) and any(u.buf.uid == s.buf.uid for u in ls.updates):
-                      buf_mutated = True
-                      break
-                    if isinstance(ls, ir.IndexTile) and ls.monoidal_tile is not None:
-                      if any(v.uid == s.buf.uid for v in ls.monoidal_tile.out_bufs.values()):
-                        buf_mutated = True
-                        break
-                  if buf_mutated:
-                    break
-              if buf_mutated:
-                break
-          if s.define_buf and s.buf.uid not in self.allocated_buf_uids and not buf_mutated and src_contig and off_ok:
-            self.allocated_buf_uids.add(s.buf.uid)
-            out.append(ir.Assign(s.buf, src.buf_var))
-          else:
-            if s.strides is not None and len(s.strides) == len(src.shape):
-              dst_strides = tuple(self._lower_expr(st) for st in s.strides)
-            else:
-              dst_strides = src_rm
-            if s.define_buf and s.buf.uid not in self.allocated_buf_uids:
-              self.allocated_buf_uids.add(s.buf.uid)
-              alloc_sz = _flat_size(src.shape) if _is_const(dst_off, 0) else ops.iadd(dst_off, _flat_size(src.shape))
-              out.append(ir.Alloc(s.buf, alloc_sz, zero=False))
-              self._own_buf(scope, s.buf)
-            self._emit_copy_tensor(src, s.buf, dst_off, dst_strides, scope, out)
+        self._export_tensor(s, block[idx + 1 :] if top_level else None, scope, out)
 
       elif isinstance(s, ssa.LiteralTensor):
         assert isinstance(s.result.ty, TensorType)

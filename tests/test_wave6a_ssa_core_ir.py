@@ -129,7 +129,7 @@ def _make_add_fold(val_expr: ir.Expr, dtype=Float64, init_val: float = 0.0) -> i
   )
 
 
-def _compile_and_run_scalar_ir_fn(ir_fn: ir.Function) -> float:
+def _compile_and_run_scalar_ir_fn(ir_fn: ir.Function, *, fusion=True) -> float:
   """Compile a 0-arg scalar-returning ``ir.Function`` via the C backend and return its float64 result."""
   import ctypes
 
@@ -138,7 +138,7 @@ def _compile_and_run_scalar_ir_fn(ir_fn: ir.Function) -> float:
   from parakeet.target import TargetProfile
 
   backend = get_backend("c")
-  opts = Options(parallel=False, fusion=True, tiling=False, target=TargetProfile(kind="cpu"))
+  opts = Options(parallel=False, fusion=fusion, tiling=False, target=TargetProfile(kind="cpu"))
   pipeline.run(ir_fn, opts)
   mod = backend.build(ir_fn, opts.target)
   ia = backend.header()
@@ -1806,3 +1806,90 @@ def test_stage2a_zero_legacy_core_workloads():
     for op_name, min_cnt in min_ops.items():
       assert stats["lifted_ops"][op_name] >= min_cnt, f"{label}: expected {op_name} >= {min_cnt}, got {stats}"
     _assert_dual_parity(fn, *args, backends=("c",), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("ordered", [True, False])
+@pytest.mark.parametrize("case", ["transpose", "rewrite", "readonly", "offset", "padded"])
+def test_defining_export_preserves_layout_and_live_source(ordered, case):
+  n = ir.Const(2, Int64)
+  ty = TensorType(Float64, (n, n))
+  dst = ir.Var("dst", BufType(Float64))
+  a, b = ssa.Val("a", ty), ssa.Val("b", ty)
+  i, j = ir.Var("i", Int64), ir.Var("j", Int64)
+  strides = {"transpose": (ops.ONE, n), "padded": (ir.Const(4, Int64), ops.ONE)}.get(case)
+  offset = ops.ONE if case == "offset" else ops.ZERO
+  body = [
+    ssa.Map((n, n), (i, j), [], (a,), (ir.Cast(i, Float64),), ordered=ordered, parallel=not ordered),
+    ssa.BridgeToBuf(a, dst, offset=offset, strides=strides, define_buf=True),
+  ]
+  if case == "rewrite":
+    body.extend(
+      [
+        ssa.Map(
+          (n, n),
+          (ir.Var("k", Int64), ir.Var("l", Int64)),
+          [],
+          (b,),
+          (ir.Const(2.0, Float64),),
+          ordered=ordered,
+          parallel=not ordered,
+        ),
+        ssa.BridgeToBuf(b, dst),
+      ]
+    )
+    value = TensorGet(a, (ops.ONE, ops.ZERO))
+  else:
+    index = {"transpose": 1, "readonly": 2, "offset": 3, "padded": 4}[case]
+    value = ir.Load(dst, ir.Const(index, Int64))
+  result = ssa.Val("result", Float64)
+  body.append(ssa.Const(result, value))
+  fn = ssa.Function("defining_export", [], body, [result])
+  verify_ssa(fn, allow_legacy=False)
+  lowered = verify_ir(bufferize_ssa_to_ir(fn))
+  aliases = [s for s in lowered.body if isinstance(s, ir.Assign) and s.var is dst]
+  assert bool(aliases) == (case == "readonly")
+  assert _compile_and_run_scalar_ir_fn(lowered) == 1.0
+
+
+@pytest.mark.parametrize(
+  "case, expected", [("cross", 4), ("self", 8), ("independent", 4), ("suffix", 3), ("prefix", 3), ("override", 3)]
+)
+@pytest.mark.parametrize("fusion", [True, False])
+def test_sibling_scatter_dependencies_and_targets(case, expected, fusion):
+  root = ir.Scope("fn")
+  dst = ir.Var("dst", BufType(Float64))
+  root.owned.append(dst)
+  n = ir.Const(2, Int64)
+  one = ir.Const(1.0, Float64)
+
+  def scatter(name, second):
+    i, k, t = (ir.Var(f"{v}_{name}", Int64) for v in ("i", "k", "t"))
+    body = []
+    base = i
+    if case == "prefix":
+      body.append(ir.Assign(k, ops.isub(ops.ONE, i)))
+      base = k
+    target, override, value = ops.ZERO, None, one
+    if second:
+      if case in ("cross", "self"):
+        value = ir.Load(dst, ops.ZERO)
+        if case == "cross":
+          target = ops.ONE
+      elif case in ("suffix", "prefix", "override"):
+        body.append(ir.Assign(t, ops.isub(ops.ONE, base)))
+        if case == "override":
+          override = t
+        else:
+          target = t
+    update = ir.ScatterUpdate(dst, value, "add", target=override)
+    return ir.IndexScatter((n,), (i,), body, n, target, [update], ir.Scope("scatter", root), parallel=False)
+
+  fn = ir.Function(
+    "siblings",
+    [],
+    [ir.Alloc(dst, n, zero=True), scatter("a", False), scatter("b", True)],
+    [ir.Load(dst, ops.ONE if case == "cross" else ops.ZERO)],
+    root,
+  )
+  verify_ir(fn)
+  assert _compile_and_run_scalar_ir_fn(fn, fusion=fusion) == expected
