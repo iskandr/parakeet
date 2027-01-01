@@ -3067,6 +3067,7 @@ class _Bufferizer:
       if (
         op_name == "fold"
         and lowered_fold is not None
+        and lowered_fold.b.type == db.buf_var.type.elt
         and lowered_fold.op in ("add", "mul", "min", "max", "bitand", "bitor", "bitxor", "and", "or", "xor")
         and not lowered_fold.combine
         and not lowered_fold.carries
@@ -3078,7 +3079,9 @@ class _Bufferizer:
       ir_updates.append(
         ir.ScatterUpdate(
           db.buf_var,
-          _cast_if_needed(self._lower_expr(u.value), db.buf_var.type.elt),
+          _cast_if_needed(
+            self._lower_expr(u.value), lowered_fold.b.type if lowered_fold is not None else db.buf_var.type.elt
+          ),
           op_name,
           lowered_fold,
           u.associative,

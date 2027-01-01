@@ -8,12 +8,19 @@ import numpy as np
 from .ndtypes import StaticInt
 
 
+def _slice_plan(bounds, size):
+  start, stop, step = bounds.indices(size)
+  return start, step, len(range(start, stop, step)), step == 1
+
+
 @dataclass(frozen=True, init=False, eq=False)
 class BitPackedArray:
   """Unsigned 1-, 2- or 4-bit items, with the order specified within each word.
 
   Pass uint8 words for on-disk byte-oriented formats. An item offset can start
   partway through a word. Padding before and after the view is never a logical item.
+  A fixed unit step returns a view. A compiled slice whose step is only
+  known at runtime always returns dense uint8 values, including for step 1.
   """
 
   __parakeet_record__ = True
@@ -43,7 +50,7 @@ class BitPackedArray:
     return self.n_items
 
   def _get_scalar(self, i):
-    idx = np.int64(i)
+    idx = index(i)
     if idx < 0:
       idx += self.n_items
     if idx < 0 or idx >= self.n_items:
@@ -52,50 +59,15 @@ class BitPackedArray:
 
   def __getitem__(self, i):
     if isinstance(i, slice):
-      n = self.n_items
-      step = 1 if i.step is None else np.int64(i.step)
-      if step == 0:
-        raise ValueError("slice step cannot be zero")
-      if step > 0:
-        start = np.int64(0) if i.start is None else np.int64(i.start)
-        stop = np.int64(n) if i.stop is None else np.int64(i.stop)
-        if start < 0:
-          start += n
-        if stop < 0:
-          stop += n
-        if start < 0:
-          start = np.int64(0)
-        elif start > n:
-          start = np.int64(n)
-        if stop < 0:
-          stop = np.int64(0)
-        elif stop > n:
-          stop = np.int64(n)
-        if step == 1:
-          return BitPackedArray(
-            words=self.words,
-            n_items=max(stop - start, np.int64(0)),
-            bit_width=self.bit_width,
-            order=self.order,
-            item_offset=self.item_offset + start,
-          )
-        count = (stop - start + step - 1) // step if stop > start else np.int64(0)
-      else:
-        start = np.int64(n - 1) if i.start is None else np.int64(i.start)
-        stop = np.int64(-1) if i.stop is None else np.int64(i.stop)
-        if start < 0:
-          start += n
-        if i.stop is not None and stop < 0:
-          stop += n
-        if start < -1:
-          start = np.int64(-1)
-        elif start >= n:
-          start = np.int64(n - 1)
-        if stop < -1:
-          stop = np.int64(-1)
-        elif stop >= n:
-          stop = np.int64(n - 1)
-        count = (start - stop - step - 1) // (-step) if start > stop else np.int64(0)
+      start, step, count, view = _slice_plan(i, self.n_items)
+      if view:
+        return BitPackedArray(
+          words=self.words,
+          n_items=count,
+          bit_width=self.bit_width,
+          order=self.order,
+          item_offset=self.item_offset + start,
+        )
       out = np.empty(count, dtype=np.uint8)
       for k in range(count):
         out[k] = self._read(start + k * step + self.item_offset)
@@ -160,8 +132,7 @@ class BitPackedArray:
 
   def window(self, start, stop):
     """Construct a host-side subview with Python slice bounds and the same storage."""
-    a, b, _ = slice(start, stop).indices(len(self))
-    return BitPackedArray(self.words, max(b - a, 0), self.bit_width, order=self.order, item_offset=self.item_offset + a)
+    return self[start:stop]
 
 
 def _mismatch_count(word, width):
