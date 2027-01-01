@@ -1893,3 +1893,25 @@ def test_sibling_scatter_dependencies_and_targets(case, expected, fusion):
   )
   verify_ir(fn)
   assert _compile_and_run_scalar_ir_fn(fn, fusion=fusion) == expected
+
+
+def test_defining_export_owns_original_storage_after_rebinding():
+  n = ir.Const(2, Int64)
+  ty = TensorType(Float64, (n,))
+  dst = ir.Var("dst", BufType(Float64))
+  a = ssa.Val("a", ty)
+  b = ssa.Val("b", ty)
+  other = ir.Var("other", BufType(Float64))
+  value = ssa.Val("value", Float64)
+  body = [
+    ssa.Map((n,), (ir.Var("i", Int64),), [], (a,), (ir.Const(1.0, Float64),)),
+    ssa.BridgeToBuf(a, dst, define_buf=True),
+    ssa.Map((n,), (ir.Var("j", Int64),), [], (b,), (ir.Const(2.0, Float64),)),
+    ssa.BridgeToBuf(b, other, define_buf=True),
+    ssa.LegacyStmt(ir.Assign(dst, other)),
+    ssa.Const(value, ops.prim("add", (TensorGet(a, (ops.ZERO,)), ir.Load(dst, ops.ZERO)), Float64)),
+  ]
+  fn = ssa.Function("rebind_export", [], body, [value])
+  lowered = verify_ir(bufferize_ssa_to_ir(fn))
+  assert dst not in lowered.scope.owned
+  assert _compile_and_run_scalar_ir_fn(lowered) == 3.0

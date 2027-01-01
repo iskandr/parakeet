@@ -1506,8 +1506,12 @@ class _Bufferizer:
             if any(_may_alias_buf(v.uid) for v in lst.monoidal_tile.out_bufs.values()):
               return True
           elif isinstance(lst, ir.Assign) and isinstance(lst.var.type, BufType):
-            # A buffer assignment can introduce another name for a later write.
-            return True
+            # Rebinding the live slot changes future reads. Copying its
+            # pointer can also introduce a new name for a later write.
+            if lst.var.uid == buf_uid or any(
+              isinstance(e, ir.Var) and _may_alias_buf(e.uid) for e in ir.walk_expr(lst.value)
+            ):
+              return True
           elif isinstance(lst, ir.CallSub) or any(
             isinstance(e, ir.RtCall) and not e.pure for expr in ir.stmt_exprs(lst) for e in ir.walk_expr(expr)
           ):
@@ -1559,8 +1563,20 @@ class _Bufferizer:
           span = ops.imul(ops.imax(ops.ZERO, ops.isub(dim, ops.ONE)), ops.imax(ops.ZERO, stride))
           extent = ops.iadd(extent, span)
         extent = ops.select(ops.cmp("eq", _flat_size(src.shape), ops.ZERO), ops.ZERO, extent)
-      out.append(ir.Alloc(dst, extent, zero=False))
-      self._own_buf(scope, dst)
+      # A legacy loop may rebind the exported pointer and keep its new value
+      # alive in a separate refcount slot. Own the original allocation under
+      # a stable name so scope cleanup cannot release that later value twice.
+      rebound = tail is None or any(
+        isinstance(sub, ir.Assign) and sub.var.uid == dst.uid
+        for later in walk_ssa_stmts(tail)
+        if isinstance(later, ssa.LegacyStmt)
+        for sub in ir.walk_stmts([later.stmt])
+      )
+      storage = ir.Var("export_storage", dst.type) if rebound else dst
+      out.append(ir.Alloc(storage, extent, zero=False))
+      self._own_buf(scope, storage)
+      if rebound:
+        out.append(ir.Assign(dst, storage))
     self._emit_copy_tensor(src, dst, offset, strides, scope, out)
 
   def _try_fuse_map_bridge_to_buf(
