@@ -426,6 +426,7 @@ def test_no_legacy_pk_env_vars_or_method_ids():
     ROOT / "tools" / "colab_gallery_bench.py",
     ROOT / "tools" / "colab_jax_inspect.py",
     ROOT / "docs" / "release-benchmarks.md",
+    ROOT / "docs" / "benchmark-results.md",
     ROOT / "docs" / "backends.md",
   ]
   for path in checked_files:

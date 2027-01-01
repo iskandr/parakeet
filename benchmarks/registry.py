@@ -1,6 +1,6 @@
 """Declarative registry of all Parakeet benchmarks, device support, and source links.
 
-Every benchmark section in ``docs/release-benchmarks.md`` maps to one or more
+Every benchmark section in ``docs/benchmark-results.md`` maps to one or more
 :class:`BenchmarkSpec` entries here so CLI runners, remote launchers (Modal and
 ``runplz`` Colab), figure generators, and source-link verification tests share
 a single source of truth.

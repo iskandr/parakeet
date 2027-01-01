@@ -1,4 +1,4 @@
-"""Refresh the measurement blocks and figures in docs/release-benchmarks.md.
+"""Refresh the benchmark highlights, full results and performance guide.
 
 Run with `python -m tools.render_release_benchmarks` after collecting both
 release bundles. Preserve the surrounding hand-written discussion and anchors.
@@ -56,8 +56,39 @@ def method_label(key):
   return figures._clean_suite_method_label(key)
 
 
+def compact_count(n: int) -> str:
+  """Keep small dimensions exact and flag rounding on large counts."""
+  for scale, unit in ((10**9, "B"), (10**6, "M")):
+    if n >= scale:
+      prefix = "≈" if n % (scale // 100) else ""
+      return f"{prefix}{round(n / scale, 2):g}{unit}"
+  if n >= 1000 and n % 1000 == 0:
+    return f"{n // 1000}k"
+  return f"{n:,}"
+
+
+def compact_sizes(label: str) -> str:
+  """Format only size labels, leaving measurements and stored inputs untouched."""
+  return re.sub(
+    r"(?<![\w.])(?:\d{1,3}(?:,\d{3})+|\d{4,})(?!\w|[.,]\d)",
+    lambda match: compact_count(int(match[0].replace(",", ""))),
+    label,
+  )
+
+
 def shape_text(shapes):
-  return " · ".join(" × ".join(f"{d:,}" for d in s) for s in shapes)
+  dimensions = [" × ".join(compact_count(d) for d in s) for s in shapes]
+  if len(dimensions) > 1 and len(set(dimensions)) == 1:
+    return f"{len(dimensions)} inputs · {dimensions[0]} each"
+  return " · ".join(dimensions)
+
+
+def training_title(config: str) -> str:
+  shape = re.fullmatch(r"\w+_B(\d+)_T(\d+)_C(\d+)_L(\d+)", config)
+  if not shape:
+    return f"nanoGPT training · {config.replace('_', ' ')}"
+  batch, tokens, width, layers = shape.groups()
+  return f"nanoGPT · {layers} layers (batch {batch}, {tokens} tokens, width {width})"
 
 
 def collect(bundles):
@@ -100,20 +131,22 @@ def collect(bundles):
       for raw_key, w in stages.get(stage, {}).get("workloads", {}).items():
         key = raw_key.removesuffix("_gpu")
         group = key.split("_")[0] if stage == "diverse" else stage
-        title = w["label"].replace(", GPU)", ")")
+        title = compact_sizes(w["label"].replace(", GPU)", ")"))
+        title = title.replace("@par.record Portfolio Class", "Portfolio valuation")
+        title = title.replace("Filter + GroupBy 4-Agg", "Salary statistics by department")
         row = workload(group, key, title)
         row.arms[device].update(w["arms"])
     trees_stage = stages.get("trees", {})
     trees_sub = (
-      f"{trees_stage.get('n_samples', 50_000):,} rows × "
-      f"{trees_stage.get('n_features', 16)} features, maximum depth {trees_stage.get('max_depth', 6)}"
+      f"{compact_count(trees_stage.get('n_samples', 50_000))} rows × "
+      f"{trees_stage.get('n_features', 16)} features, depth {trees_stage.get('max_depth', 6)}"
     )
     for key, arms in trees_stage.get("datasets", {}).items():
       row = workload("trees", key, f"Single-tree training on {key} data", trees_sub)
       row.arms[device].update(arms)
     for stage in ("nanogpt", "cuda_compilers"):
       for config, arms in stages.get(stage, {}).get("configs", {}).items():
-        row = workload(stage, config, f"nanoGPT training · {config.replace('_', ' ')}")
+        row = workload(stage, config, training_title(config))
         for key, arm in arms.items():
           add_method(row, device, key, arm)
     for row in stages.get("pairwise", {}).get("rows", []):
@@ -121,8 +154,8 @@ def collect(bundles):
       w = workload(
         "pairwise",
         str(n),
-        f"Exact 1-NN · {n:,} reference points",
-        f"{row['queries']:,} queries × {row['features']} features",
+        f"Exact 1-NN · {compact_count(n)} reference points",
+        f"{compact_count(row['queries'])} queries × {row['features']} features",
       )
       style = {"numpy": "NumPy style", "dsl": "combinators"}[row["source"]]
       label = f"Parakeet ({style}) · {'tiled' if row['enabled'] else 'untiled'}"
@@ -155,6 +188,14 @@ def status(row, *, other_ran: bool = False, is_parakeet: bool = False):
   return f"Failed ({first_line[:110]})"
 
 
+def table_label(label: str) -> str:
+  return (
+    label.replace("|", " / ")
+    .replace("par.nn.Module", "[`par.nn.Module`](api.md#parakeet.nn)")
+    .replace("@par.record", "[`@par.record`](api.md#parakeet.record)")
+  )
+
+
 def compilation_table(workload):
   """Show the parts of first-call latency only for measurements that recorded them."""
   rows = []
@@ -163,7 +204,7 @@ def compilation_table(workload):
       timing = arm.get("first_call_compilation")
       if not timing or not label.lower().startswith("parakeet"):
         continue
-      values = [label.replace("|", " / "), device]
+      values = [table_label(label), device]
       values.extend(f"{timing[k]:,.3f}" for k in ("total_compile_ms", "deferred_cuda_ms", "combined_compile_ms"))
       values.extend(str(timing[k]) for k in ("cuda_kernel_cache_hits", "cuda_binary_cache_hits"))
       rows.append("    | " + " | ".join(values) + " |")
@@ -172,9 +213,6 @@ def compilation_table(workload):
   return [
     "",
     '??? note "Compilation during the first call"',
-    "",
-    "    These times are included in the first call. Overlapping work counts once.",
-    "    Kernel hits reuse loaded CUDA functions. Binary hits reuse files from the CUDA disk cache.",
     "",
     "    | Implementation | Device | Specialization (ms) | Deferred CUDA (ms) | Combined (ms) | Kernel hits | Binary hits |",
     "    |---|---|---:|---:|---:|---:|---:|",
@@ -307,7 +345,7 @@ def render(group, key, w, assets, release, *, check=False):
       for shared in (False, True):
         size = sum(item["bytes"] for item in scratch if item["shared_score_tile"] == shared)
         values.append(f"{size / 1024:,.1f}")
-    lines.append("| " + " | ".join([label.replace("|", " / "), *values]) + " |")
+    lines.append("| " + " | ".join([table_label(label), *values]) + " |")
   lines.extend(compilation_table(w))
   return "\n".join(lines)
 
@@ -319,9 +357,9 @@ def render_failure_summary(bundles):
   audit = cross_backend_audit(dict(zip(DEVICES, bundles, strict=True)))
   failures = audit["arm_failures"]
   gaps = audit["cross_backend_gaps"]
-  lines = ["### Backend failure & cross-backend parity audit", ""]
+  lines = ["### Failures and coverage", ""]
   if not failures:
-    lines.append("Parakeet and comparator arm failures (excluding expected baseline OOMs): **0**.")
+    lines.append("No unexpected failures. Expected baseline memory limits appear in the tables.")
   else:
     lines.extend(
       [
@@ -338,7 +376,7 @@ def render_failure_summary(bundles):
       lines.append(f"| {item['device']} | `{path}` | {arm} | {err} |")
   lines.append("")
   if not gaps:
-    lines.append("Cross-backend Parakeet parity gaps (succeeded on one backend, failed/missing on another): **0**.")
+    lines.append("All shared Parakeet implementations ran on both devices.")
   else:
     lines.extend(
       [
@@ -391,7 +429,7 @@ def render_hardware(bundles):
     if links:
       jobs.append(f"{device} runs · " + " · ".join(links))
   blocks.insert(1, "")
-  return "\n".join(blocks) + "\n\n" + "\n\n".join(jobs) + "\n\n" + render_failure_summary(bundles)
+  return "\n\n".join(["\n".join(blocks), *jobs, render_failure_summary(bundles)])
 
 
 def render_guide(bundles, *, check=False):
@@ -467,7 +505,7 @@ def render_guide(bundles, *, check=False):
     show_cols,
     [
       (
-        r["kernel"] + " · " + r.get("size", gpu_rows[r["kernel"]].get("size", "")),
+        r["kernel"] + " · " + compact_sizes(r.get("size", gpu_rows[r["kernel"]].get("size", ""))).replace(" x ", " × "),
         r.get("numpy"),
         r.get("c"),
         r.get("multicore"),
@@ -544,7 +582,7 @@ def main(*, check=False):
   if not check:
     (assets / "release").mkdir(exist_ok=True)
   groups = collect(bundles)
-  page = DOCS / "release-benchmarks.md"
+  page = DOCS / "benchmark-results.md"
   included = set()
 
   def replace(match):
@@ -576,11 +614,14 @@ def main(*, check=False):
     rendered,
   )
   _publish(page, rendered, check)
+  overview = DOCS / "release-benchmarks.md"
+  _publish(overview, re.sub(r"v\d+\.\d+\.\d+(?= was measured)", release, overview.read_text()), check)
   readme = DOCS.parent / "README.md"
   _publish(readme, re.sub(r"v\d+\.\d+\.\d+(?= release report)", release, readme.read_text(encoding="utf-8")), check)
   render_guide(bundles, check=check)
   for path, marker in (
     (readme, f"{release} release report"),
+    (overview, f"Parakeet {release} was measured"),
     (page, f"Parakeet {release} was measured"),
     (DOCS / "performance.md", f"{release} CPU run uses"),
   ):
