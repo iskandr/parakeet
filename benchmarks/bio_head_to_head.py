@@ -398,10 +398,11 @@ def longread_dataset(fasta_path):
 
 def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "default") -> dict:
   parakeet_only = parakeet_only_mode()
+  bio_cfg = inputs.scale_config(scale)
   results: dict[str, dict] = {}
 
-  # 1. Myers bit-vector edit distance (1,000 pairs x 256 bp)
-  n_ed, L_ed = 1000, 256
+  # 1. Myers bit-vector edit distance
+  n_ed, L_ed = bio_cfg["n_edit"], bio_cfg["l_edit"]
   pats, txts = inputs.paired_sequences(n_ed, L_ed, 0.10, 156)
   pat_strs = [bytes(p).decode("ascii") for p in pats]
   txt_strs = [bytes(t).decode("ascii") for t in txts]
@@ -510,10 +511,10 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
     check=lambda y: np.testing.assert_array_equal(y, ref_ed),
   )
 
-  results["edit_distance_1000x256"] = {"label": "Edit distance (1,000 × 256 bp)", "arms": ed_arms}
+  results["edit_distance_1000x256"] = {"label": f"Edit distance ({n_ed:,} × {L_ed} bp)", "arms": ed_arms}
 
-  # 2. Affine-gap Gotoh global alignment (200 pairs x 128 bp)
-  n_al, L_al = 200, 128
+  # 2. Affine-gap Gotoh global alignment
+  n_al, L_al = bio_cfg["n_gotoh"], bio_cfg["l_gotoh"]
   sa, sb = inputs.paired_sequences(n_al, L_al, 0.12, 260)
   sa_strs = [bytes(s).decode("ascii") for s in sa]
   sb_strs = [bytes(s).decode("ascii") for s in sb]
@@ -641,10 +642,10 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
     check=lambda y: np.testing.assert_array_equal(y, ref_gotoh),
   )
 
-  results["gotoh_align_200x128"] = {"label": "Affine-gap Gotoh scores (200 × 128 bp)", "arms": gotoh_arms}
+  results["gotoh_align_200x128"] = {"label": f"Affine-gap Gotoh scores ({n_al:,} × {L_al} bp)", "arms": gotoh_arms}
 
-  # 3. 2048-bit Morgan fingerprint Tanimoto 1-NN (256 queries x 8,192 library compounds)
-  q_fp, l_fp = inputs.fingerprints()
+  # 3. 2048-bit Morgan fingerprint Tanimoto 1-NN
+  q_fp, l_fp = inputs.fingerprints(scale)
   nwords = q_fp.shape[1]
   ref_tan_box: list[np.ndarray] = []
   tan_arms: dict[str, dict] = {}
@@ -762,10 +763,13 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
     )
   except ImportError:
     pass
-  results["tanimoto_256x8192"] = {"label": "2048-bit Tanimoto 1-NN (256 × 8,192)", "arms": tan_arms}
+  results["tanimoto_256x8192"] = {
+    "label": f"2048-bit Tanimoto 1-NN ({len(q_fp):,} × {len(l_fp):,})",
+    "arms": tan_arms,
+  }
 
-  # 4. Batched Kabsch 3D protein superposition & RMSD (2,000 structures x 128 residues)
-  P_batch, Q_ref = inputs.structure_inputs()
+  # 4. Batched Kabsch 3D protein superposition & RMSD
+  P_batch, Q_ref = inputs.structure_inputs(scale)
 
   def _np_kabsch_batch():
     mu_q = Q_ref.mean(axis=0)
@@ -909,11 +913,14 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
   kabsch_arms["Parakeet (Biotite atoms to result)"] = _bench(
     lambda: inputs.structure_rmsd(stack, reference, _backend="multicore"), repeats, check=_chk_rmsd
   )
-  results["kabsch_rmsd_2000x128"] = {"label": "Batched Kabsch 3D RMSD (2,000 × 128 CA)", "arms": kabsch_arms}
+  results["kabsch_rmsd_2000x128"] = {
+    "label": f"Batched Kabsch 3D RMSD ({len(P_batch):,} × {len(Q_ref)} CA)",
+    "arms": kabsch_arms,
+  }
 
-  # 5. Single-pass 6-channel BAM pileup (2,000,000 alignments -> 100,000 bp contig)
+  # 5. Single-pass 6-channel BAM pileup
   contig_len = inputs.PILEUP_CONTIG_LEN
-  pos, bases, phred, is_rev = inputs.pileup_inputs()
+  pos, bases, phred, is_rev = inputs.pileup_inputs(scale)
 
   def _np_pileup():
     return (
@@ -1013,7 +1020,8 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
     )
   except ImportError:
     pass
-  results["bam_pileup_2m"] = {"label": "6-channel BAM pileup (2M reads)", "arms": pile_arms}
+  n_pile_lbl = f"{len(pos) // 1_000_000}M" if len(pos) % 1_000_000 == 0 else f"{len(pos):,}"
+  results["bam_pileup_2m"] = {"label": f"6-channel BAM pileup ({n_pile_lbl} reads)", "arms": pile_arms}
 
   # 6. Rob Patro SSHash + Spearfish long-read RNA alignment (1,200 reads, ~3 Mbp)
   idx, reads_rag, ds_name = longread_dataset(fasta_path)
@@ -1050,8 +1058,8 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
     "arms": patro_arms,
   }
 
-  # 7. Protein backbone Ramachandran dihedral angles (500 proteins x 256 residues)
-  bb_N, bb_CA, bb_C = inputs.backbones()
+  # 7. Protein backbone Ramachandran dihedral angles
+  bb_N, bb_CA, bb_C = inputs.backbones(scale)
 
   def _np_dihedral(p0, p1, p2, p3):
     b1 = p1 - p0
@@ -1187,12 +1195,15 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
   dih_arms["Parakeet (Biotite atoms to result)"] = _bench(
     lambda: inputs.angles_atoms(backbone, _backend="multicore"), repeats, check=_chk_dih
   )
-  results["ramachandran_500x256"] = {"label": "Backbone Ramachandran dihedrals (500 × 256)", "arms": dih_arms}
+  results["ramachandran_500x256"] = {
+    "label": f"Backbone Ramachandran dihedrals ({bb_N.shape[0]:,} × {bb_N.shape[1]})",
+    "arms": dih_arms,
+  }
   print("  finished ramachandran_500x256", flush=True)
 
-  # 8. Protein C-alpha contact map (4,096 CA atoms, d < 8.0 A)
-  n_ca = 4096
-  ca_coords = inputs.contact_input()
+  # 8. Protein C-alpha contact map
+  ca_coords = inputs.contact_input(scale)
+  n_ca = len(ca_coords)
   ref_src_box: list[tuple[np.ndarray, np.ndarray]] = []
 
   def _chk_contacts(out):
@@ -1331,7 +1342,7 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
   cm_arms["Parakeet (Biotite atoms to result)"] = _bench(
     lambda: inputs.contact_atoms(ca_table, 8.0, _backend="multicore"), repeats, check=_chk_contacts
   )
-  results["contact_map_4096"] = {"label": "C-alpha contact map (4,096 atoms, d < 8 Å)", "arms": cm_arms}
+  results["contact_map_4096"] = {"label": f"C-alpha contact map ({n_ca:,} atoms, d < 8 Å)", "arms": cm_arms}
   print("  finished contact_map_4096", flush=True)
 
   # 9. FASTQ quality filter + canonical 21-mer counting (50,000 variable-length reads, ~7.5 Mbp)
@@ -1881,8 +1892,10 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
   except ImportError:
     pass
 
-  # 1. Myers 64-bit Edit Distance (1,000 x 256 bp)
-  pats, txts = inputs.paired_sequences(1000, 256, 0.10, 156)
+  # 1. Myers 64-bit Edit Distance
+  bio_cfg = inputs.scale_config(scale)
+  n_ed, L_ed = bio_cfg["n_edit"], bio_cfg["l_edit"]
+  pats, txts = inputs.paired_sequences(n_ed, L_ed, 0.10, 156)
   ref_ed = _batched_myers(pats, txts, _backend="multicore")
   d_pats, d_txts = par.to_device(pats, backend="cuda"), par.to_device(txts, backend="cuda")
   ed_arms: dict[str, dict] = {}
@@ -1937,7 +1950,8 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
     check=lambda out: np.testing.assert_array_equal(out.get(), ref_ed),
   )
 
-  sa, sb = inputs.paired_sequences(200, 128, 0.12, 260)
+  n_al, L_al = bio_cfg["n_gotoh"], bio_cfg["l_gotoh"]
+  sa, sb = inputs.paired_sequences(n_al, L_al, 0.12, 260)
   da, db = gpu((sa, sb))
   native_a, native_b = ([NucleotideSequence(v) for v in texts(group)] for group in (sa, sb))
   scores = _batched_gotoh_naive(sa, sb, _backend="multicore")
@@ -1962,11 +1976,11 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
     sync=cp_sync,
     check=lambda out: np.testing.assert_array_equal(out.get(), scores),
   )
-  results["gotoh_align_200x128"] = {"label": "Affine-gap Gotoh scores (200 × 128 bp)", "arms": gotoh}
-  results["edit_distance_1000x256"] = {"label": "Edit distance (1,000 × 256 bp)", "arms": ed_arms}
+  results["gotoh_align_200x128"] = {"label": f"Affine-gap Gotoh scores ({n_al:,} × {L_al} bp)", "arms": gotoh}
+  results["edit_distance_1000x256"] = {"label": f"Edit distance ({n_ed:,} × {L_ed} bp)", "arms": ed_arms}
 
-  # 2. 2048-bit Tanimoto 1-NN (256 x 8,192 compounds)
-  q_fp, lib_fp = inputs.fingerprints()
+  # 2. 2048-bit Tanimoto 1-NN
+  q_fp, lib_fp = inputs.fingerprints(scale)
   ref_tan_idx = np.asarray(tanimoto_nearest_hit(q_fp, lib_fp, _backend="multicore"))
   d_qfp, d_lfp = par.to_device(q_fp, backend="cuda"), par.to_device(lib_fp, backend="cuda")
   tan_arms: dict[str, dict] = {}
@@ -2012,10 +2026,13 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
       sync=lambda: None,
       check=lambda out: np.testing.assert_array_equal(np.asarray(out), ref_tan_idx),
     )
-  results["tanimoto_256x8192"] = {"label": "2048-bit Tanimoto 1-NN (256 × 8,192)", "arms": tan_arms}
+  results["tanimoto_256x8192"] = {
+    "label": f"2048-bit Tanimoto 1-NN ({len(q_fp):,} × {len(lib_fp):,})",
+    "arms": tan_arms,
+  }
 
-  # 3. Batched Kabsch 3D RMSD (2,000 x 128 CA atoms)
-  p_batch, q_ref = inputs.structure_inputs()
+  # 3. Batched Kabsch 3D RMSD
+  p_batch, q_ref = inputs.structure_inputs(scale)
   ref_kabsch = batched_kabsch_rmsd(p_batch, q_ref, _backend="multicore")
   d_pb, d_qr = par.to_device(p_batch, backend="cuda"), par.to_device(q_ref, backend="cuda")
   kabsch_arms: dict[str, dict] = {}
@@ -2056,11 +2073,14 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
       sync=lambda: None,
       check=lambda out: np.testing.assert_allclose(np.asarray(out), ref_kabsch, atol=1e-5, rtol=1e-5),
     )
-  results["kabsch_rmsd_2000x128"] = {"label": "Batched Kabsch 3D RMSD (2,000 × 128 CA)", "arms": kabsch_arms}
+  results["kabsch_rmsd_2000x128"] = {
+    "label": f"Batched Kabsch 3D RMSD ({len(p_batch):,} × {len(q_ref)} CA)",
+    "arms": kabsch_arms,
+  }
 
-  # 4. 6-channel BAM pileup (2,000,000 alignments)
+  # 4. 6-channel BAM pileup
   contig_len = inputs.PILEUP_CONTIG_LEN
-  ref_pos, base_code, phred_q, is_rev = inputs.pileup_inputs()
+  ref_pos, base_code, phred_q, is_rev = inputs.pileup_inputs(scale)
   ref_pile = single_pass_pileup(ref_pos, base_code, phred_q, is_rev, contig_len, _backend="multicore")
   d_pile = tuple(par.to_device(x, backend="cuda") for x in (ref_pos, base_code, phred_q, is_rev))
   pile_arms: dict[str, dict] = {}
@@ -2094,10 +2114,11 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
       sync=lambda: None,
       check=lambda out: np.testing.assert_array_equal(np.asarray(out), ref_pile),
     )
-  results["bam_pileup_2m"] = {"label": "6-channel BAM pileup (2M reads)", "arms": pile_arms}
+  n_pile_lbl = f"{len(ref_pos) // 1_000_000}M" if len(ref_pos) % 1_000_000 == 0 else f"{len(ref_pos):,}"
+  results["bam_pileup_2m"] = {"label": f"6-channel BAM pileup ({n_pile_lbl} reads)", "arms": pile_arms}
 
-  # 5. Backbone Ramachandran Dihedrals (500 proteins x 256 residues)
-  bb_N, bb_CA, bb_C = inputs.backbones()
+  # 5. Backbone Ramachandran Dihedrals
+  bb_N, bb_CA, bb_C = inputs.backbones(scale)
   ref_phi, ref_psi = dihedral_backbone_comp(bb_N, bb_CA, bb_C, _backend="multicore")
   d_bb = tuple(par.to_device(x, backend="cuda") for x in (bb_N, bb_CA, bb_C))
   dih_arms: dict[str, dict] = {}
@@ -2163,10 +2184,13 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
         np.testing.assert_allclose(np.asarray(out[1]), ref_psi, atol=1e-6, rtol=1e-6),
       ),
     )
-  results["ramachandran_500x256"] = {"label": "Backbone Ramachandran dihedrals (500 × 256)", "arms": dih_arms}
+  results["ramachandran_500x256"] = {
+    "label": f"Backbone Ramachandran dihedrals ({bb_N.shape[0]:,} × {bb_N.shape[1]})",
+    "arms": dih_arms,
+  }
 
-  # 6. C-alpha Contact Map (4,096 atoms, d < 8 A)
-  coords = inputs.contact_input()
+  # 6. C-alpha Contact Map
+  coords = inputs.contact_input(scale)
   cutoff = 8.0
   ref_ci, ref_cj = contact_map_comp(coords, cutoff, _backend="multicore")
   ref_edges = (np.asarray(ref_ci), np.asarray(ref_cj))
@@ -2214,7 +2238,7 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
       sync=lambda: None,
       check=lambda out: assert_contact_edges((np.asarray(out[0]), np.asarray(out[1])), ref_edges, len(coords)),
     )
-  results["contact_map_4096"] = {"label": "C-alpha contact map (4,096 atoms, d < 8 Å)", "arms": cm_arms}
+  results["contact_map_4096"] = {"label": f"C-alpha contact map ({len(coords):,} atoms, d < 8 Å)", "arms": cm_arms}
 
   reads, quals = inputs.fastq_dataset()
   pairs = inputs.fastq_text(reads, quals)

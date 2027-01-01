@@ -130,37 +130,84 @@ def paired_sequences(n, length, substitutions, seed):
   return a, b
 
 
-def structure_inputs():
+SCALE_CONFIGS: dict[str, dict[str, int]] = {
+  "default": {
+    "n_edit": 1_000,
+    "l_edit": 256,
+    "n_gotoh": 200,
+    "l_gotoh": 128,
+    "n_tan_q": 256,
+    "n_tan_db": 8_192,
+    "n_kabsch": 2_000,
+    "l_kabsch": 128,
+    "n_pileup": 2_000_000,
+    "n_rama": 500,
+    "l_rama": 256,
+    "n_contact": 4_096,
+  },
+  "suite": {
+    "n_edit": 4_000,
+    "l_edit": 256,
+    "n_gotoh": 800,
+    "l_gotoh": 128,
+    "n_tan_q": 512,
+    "n_tan_db": 32_768,
+    "n_kabsch": 16_000,
+    "l_kabsch": 128,
+    "n_pileup": 8_000_000,
+    "n_rama": 2_000,
+    "l_rama": 256,
+    "n_contact": 8_192,
+  },
+}
+
+
+def scale_config(scale: str = "default") -> dict[str, int]:
+  if scale not in SCALE_CONFIGS:
+    raise ValueError(f"unknown bio scale {scale!r}; expected one of {tuple(SCALE_CONFIGS)}")
+  return SCALE_CONFIGS[scale]
+
+
+def structure_inputs(scale: str = "default"):
+  cfg = scale_config(scale)
   rng = np.random.default_rng(481)
-  q = rng.standard_normal((128, 3))
-  p = q[None, :, :] + 0.4 * rng.standard_normal((2000, 128, 3))
+  n_struct, n_res = cfg["n_kabsch"], cfg["l_kabsch"]
+  q = rng.standard_normal((n_res, 3))
+  p = q[None, :, :] + 0.4 * rng.standard_normal((n_struct, n_res, 3))
   return p.astype(np.float32).astype(np.float64), q.astype(np.float32).astype(np.float64)
 
 
-def backbones():
+def backbones(scale: str = "default"):
+  cfg = scale_config(scale)
   rng = np.random.default_rng(694)
-  n = rng.standard_normal((500, 256, 3))
+  n = rng.standard_normal((cfg["n_rama"], cfg["l_rama"], 3))
   ca = n + [1.46, 0.0, 0.0] + 0.15 * rng.standard_normal(n.shape)
   c = ca + [0.52, 1.38, 0.25] + 0.15 * rng.standard_normal(n.shape)
   return tuple(x.astype(np.float32).astype(np.float64) for x in (n, ca, c))
 
 
-def contact_input():
-  return np.random.default_rng(826).uniform(0, 60, (4096, 3)).astype(np.float32).astype(np.float64)
+def contact_input(scale: str = "default"):
+  cfg = scale_config(scale)
+  n_atoms = cfg["n_contact"]
+  box_side = 60.0 * (n_atoms / 4096.0) ** (1.0 / 3.0)
+  return np.random.default_rng(826).uniform(0, box_side, (n_atoms, 3)).astype(np.float32).astype(np.float64)
 
 
-def fingerprints():
+def fingerprints(scale: str = "default"):
+  cfg = scale_config(scale)
   rng = np.random.default_rng(386)
-  return tuple(rng.integers(0, 1 << 63, (rows, 32), dtype=np.uint64) for rows in (256, 8192))
+  return tuple(rng.integers(0, 1 << 63, (rows, 32), dtype=np.uint64) for rows in (cfg["n_tan_q"], cfg["n_tan_db"]))
 
 
 PILEUP_CONTIG_LEN = 100_000
 
 
-def pileup_inputs():
+def pileup_inputs(scale: str = "default"):
+  cfg = scale_config(scale)
   rng = np.random.default_rng(552)
   return tuple(
-    rng.integers(lo, hi, 2_000_000, dtype=np.int64) for lo, hi in ((0, PILEUP_CONTIG_LEN), (0, 4), (10, 42), (0, 2))
+    rng.integers(lo, hi, cfg["n_pileup"], dtype=np.int64)
+    for lo, hi in ((0, PILEUP_CONTIG_LEN), (0, 4), (10, 42), (0, 2))
   )
 
 

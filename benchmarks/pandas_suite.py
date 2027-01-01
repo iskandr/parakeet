@@ -50,6 +50,8 @@ SCALE_CONFIGS: dict[str, dict[str, int]] = {
     "n_align": 512,
     "n_short": 1_000,
     "n_long": 1_500,
+    "n_port": 16_000,
+    "n_ind": 16_000,
   },
   "default": {
     "n_gb": 500_000,
@@ -62,6 +64,8 @@ SCALE_CONFIGS: dict[str, dict[str, int]] = {
     "n_align": 4_096,
     "n_short": 64_000,
     "n_long": 96_000,
+    "n_port": 500_000,
+    "n_ind": 500_000,
   },
   "suite": {
     "n_gb": 5_000_000,
@@ -70,10 +74,12 @@ SCALE_CONFIGS: dict[str, dict[str, int]] = {
     "n_ts": 5_000_000,
     "n_str": 1_000_000,
     "n_cln": 2_000_000,
-    "n_dna": 50_000_000,
+    "n_dna": 200_000_000,
     "n_align": 65_536,
-    "n_short": 512_000,
-    "n_long": 768_000,
+    "n_short": 4_000_000,
+    "n_long": 6_000_000,
+    "n_port": 20_000_000,
+    "n_ind": 20_000_000,
   },
 }
 
@@ -931,10 +937,11 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
   )
   workloads["cut_groupby_500k"] = {"label": f"cut Binning + GroupBy ({n_gb:,} rows, 10 bins)", "arms": cut_arms}
 
-  # 10. Object-Oriented @par.record Portfolio Valuation (500,000 positions)
-  shares = rng.uniform(-500.0, 500.0, size=n_gb)
-  entry_px = rng.uniform(10.0, 400.0, size=n_gb)
-  live_px = entry_px * rng.uniform(0.92, 1.08, size=n_gb)
+  # 10. Object-Oriented @par.record Portfolio Valuation
+  n_port = cfg["n_port"]
+  shares = rng.uniform(-500.0, 500.0, size=n_port)
+  entry_px = rng.uniform(10.0, 400.0, size=n_port)
+  live_px = entry_px * rng.uniform(0.92, 1.08, size=n_port)
   shares_d, entry_px_d, live_px_d = _stage((shares, entry_px, live_px))
   ref_port = portfolio_eval_python(shares, entry_px, live_px, 0.0005, 1.05)
 
@@ -959,7 +966,10 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
   tbase.add_portfolio_baselines(
     port_arms, shares, entry_px, live_px, 0.0005, 1.05, ref_port, device=device, threads=threads, repeats=repeats
   )
-  workloads["record_portfolio_500k"] = {"label": f"@par.record Portfolio Class ({n_gb:,} positions)", "arms": port_arms}
+  workloads["record_portfolio_500k"] = {
+    "label": f"@par.record Portfolio Class ({n_port:,} positions)",
+    "arms": port_arms,
+  }
 
   # 11. Idiomatic Pythonic GC-content
   n_dna = cfg["n_dna"]
@@ -997,8 +1007,10 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
       )
 
     expected = native_query()
+    n_ind = cfg["n_ind"]
+    region_ind = (region % 3).astype(np.int8) if n_ind == n_gb else rng.integers(0, 3, size=n_ind, dtype=np.int8)
     frame_labels = pd.DataFrame(
-      {"region": pd.Categorical.from_codes(region % 3, categories=["east", "west", "central"])}
+      {"region": pd.Categorical.from_codes(region_ind, categories=["east", "west", "central"])}
     )
 
     def native_dummies():
@@ -1089,7 +1101,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
       frame_labels_ppd = ppd.from_pandas(frame_labels)
       frame_labels_ppd_d = _stage(frame_labels_ppd)
       workloads["indicator_columns"] = {
-        "label": f"Dictionary-encoded indicator columns ({n_gb:,} rows)",
+        "label": f"Dictionary-encoded indicator columns ({n_ind:,} rows)",
         "arms": {
           "Parakeet (parakeet.pandas)": _pk_bench(
             lambda: indicator_frame(frame_labels_ppd_d),
@@ -1121,7 +1133,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
       active=active,
       minimum=minimum,
       expected_query=expected,
-      region_codes=(region % 3).astype(np.int8),
+      region_codes=region_ind,
       expected_indicators=indicators,
       device=device,
       threads=threads,

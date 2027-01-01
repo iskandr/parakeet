@@ -12,7 +12,7 @@ from benchmarks.harness import make_scale_config, time_callable, write_json
 
 SCALE_CONFIGS: dict[str, dict[str, int]] = {
   "default": {"t1": 48, "lat1": 192, "lon1": 256, "t2": 96, "lat2": 128, "lon2": 96},
-  "suite": {"t1": 96, "lat1": 384, "lon1": 512, "t2": 192, "lat2": 256, "lon2": 192},
+  "suite": {"t1": 192, "lat1": 512, "lon1": 512, "t2": 512, "lat2": 512, "lon2": 384},
 }
 
 
@@ -22,6 +22,10 @@ def tendency(temperature, adjustment):
 
 def climate_blocks(temperature):
   return temperature.sel(time=slice("2021-01-02", "2021-01-07")).coarsen(lat=4, lon=3).mean()
+
+
+def climate_blocks_suite(temperature):
+  return temperature.sel(time=slice("2021-01-02", "2021-02-02")).coarsen(lat=4, lon=3).mean()
 
 
 @par.jit
@@ -122,11 +126,13 @@ def run(device, threads, repeats, *, scale: str = "default"):
     x2[::5, ::7, ::3] = np.nan
     dates = np.datetime64("2021-01-01T00", "h") + 3 * np.arange(len(x2))
     field2 = xr.DataArray(xp.asarray(x2), dims=("time", "lat", "lon"), coords={"time": dates}, name="temperature")
-    selected = (dates >= np.datetime64("2021-01-02")) & (dates < np.datetime64("2021-01-08"))
+    end_excl = np.datetime64("2021-02-03") if scale == "suite" else np.datetime64("2021-01-08")
+    blocks_fn = climate_blocks_suite if scale == "suite" else climate_blocks
+    selected = (dates >= np.datetime64("2021-01-02")) & (dates < end_excl)
     sel_lo = int(np.flatnonzero(selected)[0])
     sel_hi = int(np.flatnonzero(selected)[-1]) + 1
     expected = np.nanmean(x2[selected].astype(np.float64).reshape(-1, lat2 // 4, 4, lon2 // 3, 3), axis=(2, 4))
-    block_kernel = par.jit(climate_blocks)
+    block_kernel = par.jit(blocks_fn)
 
     def blocks():
       before = CudaDevice.get().launches if cuda else 0
@@ -160,7 +166,7 @@ def run(device, threads, repeats, *, scale: str = "default"):
         blocks_raw, check=lambda v: check_blocks_arr(par.to_host(v)), sync=sync, repeats=repeats
       ),
       "xarray with CuPy" if cuda else "xarray with NumPy": time_callable(
-        lambda: climate_blocks(field2), check=check_blocks, sync=sync, repeats=repeats
+        lambda: blocks_fn(field2), check=check_blocks, sync=sync, repeats=repeats
       ),
     }
 

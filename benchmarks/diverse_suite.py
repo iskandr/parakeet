@@ -468,9 +468,9 @@ def dtw_inputs():
   return xs, ys
 
 
-def viterbi_inputs():
+def viterbi_inputs(*, scale: str = "default"):
   rng = np.random.default_rng(5)
-  b_size, t_len, k = 2000, 128, 16
+  b_size, t_len, k = (8000, 128, 16) if scale == "suite" else (2000, 128, 16)
   init = rng.uniform(0.1, 1.0, size=k)
   log_init = np.log(init / init.sum())
   tr = rng.uniform(0.1, 1.0, size=(k, k))
@@ -1153,10 +1153,10 @@ def bench_dtw(repeats: int) -> dict:
   return {"label": "Batched Dynamic Time Warping (1,000 × 128)", "arms": arms}
 
 
-def bench_viterbi(repeats: int) -> dict:
-  print("\n[6/7] Batched HMM Viterbi Decoding (2,000 seqs x 128 steps x 16 states)")
-  log_init, log_trans, log_emit = viterbi_inputs()
+def bench_viterbi(repeats: int, *, scale: str = "default") -> dict:
+  log_init, log_trans, log_emit = viterbi_inputs(scale=scale)
   b_size, t_len, k = log_emit.shape
+  print(f"\n[6/7] Batched HMM Viterbi Decoding ({b_size:,} seqs x {t_len} steps x {k} states)")
   _np_viterbi = lambda: numpy_viterbi(log_init, log_trans, log_emit)  # noqa: E731
   ref_paths, ref_scores = _np_viterbi()
 
@@ -1263,7 +1263,7 @@ def bench_viterbi(repeats: int) -> dict:
 
     _record(arms, "JAX (jit + lax.scan)", _run_jax_vit, repeats, _verify)
 
-  return {"label": "Batched HMM Viterbi (2,000 × 128 × 16)", "arms": arms}
+  return {"label": f"Batched HMM Viterbi ({b_size:,} × {t_len} × {k})", "arms": arms}
 
 
 def bench_lorenz(repeats: int, *, scale: str = "default") -> dict:
@@ -1702,7 +1702,7 @@ def run_gpu_suite(repeats: int, *, scale: str = "default") -> dict:
 
   from benchmarks.graph_sequence_gpu import run_graph_sequence
 
-  workloads.update(run_graph_sequence(repeats))
+  workloads.update(run_graph_sequence(repeats, scale=scale))
   return {
     "machine": {"gpu": gpu_name, "cpu": platform.processor(), "cores": os.cpu_count()},
     "scale": scale,
@@ -1734,7 +1734,7 @@ def main() -> None:
         "sinkhorn_suite": bench_sinkhorn(args.repeats, scale="suite"),
         "logreg_suite": bench_logreg(args.repeats, scale="suite"),
         "dtw_1000x128": bench_dtw(args.repeats),
-        "viterbi_2000x128": bench_viterbi(args.repeats),
+        "viterbi_2000x128": bench_viterbi(args.repeats, scale="suite"),
         "lorenz_suite": bench_lorenz(args.repeats, scale="suite"),
       }
     else:
