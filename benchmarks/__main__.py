@@ -109,49 +109,46 @@ def cross_backend_audit(bundles_by_device: dict[str, dict]) -> dict:
   # Track whether a workload has at least one passing Parakeet arm on each device
   workload_passed: dict[tuple[str, str], set[str]] = {}
 
+  import math
+
+  dimensions = {}
   for device, bundle in bundles_by_device.items():
-    stages = bundle.get("stages", {})
-    for stage_name, stage_data in stages.items():
+    for stage_name, stage_data in bundle.get("stages", {}).items():
       for fail in _row_failures(stage_data, (stage_name,)):
         arm_failures.append({"device": device, **fail})
-      if not isinstance(stage_data, dict):
-        continue
-      if "rows" in stage_data:
-        for row in stage_data["rows"]:
-          if not isinstance(row, dict):
-            continue
-          method = str(row.get("method", ""))
-          if not method.lower().startswith("parakeet"):
-            continue
-          wkey = str(row.get("task", ""))
-          key = (stage_name, wkey, method)
-          parakeet_matrix.setdefault(key, {})[device] = row
-          if row.get("samples_ms") and not row.get("error"):
-            workload_passed.setdefault((stage_name, wkey), set()).add(device)
-      elif "workloads" in stage_data:
-        for raw_wkey, w in stage_data["workloads"].items():
-          if not isinstance(w, dict):
-            continue
-          wkey = str(raw_wkey).removesuffix("_gpu")
-          for arm_label, row in w.get("arms", {}).items():
-            if not isinstance(row, dict) or not str(arm_label).lower().startswith("parakeet"):
-              continue
-            key = (stage_name, wkey, str(arm_label))
-            parakeet_matrix.setdefault(key, {})[device] = row
-            if row.get("samples_ms") and not row.get("error"):
-              workload_passed.setdefault((stage_name, wkey), set()).add(device)
-      elif "configs" in stage_data:
-        for cname, arms in stage_data["configs"].items():
-          if not isinstance(arms, dict):
-            continue
-          for arm_label, row in arms.items():
-            if not isinstance(row, dict) or not str(arm_label).lower().startswith("parakeet"):
-              continue
-            wkey = str(cname)
-            key = (stage_name, wkey, str(arm_label))
-            parakeet_matrix.setdefault(key, {})[device] = row
-            if row.get("samples_ms") and not row.get("error"):
-              workload_passed.setdefault((stage_name, wkey), set()).add(device)
+      for wkey, label, row, shape in _measurements(stage_name, stage_data):
+        is_parakeet = label.lower().startswith("parakeet")
+        path = [stage_name, wkey, label]
+
+        def failure(reason):
+          arm_failures.append(
+            {"device": device, "path": path, "method": label, "task": wkey, "parakeet": is_parakeet, "error": reason}
+          )
+
+        if stage_name != "shape_reuse":
+          ref_device, ref_shape = dimensions.setdefault((stage_name, wkey), (device, shape))
+          if shape != ref_shape:
+            failure(f"shapes {shape} differ from {ref_device} {ref_shape}")
+        if not is_parakeet:
+          continue
+        key = (stage_name, wkey, label)
+        if stage_name != "shape_reuse":
+          if device in parakeet_matrix.setdefault(key, {}):
+            failure("duplicate measurement")
+          parakeet_matrix[key][device] = row
+        if row.get("error"):
+          continue
+        samples = row.get("samples_ms")
+        if (
+          not isinstance(samples, list)
+          or not samples
+          or not all(
+            isinstance(t, (float, int)) and not isinstance(t, bool) and math.isfinite(t) and t >= 0 for t in samples
+          )
+        ):
+          failure("missing or invalid samples_ms")
+        else:
+          workload_passed.setdefault((stage_name, wkey), set()).add(device)
 
   cross_backend_gaps = []
   if len(devices) > 1:
@@ -201,28 +198,40 @@ def _bundle_device_tier(device_label: str, bundle: dict) -> str:
   return "gpu" if any(tok in low for tok in ("gpu", "cuda", "a100", "h100", "l4")) else "cpu"
 
 
-def _iter_stage_workloads(stage_name: str, stage_data: dict):
-  """Yield ``(workload_key, arm_labels)`` pairs for any benchmark stage schema."""
-  if not isinstance(stage_data, dict):
+def _measurements(stage_name: str, data: dict):
+  """Yield workload, arm, unmodified measurement and dimensions before display formatting."""
+  if not isinstance(data, dict):
     return
-  if "rows" in stage_data and isinstance(stage_data["rows"], list):
-    by_task: dict[str, list[str]] = {}
-    for row in stage_data["rows"]:
-      if isinstance(row, dict) and row.get("task") and row.get("method"):
-        by_task.setdefault(str(row["task"]), []).append(str(row["method"]))
-    yield from sorted(by_task.items())
-  elif "workloads" in stage_data and isinstance(stage_data["workloads"], dict):
-    for raw_wkey, w in sorted(stage_data["workloads"].items()):
-      if isinstance(w, dict) and isinstance(w.get("arms"), dict):
-        yield str(raw_wkey).removesuffix("_gpu"), [str(k) for k in w["arms"]]
-  elif "datasets" in stage_data and isinstance(stage_data["datasets"], dict):
-    for dkey, arms in sorted(stage_data["datasets"].items()):
-      if isinstance(arms, dict):
-        yield str(dkey), [str(k) for k in arms]
-  elif "configs" in stage_data and isinstance(stage_data["configs"], dict):
-    for ckey, arms in sorted(stage_data["configs"].items()):
-      if isinstance(arms, dict):
-        yield str(ckey), [str(k) for k in arms]
+  for row in data.get("rows", ()):
+    if not isinstance(row, dict):
+      continue
+    if stage_name == "pairwise":
+      dims = tuple(row.get(k) for k in ("queries", "references", "features"))
+      yield str(dims), f"Parakeet {row.get('source')} {row.get('enabled')}", row, dims
+    elif row.get("task") and row.get("method"):
+      yield str(row["task"]), str(row["method"]), row, row.get("shapes")
+  for schema in ("workloads", "datasets", "configs"):
+    for name, item in data.get(schema, {}).items():
+      if not isinstance(item, dict):
+        continue
+      arms = item.get("arms", {}) if schema == "workloads" else item
+      if schema == "datasets":
+        dims = tuple(data.get(k) for k in ("n_samples", "n_features", "n_bins", "max_depth"))
+      elif schema == "configs":
+        dims = data.get("steps")
+      else:
+        dims = item.get("shapes")
+      for label, row in arms.items():
+        row = row if isinstance(row, dict) else {}
+        yield str(name).removesuffix("_gpu"), str(label), row, row.get("shapes", dims)
+
+
+def _iter_stage_workloads(stage_name: str, stage_data: dict):
+  by_task: dict[str, list[str]] = {}
+  for key, label, _, _ in _measurements(stage_name, stage_data):
+    if stage_name != "pairwise":
+      by_task.setdefault(key, []).append(label)
+  yield from sorted(by_task.items())
 
 
 def comparator_coverage_audit(bundles_by_device: dict[str, dict]) -> dict:
@@ -298,6 +307,10 @@ def _print_audit(paths: list[Path], *, strict: bool = False) -> int:
   print("=" * 72)
   print(f"Arm failures: {len(parity['arm_failures'])}")
   print(f"Cross-backend Parakeet parity gaps: {len(parity['cross_backend_gaps'])}")
+  for failure in parity["arm_failures"]:
+    print(f"  [{failure['device']}] {'.'.join(failure['path'])}: {failure['error']}")
+  for gap in parity["cross_backend_gaps"]:
+    print(f"  [{gap['failed_or_missing_on']}] {gap['stage']}.{gap['workload']}.{gap['arm']}: {gap['reason']}")
   print("\nComparator coverage summary:")
   for dev, stats in comp["summary"].items():
     print(

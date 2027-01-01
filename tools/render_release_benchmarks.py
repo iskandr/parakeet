@@ -16,7 +16,7 @@ from pathlib import Path
 from statistics import median
 
 from benchmarks.registry import BENCHMARKS
-from tools import gen_benchmark_figures as figures
+from tools import benchmark_charts as figures
 
 DOCS = Path(__file__).resolve().parents[1] / "docs"
 DEVICES = ("A100", "32-core CPU")
@@ -548,7 +548,7 @@ def render_guide(bundles, *, check=False):
 
 def validate_release(bundles, version, changelog):
   """Reject stale or mixed results before touching any published measurements."""
-  from benchmarks.__main__ import _row_failures
+  from benchmarks.__main__ import _row_failures, cross_backend_audit
 
   heading = re.search(r"^## (\S+)", changelog, re.M)
   if not heading or heading[1] != version:
@@ -586,6 +586,10 @@ def validate_release(bundles, version, changelog):
     missing = required.difference(bundle["stages"])
     if missing:
       raise ValueError(f"{device} release bundle is missing {sorted(missing)}")
+  audit = cross_backend_audit(dict(zip(("cuda", "cpu"), bundles, strict=True)))
+  for failures in audit.values():
+    if failures:
+      raise ValueError(f"Inconsistent release measurements: {failures[0]}")
 
 
 def main(*, check=False):

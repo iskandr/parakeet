@@ -122,3 +122,42 @@ def test_invalid_measurement_blocks_publication(bundles):
   bundles[0]["stages"]["pandas"]["error"] = "numeric mismatch"
   with pytest.raises(ValueError, match="pandas"):
     validate_release(bundles, version, f"## {version}")
+
+
+@pytest.mark.parametrize("mutation, detail", [("remove", "missing"), ("empty", "samples_ms"), ("shape", "shapes")])
+def test_strict_audit_and_publication_reject_incomplete_measurements(bundles, mutation, detail, tmp_path, capsys):
+  from benchmarks.__main__ import _print_audit
+
+  gpu, cpu = bundles
+  key = "Parakeet (pure BFS)"
+  if mutation == "remove":
+    del cpu["stages"]["trees"]["datasets"]["balanced"][key]
+  elif mutation == "empty":
+    for bundle in bundles:
+      bundle["stages"]["trees"]["datasets"]["balanced"][key]["samples_ms"] = []
+  else:
+    for row in cpu["stages"]["array"]["rows"]:
+      if row["task"] == "nn":
+        row["shapes"][0][0] //= 2
+  paths = [tmp_path / name for name in ("gpu.json", "cpu.json")]
+  for path, bundle in zip(paths, bundles, strict=True):
+    path.write_text(json.dumps(bundle))
+  assert _print_audit(paths, strict=True) == 1
+  with pytest.raises(ValueError) as err:
+    validate_release(bundles, gpu["release"][1:], (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+  for message in (capsys.readouterr().out, str(err.value)):
+    assert detail in message and ("nn" if mutation == "shape" else "balanced") in message
+    assert "cpu" in message or (mutation == "empty" and "cuda" in message)
+
+
+def test_historical_figures_are_isolated(tmp_path):
+  from tools.gen_benchmark_figures import generate_all
+
+  live = ROOT / "docs" / "assets"
+  with pytest.raises(ValueError, match="outside docs/assets"):
+    generate_all(out_dir=live)
+  (tmp_path / "suite-a100.json").write_text("must never be read")
+  (tmp_path / "suite-cpu32.json").write_text("must never be read")
+  written = generate_all(out_dir=tmp_path)
+  assert written and all(p.parent == tmp_path for p in written)
+  assert not any(p.name.startswith("suite-") for p in written)

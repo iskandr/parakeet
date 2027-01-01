@@ -27,11 +27,11 @@ def median_iqr(samples_ms: list[float]) -> tuple[float, float]:
   """Return ``(median_ms, iqr_ms)`` from a non-empty list of latency samples."""
   s = sorted(float(x) for x in samples_ms)
   med = float(statistics.median(s))
-  if len(s) >= 4:
-    q = statistics.quantiles(s, n=4)
+  if len(s) >= 2:
+    q = statistics.quantiles(s, n=4, method="inclusive")
     iqr = float(q[2] - q[0])
   else:
-    iqr = float(s[-1] - s[0]) if len(s) > 1 else 0.0
+    iqr = 0.0
   return med, iqr
 
 

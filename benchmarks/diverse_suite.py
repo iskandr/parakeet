@@ -18,9 +18,7 @@ import argparse
 import json
 import os
 import platform
-import statistics
 import sys
-import time
 from pathlib import Path
 
 import numpy as np
@@ -30,7 +28,7 @@ if str(ROOT) not in sys.path:
   sys.path.insert(0, str(ROOT))
 
 import parakeet as par
-from benchmarks.harness import parakeet_only_mode, time_first_call
+from benchmarks.harness import parakeet_only_mode, time_callable
 from examples.diverse_algorithms import (
   bilateral_filter_comp,
   bilateral_filter_par,
@@ -86,38 +84,9 @@ PARAKEET_VARIANTS: dict[str, tuple[tuple[str, object], ...]] = {
 
 
 def _time_fn(fn, repeats: int, sync=None) -> dict:
-  """Measure first-call (compile + run) time, then warmed median/IQR."""
-  out, first_s, compilation = time_first_call(fn, (lambda _: sync()) if sync is not None else None)
-  if first_s <= 2.0:
-    fn()
-    if sync is not None:
-      sync()
-  eff_repeats = max(1, int(repeats))
-  samples_ms: list[float] = []
-  while len(samples_ms) < eff_repeats:
-    t1 = time.perf_counter()
-    fn()
-    if sync is not None:
-      sync()
-    dt = time.perf_counter() - t1
-    samples_ms.append(dt * 1e3)
-    if len(samples_ms) == 1:
-      if dt > 10.0:
-        eff_repeats = 1
-      elif dt > 2.0:
-        eff_repeats = min(eff_repeats, 2)
-  samples_ms.sort()
-  med = statistics.median(samples_ms)
-  q1 = samples_ms[len(samples_ms) // 4]
-  q3 = samples_ms[(3 * len(samples_ms)) // 4]
-  return {
-    "first_call_compilation": compilation,
-    "first_call_s": round(first_s, 4),
-    "median_ms": round(med, 4),
-    "iqr_ms": round(q3 - q1, 4),
-    "samples_ms": [round(x, 4) for x in samples_ms],
-    "_out": out,
-  }
+  first = []
+  result = time_callable(fn, repeats=repeats, sync=sync, check=first.append)
+  return {**result, "_out": first[0]}
 
 
 def _strip_out(arm: dict) -> dict:

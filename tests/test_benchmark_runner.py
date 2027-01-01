@@ -707,3 +707,24 @@ def test_benchmark_fairness_and_jax_showcase_precision():
   assert "out_host = par.to_host(out)" in pandas_src
   showcase_src = Path("benchmarks/gpu_showcase.py").read_text(encoding="utf-8")
   assert "jax.lax.Precision.HIGHEST" in showcase_src
+
+
+def test_common_sampling_window_and_quartiles(monkeypatch):
+  from types import SimpleNamespace
+  from benchmarks import bio_head_to_head, diverse_suite, harness
+
+  monkeypatch.setenv("PARAKEET_BENCH_MIN_WINDOW_S", "0.0075")
+  for wrapper in (harness.time_callable, bio_head_to_head._bench, bio_head_to_head._bench_gpu, diverse_suite._time_fn):
+    for repeats, expected in ((1, [5, 1, 2]), (5, [5, 1, 2, 4, 3])):
+      clock = iter([0, 0.005, 0.01, 0.011, 0.020, 0.022, 0.030, 0.034, 0.040, 0.043])
+      monkeypatch.setattr(harness, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
+      monkeypatch.setattr(harness, "time_first_call", lambda fn, sync=None: ("first", 0, {}))
+      syncs = []
+      options = {"sync": lambda: syncs.append(1)} if wrapper == bio_head_to_head._bench_gpu else {}
+      result = wrapper(lambda: "later", repeats=repeats, **options)
+      assert result["samples_ms"] == expected
+      assert result["iqr_ms"] == 2
+      if options:
+        assert len(syncs) == 1 + len(expected)
+      if wrapper == diverse_suite._time_fn:
+        assert result["_out"] == "first"
