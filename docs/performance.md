@@ -44,7 +44,10 @@ the binary. A prepared kernel can run again without a cache lookup.
 Measurements cover the current context and the time spent waiting for its
 compiler workers. Independent calls on unrelated threads are excluded.
 
-Processes sharing a cache [serialize updates to each specialization index](https://github.com/iskandr/parakeet/blob/v2.6.0/parakeet/backends/spec_cache.py#L2773).
+Processes sharing a cache [serialize updates to each specialization index](https://github.com/iskandr/parakeet/blob/07336d43/parakeet/backends/spec_cache.py#L2835).
+Publication and eviction share a pool of 64 index locks. Before removing
+a candidate, eviction checks under the lock that the file is still the
+one selected for removal.
 Readers can continue using the last published index while another process
 compiles a new specialization. Publication is best effort. A missed write
 can cause a later call to compile again.

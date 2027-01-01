@@ -160,6 +160,10 @@ Select the CUDA kernel compiler via `par.config.cuda_compiler` or
   `cuda-static` gate across `sm_80`, `sm_90a`, and `sm_100a`), falling back
   cleanly to NVRTC for matrix-unit Tensor Core and
   [`MonoidalTilePlan`](ir-reference.md#parakeet.syntax.ir.MonoidalTilePlan) kernels.
+  The [direct PTX emitter](https://github.com/iskandr/parakeet/blob/07336d43/parakeet/backends/kernel_emit_ptx.py)
+  keeps block-local declarations private to their scope. A conditional
+  assignment to an outer variable preserves its previous value when
+  the branch does not run.
 * **`"nvcc"`:** compiles via standalone `nvcc --cubin -O3` when installed on
   `PATH`.
 
@@ -384,6 +388,11 @@ On CUDA, **live out-of-core memory budgeting is enabled by default** via
 with par.options(backend="cuda", memory_budget="4GiB"):
   out = my_kernel(huge_x)
 ```
+
+[Streaming an elementwise result](https://github.com/iskandr/parakeet/blob/07336d43/parakeet/transforms/memory_budget.py)
+preserves its container structure. A function returning
+`{"a": x + 1, "b": (x, x + 2)}` still returns a dictionary with three
+array leaves when the input is processed in chunks.
 
 When estimated peak bytes exceed the active memory budget:
 

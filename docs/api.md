@@ -452,6 +452,16 @@ node class.
 
 ## Neural-network helpers, optimizers, trees & containers
 
+[Scaled dot-product attention](#parakeet.nn.scaled_dot_product_attention)
+uses an upper-left causal mask. For two queries and three keys, the first
+query can read key 0 and the second can read keys 0 and 1. An additional
+boolean mask can exclude more keys. A row with no allowed keys returns zeros.
+
+For [layer normalization](#parakeet.nn.layer_norm) and
+[RMS normalization](#parakeet.nn.rms_norm), a vector parameter indexes
+the selected axis. On a 2 × 3 input, `axis=0` takes a length-two gain,
+one scale per row. [Implementation](https://github.com/iskandr/parakeet/blob/07336d43/parakeet/nn.py#L55).
+
 ::: parakeet.nn
     options:
       members: [Module, Linear, LayerNorm, Embedding, MLP, CausalSelfAttention, TransformerBlock, relu, gelu, silu, softmax, log_softmax, layer_norm, rms_norm, causal_mask, scaled_dot_product_attention, cross_entropy]
@@ -487,6 +497,12 @@ the offending row. [Input conversion](https://github.com/iskandr/parakeet/blob/v
 ::: parakeet.EncodedArray
 
 ::: parakeet.BitPackedArray
+
+A [packed slice](https://github.com/iskandr/parakeet/blob/07336d43/parakeet/packed.py)
+with a fixed unit step shares the original storage. A compiled slice
+whose step is supplied at runtime returns unpacked values even for step
+one. For example, `view[::-2]` reads every other item in reverse order.
+A zero step raises `ValueError`.
 
 ::: parakeet.FrozenHashTable
 

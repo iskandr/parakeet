@@ -134,6 +134,16 @@ flat destination index. When an update omits `target`, it uses the enclosing
 operation’s index. Cloning preserves the override, destination size, mask
 and scheduling hint. See the [reconstruction helper](https://github.com/iskandr/parakeet/blob/v2.6.0/parakeet/ssa/analysis.py).
 
+[Fusion](https://github.com/iskandr/parakeet/blob/07336d43/parakeet/transforms/fusion.py#L2847)
+keeps updates separate if one explicitly reads a destination written by
+the other. A fused target can depend on a local variable. Its definition
+must precede the destination calculation in the combined loop.
+
+A [buffer export](https://github.com/iskandr/parakeet/blob/07336d43/parakeet/ssa/bufferize.py)
+can share storage only when its layout matches and later writes preserve
+the live value. A strided view can require a copy even when its shape
+matches the destination.
+
 ::: parakeet.syntax.ir.IndexTile
 
 ::: parakeet.syntax.ir.OpSchedule

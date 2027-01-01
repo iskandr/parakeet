@@ -159,6 +159,11 @@ The check compares return types, values and changes to positional array
 arguments. It executes the function several times, so avoid external side
 effects. Repeat it for the shapes, dtypes and boundary cases that matter.
 
+For indexed updates, [the compiler checks the stored result](https://github.com/iskandr/parakeet/blob/07336d43/parakeet/lib/numpy_lib.py#L1961)
+including any conversion back to the destination dtype. A floating-point
+update to an integer array can lose a fraction at each store. Combining
+partial results in a different order can therefore change the answer.
+
 Fusion checks the actual combiner and its domain assumptions. For instance,
 factoring a fractional power requires evidence that its base is positive.
 An earlier specialization with an integer exponent cannot supply that evidence.
