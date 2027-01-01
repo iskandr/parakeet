@@ -750,3 +750,29 @@ def test_alignment_benchmark_schema_and_parity(monkeypatch, tmp_path, capsys):
     assert not workload.arms[DEVICES[0]]
     assert len(workload.arms[DEVICES[1]]) == 2
     assert all(arm["samples_ms"] for arm in workload.arms[DEVICES[1]].values())
+
+
+def test_poisson_sweep_and_residual_sensitivity():
+  import numpy as np
+  import parakeet as par
+  from benchmarks import wavefront_stencils as w
+
+  rng = np.random.default_rng(323)
+  with par.options(backend="multicore", num_threads=2):
+    for shape in ((1, 1, 1), (3, 5, 2), (4, 5, 7)):
+      x = rng.standard_normal(shape).astype("f")
+      dx = rng.standard_normal(shape).astype("f")
+      for fn in (w.sweep, w.sweep_loop):
+        np.testing.assert_allclose(fn(x), w.reference(x), atol=1e-6)
+      for fn in (w.sweep_jvp, w.sweep_loop_jvp):
+        np.testing.assert_allclose(fn(x, dx), (w.reference(x), w.reference(dx)), atol=1e-6)
+
+
+def test_document_frequency_counts_distinct_documents_and_absent_terms():
+  import numpy as np
+  from benchmarks.local_containers import grouped_queries, vectorized
+
+  args = (np.array([1, 1, 2, 1]), np.array([3, 3, 7, 6]), np.array([0, 1, 2, 1]))
+  expected = [0, 2, 1, 2]
+  np.testing.assert_array_equal(grouped_queries(*args), expected)
+  np.testing.assert_array_equal(vectorized(np, *args, 8, 3), expected)

@@ -60,35 +60,39 @@ def cases(scale: str = "default"):
   cfg = make_scale_config(scale, SCALE_CONFIGS)
   rng = np.random.default_rng(173)
   cw = cfg["chain_w"]
-  matrices = tuple(rng.normal(0, 1 / np.sqrt(cw), size=(cw, cw)).astype("f") for _ in range(4))
+  # Propagate a terminal reward through four consecutive Markov transitions.
+  matrices = tuple(rng.random((cw, cw), dtype=np.float32) for _ in range(4))
+  for matrix in matrices:
+    matrix /= matrix.sum(axis=1, keepdims=True)
   v = rng.standard_normal(cw).astype("f")
   expected = v.astype("d")
   for a in reversed(matrices):
     expected = a.astype("d") @ expected
-  yield chain, f"Four matrix factors and one vector (width {cw:,})", (*matrices, v), expected
+  yield chain, f"Four-step expected reward ({cw:,} states)", (*matrices, v), expected
   dims = cfg["path_d0"], cfg["path_d1"], cfg["path_d2"]
-  a, b, z = (rng.random(s) < 0.005 for s in (dims[:2], dims[1:], dims[2]))
+  a, b = (rng.random(s) < 0.005 for s in (dims[:2], dims[1:]))
+  z = rng.random(dims[2]) < 0.04
   yield (
     reachable,
-    f"Boolean reachability ({dims[0]:,} × {dims[1]:,} × {dims[2]:,})",
+    f"Two-hop paths to active destinations ({dims[0]:,} × {dims[1]:,} × {dims[2]:,})",
     (a, b, z),
     np.any(a & np.any(b & z, axis=1), axis=1),
   )
-  a, b, z = (rng.integers(-1024, 1024, size=s, dtype="i") for s in (dims[:2], dims[1:], dims[2]))
+  a, b, z = (rng.integers(1, 1025, size=s, dtype="i") for s in (dims[:2], dims[1:], dims[2]))
   yield (
     bottleneck,
-    f"Minimum bottleneck cost ({dims[0]:,} × {dims[1]:,} × {dims[2]:,})",
+    f"Routes with the lowest peak delay ({dims[0]:,} × {dims[1]:,} × {dims[2]:,})",
     (a, b, z),
     np.minimum.reduce(np.maximum(a, np.minimum.reduce(np.maximum(b, z), axis=1)), axis=1),
   )
   p_in = cfg["proj_in"]
   p_rows = cfg["proj_rows"]
-  widths = (p_in, (p_in * 3) // 4 + 1, p_in // 2)
+  widths = (p_in, p_in // 2, p_in // 2)
   weights = tuple(rng.normal(0, 1 / np.sqrt(p_in), size=(p_in, n)).astype("f") for n in widths)
   x = rng.normal(size=(p_rows, p_in)).astype("f")
   yield (
     projections,
-    f"Shared input projections ({p_rows:,} rows, widths {widths[0]} / {widths[1]} / {widths[2]})",
+    f"Grouped-query Q/K/V ({p_rows:,} tokens, widths {widths[0]}/{widths[1]}/{widths[2]})",
     (x, *weights),
     tuple(x @ w for w in weights),
   )
@@ -218,7 +222,7 @@ def measure_projected_moments(device, threads, repeats, *, scale: str = "default
       arms["Numba (parallel)"] = time_callable(lambda: _nb_pm(*host), repeats=repeats, check=check)
     except ImportError:
       pass
-  return {"label": f"Two projected moments ({shape[0]} × {shape[1]} × {shape[2]})", "arms": arms}
+  return {"label": f"Least-squares cross-products per feature ({shape[0]} × {shape[1]} × {shape[2]})", "arms": arms}
 
 
 def run(device, threads, repeats, *, scale: str = "default"):

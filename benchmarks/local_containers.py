@@ -1,4 +1,4 @@
-"""Build a deduplicated posting index and query it in one compiled call."""
+"""Index term occurrences and look up document frequencies for query terms."""
 
 from __future__ import annotations
 
@@ -22,12 +22,12 @@ def grouped_queries(keys, values, queries):
   postings = defaultdict(set)
   for i in range(len(keys)):
     postings[keys[i]].add(values[i])
-  return par.map(lambda key: np.sum(postings.get(key, ())), queries)
+  return par.map(lambda key: len(postings.get(key, ())), queries)
 
 
 def vectorized(xp, keys, values, queries, width, groups):
   pairs = xp.unique(keys * width + values)
-  totals = xp.bincount(pairs // width, weights=pairs % width, minlength=groups)
+  totals = xp.bincount(pairs // width, minlength=groups)
   return totals[queries].astype(xp.int64)
 
 
@@ -41,7 +41,7 @@ def run(device, threads, repeats, *, scale: str = "default"):
   postings = defaultdict(set)
   for key, item in zip(keys, values, strict=True):
     postings[key].add(item)
-  expected = np.array([sum(postings.get(k, ())) for k in queries], dtype=np.int64)
+  expected = np.array([len(postings.get(k, ())) for k in queries], dtype=np.int64)
   cuda = device == "cuda"
   if cuda:
     import cupy as xp
@@ -89,7 +89,6 @@ def run(device, threads, repeats, *, scale: str = "default"):
       pairs = torch.unique(t_k * width + t_v)
       totals = torch.bincount(
         torch.div(pairs, width, rounding_mode="floor"),
-        weights=(pairs % width).to(torch.float64),
         minlength=groups,
       )
       out = totals[t_q].to(torch.int64)
@@ -110,7 +109,7 @@ def run(device, threads, repeats, *, scale: str = "default"):
     def _jx_postings(k_arr, v_arr, q_arr):
       pairs = jnp.sort(k_arr * width + v_arr)
       is_new = jnp.concatenate((jnp.ones(1, dtype=jnp.bool_), pairs[1:] != pairs[:-1]))
-      vals = jnp.where(is_new, pairs % width, jnp.int64(0))
+      vals = is_new.astype(jnp.int64)
       totals = jax.ops.segment_sum(vals, pairs // width, num_segments=groups)
       return totals[q_arr]
 
@@ -148,7 +147,7 @@ def run(device, threads, repeats, *, scale: str = "default"):
             for c in range(chunks):
               seen |= tables[c, g, w]
             if seen:
-              acc += np.int64(w)
+              acc += np.int64(1)
           totals[g] = acc
         out = np.empty(len(q_arr), dtype=np.int64)
         for i in numba.prange(len(q_arr)):
@@ -164,7 +163,7 @@ def run(device, threads, repeats, *, scale: str = "default"):
   return {
     "workloads": {
       "postings": {
-        "label": f"Posting index from host arrays ({cfg['entries']:,} entries × {cfg['queries']:,} queries)",
+        "label": f"Document frequency ({cfg['entries']:,} term occurrences, {cfg['queries']:,} queries)",
         "arms": arms,
       }
     }

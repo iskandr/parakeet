@@ -18,6 +18,15 @@ extract three BAM tags. The two timings separate projection from tag extraction.
 The default input uses 2k reads and eight loci. The runner compares both
 Parakeet backends with Numba and Python and verifies every output field.
 
+## Workloads and compiler comparisons
+
+- The Poisson benchmark computes a Gauss-Seidel correction on a 3D grid and checks its sensitivity against an independent float64 calculation.
+- The sequence benchmark reads 32-base windows from a two-bit reference. Document-frequency queries count distinct documents containing a term, including queries without matches.
+- Matrix and graph workloads propagate rewards through four Markov transitions, find two-hop routes, and project grouped-query attention inputs. The activation and key projections use different widths.
+- The dictionary benchmark finds orders that shipped or await pickup. Null status matches neither condition.
+
+The full report keeps tiling and shape-reuse measurements in the appendix. The highlights page links to the corresponding workloads in the full report.
+
 ## Running locally
 
 ```bash

@@ -63,54 +63,6 @@ L2 index. Blocked JAX processes 128 queries at a time.
 
 <!-- end measurements -->
 
-### Scaling nearest-neighbor search {#scaling-exact-1-nn-with-reference-count}
-
-The A100 runs the same queries with and without tiling. Both paths check
-the exact indices with BLAS and tensor cores disabled.
-
-<!-- measurements pairwise -->
-
-#### Exact 1-NN · 1,024 reference points
-
-1,024 queries × 32 features
-
-![Exact 1-NN · 1,024 reference points](assets/release/pairwise-1024.svg)
-
-| Implementation | A100 median (ms) | A100 first call (s) | Temporary global storage (KiB) | Shared score tile (KiB/block) |
-|---|---:|---:|---:|---:|
-| Parakeet (NumPy style) · untiled | 7.516 | — | 0.0 | 0.0 |
-| Parakeet (NumPy style) · tiled | 0.685 | — | 192.0 | 16.0 |
-| Parakeet (combinators) · untiled | 7.667 | — | 12.0 | 0.0 |
-| Parakeet (combinators) · tiled | 0.753 | — | 192.0 | 16.0 |
-
-#### Exact 1-NN · 4,096 reference points
-
-1,024 queries × 32 features
-
-![Exact 1-NN · 4,096 reference points](assets/release/pairwise-4096.svg)
-
-| Implementation | A100 median (ms) | A100 first call (s) | Temporary global storage (KiB) | Shared score tile (KiB/block) |
-|---|---:|---:|---:|---:|
-| Parakeet (NumPy style) · untiled | 28.321 | — | 0.0 | 0.0 |
-| Parakeet (NumPy style) · tiled | 0.733 | — | 792.0 | 16.0 |
-| Parakeet (combinators) · untiled | 28.430 | — | 12.0 | 0.0 |
-| Parakeet (combinators) · tiled | 0.778 | — | 792.0 | 16.0 |
-
-#### Exact 1-NN · 16,384 reference points
-
-1,024 queries × 32 features
-
-![Exact 1-NN · 16,384 reference points](assets/release/pairwise-16384.svg)
-
-| Implementation | A100 median (ms) | A100 first call (s) | Temporary global storage (KiB) | Shared score tile (KiB/block) |
-|---|---:|---:|---:|---:|
-| Parakeet (NumPy style) · untiled | 111.099 | — | 0.0 | 0.0 |
-| Parakeet (NumPy style) · tiled | 1.114 | — | 3,168.0 | 16.0 |
-| Parakeet (combinators) · untiled | 111.644 | — | 12.0 | 0.0 |
-| Parakeet (combinators) · tiled | 1.023 | — | 3,168.0 | 16.0 |
-
-<!-- end measurements -->
-
 ## Gaussian kernel regression {#gaussian-rbf-kernel-regression}
 
 Average the training targets using distance-based weights. The CUDA
@@ -2371,7 +2323,57 @@ nested fields. The checks use NumPy for structural positions and Python’s
 
 <!-- end measurements -->
 
-## First calls and shape reuse {#cold-compile-times-first-call-vs-warmed-runtime}
+## Appendix · Compiler measurements
+
+### Scaling nearest-neighbor search {#scaling-exact-1-nn-with-reference-count}
+
+The A100 runs the same queries with and without tiling. Both paths check
+the exact indices with BLAS and tensor cores disabled.
+
+<!-- measurements pairwise -->
+
+#### Exact 1-NN · 1,024 reference points
+
+1,024 queries × 32 features
+
+![Exact 1-NN · 1,024 reference points](assets/release/pairwise-1024.svg)
+
+| Implementation | A100 median (ms) | A100 first call (s) | Temporary global storage (KiB) | Shared score tile (KiB/block) |
+|---|---:|---:|---:|---:|
+| Parakeet (NumPy style) · untiled | 7.516 | — | 0.0 | 0.0 |
+| Parakeet (NumPy style) · tiled | 0.685 | — | 192.0 | 16.0 |
+| Parakeet (combinators) · untiled | 7.667 | — | 12.0 | 0.0 |
+| Parakeet (combinators) · tiled | 0.753 | — | 192.0 | 16.0 |
+
+#### Exact 1-NN · 4,096 reference points
+
+1,024 queries × 32 features
+
+![Exact 1-NN · 4,096 reference points](assets/release/pairwise-4096.svg)
+
+| Implementation | A100 median (ms) | A100 first call (s) | Temporary global storage (KiB) | Shared score tile (KiB/block) |
+|---|---:|---:|---:|---:|
+| Parakeet (NumPy style) · untiled | 28.321 | — | 0.0 | 0.0 |
+| Parakeet (NumPy style) · tiled | 0.733 | — | 792.0 | 16.0 |
+| Parakeet (combinators) · untiled | 28.430 | — | 12.0 | 0.0 |
+| Parakeet (combinators) · tiled | 0.778 | — | 792.0 | 16.0 |
+
+#### Exact 1-NN · 16,384 reference points
+
+1,024 queries × 32 features
+
+![Exact 1-NN · 16,384 reference points](assets/release/pairwise-16384.svg)
+
+| Implementation | A100 median (ms) | A100 first call (s) | Temporary global storage (KiB) | Shared score tile (KiB/block) |
+|---|---:|---:|---:|---:|
+| Parakeet (NumPy style) · untiled | 111.099 | — | 0.0 | 0.0 |
+| Parakeet (NumPy style) · tiled | 1.114 | — | 3,168.0 | 16.0 |
+| Parakeet (combinators) · untiled | 111.644 | — | 12.0 | 0.0 |
+| Parakeet (combinators) · tiled | 1.023 | — | 3,168.0 | 16.0 |
+
+<!-- end measurements -->
+
+### First calls and shape reuse {#cold-compile-times-first-call-vs-warmed-runtime}
 
 Successive shapes run in one CPU process. A first call at a new shape
 includes compilation only if it needs a new specialization.
