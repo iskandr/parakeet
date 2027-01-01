@@ -1301,12 +1301,48 @@ def load_c_bridge(
 PARFOR_TYPE = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64)
 
 
+def _darwin_images() -> list[str]:
+  """Return the images loaded in this process, including locally scoped libraries."""
+  import ctypes.util
+
+  if hasattr(ctypes.util, "dllist"):
+    return ctypes.util.dllist()
+  # Python < 3.14 has no ctypes.util.dllist. Use the same dyld enumeration.
+  dyld = ctypes.CDLL(None)
+  count = dyld._dyld_image_count
+  count.restype = ctypes.c_uint32
+  get_name = dyld._dyld_get_image_name
+  get_name.argtypes = [ctypes.c_uint32]
+  get_name.restype = ctypes.c_char_p
+  return [os.fsdecode(name) for i in range(count()) if (name := get_name(i))]
+
+
+def _darwin_loaded_openmp() -> Path | None:
+  runtimes = {
+    _path_key(Path(name))
+    for name in _darwin_images()
+    if os.path.basename(name).startswith(("libomp.", "libiomp5.")) and name.endswith(".dylib")
+  }
+  if len(runtimes) > 1:
+    raise BackendUnavailable("multiple OpenMP runtimes are already loaded in this process")
+  return next(iter(runtimes), None)
+
+
 def _openmp_flags(tc: Toolchain) -> list[tuple[str, ...]]:
   if tc.kind == "msvc":
     return [("/openmp",)]
   options: list[tuple[str, ...]] = [("-fopenmp",)]
   if sys.platform == "darwin":
     prefixes = [os.environ.get("CONDA_PREFIX"), "/opt/homebrew/opt/libomp", "/usr/local/opt/libomp"]
+    # A wheel may have loaded a private LLVM OpenMP runtime. Even the
+    # self-test can abort the process if a second runtime is initialized.
+    loaded = _darwin_loaded_openmp() if tc.kind == "clang" else None
+    if loaded is not None:
+      prefixes.insert(0, str(loaded.parent.parent))
+      include = next((Path(p) / "include" for p in prefixes if p and (Path(p) / "include/omp.h").is_file()), None)
+      headers = (f"-I{include}",) if include is not None else ()
+      # Do not retry with a different library if this link fails.
+      return [("-Xclang", "-fopenmp", *headers, str(loaded), "-Xlinker", "-rpath", "-Xlinker", str(loaded.parent))]
     for p in prefixes:
       if p and os.path.exists(os.path.join(p, "include", "omp.h")):
         lib = os.path.join(p, "lib")

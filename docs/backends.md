@@ -15,7 +15,12 @@ how parallel loops, matrix contractions, and device memory execute.
 | `"gpu"` | `"metal"` on macOS, `"cuda"` elsewhere | Portable GPU shorthand |
 | `"python"` | Uncompiled Python | Runs the original function for debugging |
 
-Inspect available backends and hardware profile:
+On macOS with Clang, backend discovery reuses a loaded LLVM OpenMP library,
+including one supplied by a Python package. Initializing two copies can
+abort the process. If the library cannot be linked, the other CPU backends
+remain available.
+
+To inspect the available backends and hardware profile, run
 
 ```python
 import parakeet as par
