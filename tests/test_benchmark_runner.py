@@ -776,3 +776,49 @@ def test_document_frequency_counts_distinct_documents_and_absent_terms():
   expected = [0, 2, 1, 2]
   np.testing.assert_array_equal(grouped_queries(*args), expected)
   np.testing.assert_array_equal(vectorized(np, *args, 8, 3), expected)
+
+
+@pytest.mark.parametrize(
+  "duration, repeats, expected",
+  [(0.004, 1, [3, 4, 5]), (3.0, 5, [2, 3]), (12.0, 5, [2])],
+)
+def test_launch_counts_match_actual_samples(monkeypatch, duration, repeats, expected):
+  from types import SimpleNamespace
+
+  from benchmarks import harness
+
+  device = SimpleNamespace(launches=0)
+  calls = []
+  monkeypatch.setattr(harness, "time", SimpleNamespace(perf_counter=lambda: len(calls) * duration))
+
+  def run():
+    calls.append(1)
+    device.launches += len(calls)
+    return len(calls)
+
+  def check(first):
+    assert first == 1
+    device.launches += 100  # validation work is excluded
+
+  result = harness.time_callable(run, repeats=repeats, min_window_s=0.011, cuda_device=device, check=check)
+  assert result["launches_per_sample"] == expected
+  assert len(result["samples_ms"]) == len(expected)
+  assert result["launches_per_call"] == sum(expected) / len(expected)
+
+
+@pytest.mark.parametrize("missing", [1, 2, 3])
+def test_cuda_sampling_does_not_hide_fallback(missing):
+  from types import SimpleNamespace
+
+  from benchmarks import harness
+
+  device = SimpleNamespace(launches=0)
+  calls = []
+
+  def run():
+    calls.append(1)
+    if len(calls) != missing:
+      device.launches += 10
+
+  with pytest.raises(AssertionError, match="issued no kernel"):
+    harness.time_callable(run, repeats=2, cuda_device=device)

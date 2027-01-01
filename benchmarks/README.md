@@ -35,7 +35,10 @@ and interquartile range. Quartiles use inclusive linear interpolation, the
 same convention as NumPy's default percentile method. A single sample has
 zero spread. Set `--min-window-s` to collect additional samples for short
 calls. The sampler caps long calls to bound the time spent on slow baselines.
-Archived measurements retain the quartile convention used when recorded.
+When a CUDA workload records launches, each count matches one timed sample.
+The mean excludes compilation, verification and warmup calls. A call that
+issues no kernel fails verification. Archived measurements retain the
+statistics recorded at the time.
 
 ## Running locally
 

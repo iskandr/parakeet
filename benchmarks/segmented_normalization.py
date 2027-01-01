@@ -78,20 +78,9 @@ def run(device, threads, repeats, *, scale: str = "default"):
     backend="cuda" if cuda else "multicore", num_threads=threads, device_threshold=1, device_fallback="error"
   ):
     args = tuple(par.to_device(x, backend="cuda") for x in host) if cuda else host
-    before = CudaDevice.get().launches if cuda else 0
-    result = time_callable(lambda: compiled(*args), repeats=repeats, sync=sync, check=check)
-    if cuda:
-      count = CudaDevice.get().launches - before
-      if count < repeats + 2:
-        raise AssertionError("expected CUDA kernels on every pooling call")
-      result["launches_per_call"] = count / (repeats + 2)
-    before_n = CudaDevice.get().launches if cuda else 0
-    result_np = time_callable(lambda: compiled_np(*args), repeats=repeats, sync=sync, check=check)
-    if cuda:
-      count_n = CudaDevice.get().launches - before_n
-      if count_n < repeats + 2:
-        raise AssertionError("expected CUDA kernels on every NumPy pooling call")
-      result_np["launches_per_call"] = count_n / (repeats + 2)
+    gpu = CudaDevice.get() if cuda else None
+    result = time_callable(lambda: compiled(*args), repeats=repeats, sync=sync, check=check, cuda_device=gpu)
+    result_np = time_callable(lambda: compiled_np(*args), repeats=repeats, sync=sync, check=check, cuda_device=gpu)
 
   arms = {"Parakeet": result, "Parakeet (NumPy np.maximum.at + np.add.at)": result_np}
   target = jax.devices("gpu" if cuda else "cpu")[0]

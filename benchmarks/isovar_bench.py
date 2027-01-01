@@ -542,12 +542,11 @@ def _check_python_result(actual, ref):
     )
 
 
-def _joint_arm(data, cli, reference):
-
+def _pipeline_arm(data, cli, reference, kernel):
   from benchmarks.harness import time_callable
 
   cuda = cli.device == "cuda"
-  sync = None
+  sync = gpu = None
   if cuda:
     import cupy as cp
 
@@ -555,68 +554,24 @@ def _joint_arm(data, cli, reference):
 
     gpu = CudaDevice.get()
     sync = cp.cuda.Stream.null.synchronize
-  kernel = par.jit(run_isovar_parakeet)
-  launches = []
-
-  def run():
-    before = gpu.launches if cuda else 0
-    output = kernel(data)
-    if cuda:
-      launches.append(gpu.launches - before)
-      if not launches[-1]:
-        raise AssertionError("CUDA pipeline issued no kernel")
-    return output
-
   with par.options(
     backend="cuda" if cuda else "multicore", num_threads=cli.threads, device_fallback="error", device_threshold=1
   ):
-    stats = time_callable(
-      run,
+    return time_callable(
+      lambda: kernel(data),
       repeats=cli.repeats,
       sync=sync,
       check=lambda out: _check_python_result(out, reference),
+      cuda_device=gpu,
     )
-  if launches:
-    stats["launches_per_sample"] = launches[-cli.repeats :]
-  return stats
+
+
+def _joint_arm(data, cli, reference):
+  return _pipeline_arm(data, cli, reference, par.jit(run_isovar_parakeet))
 
 
 def _staged_arm(data, cli, reference):
-  from benchmarks.harness import time_callable
-
-  cuda = cli.device == "cuda"
-  sync = None
-  gpu = None
-  if cuda:
-    import cupy as cp
-
-    from parakeet.backends.cuda import CudaDevice
-
-    gpu = CudaDevice.get()
-    sync = cp.cuda.Stream.null.synchronize
-  launches: list[int] = []
-
-  def run():
-    before = gpu.launches if cuda else 0
-    out = run_isovar_parakeet(data)
-    if cuda:
-      launches.append(gpu.launches - before)
-      if launches[-1] <= 0:
-        raise AssertionError("CUDA staged isovar pipeline issued no kernel")
-    return out
-
-  with par.options(
-    backend="cuda" if cuda else "multicore", num_threads=cli.threads, device_fallback="error", device_threshold=1
-  ):
-    stats = time_callable(
-      run,
-      repeats=cli.repeats,
-      sync=sync,
-      check=lambda out: _check_python_result(out, reference),
-    )
-  if launches:
-    stats["launches_per_sample"] = launches[-cli.repeats :]
-  return stats
+  return _pipeline_arm(data, cli, reference, run_isovar_parakeet)
 
 
 def _cpu_arms(data, cli):

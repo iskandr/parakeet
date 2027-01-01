@@ -154,6 +154,12 @@ def test_historical_figures_are_isolated(tmp_path):
   from tools.gen_benchmark_figures import generate_all
 
   live = ROOT / "docs" / "assets"
+
+  def charts():
+    return {p.relative_to(live): p.read_bytes() for p in live.rglob("*.svg")}
+
+  originals = charts()
+  assert originals
   with pytest.raises(ValueError, match="outside docs/assets"):
     generate_all(out_dir=live)
   (tmp_path / "suite-a100.json").write_text("must never be read")
@@ -161,6 +167,7 @@ def test_historical_figures_are_isolated(tmp_path):
   written = generate_all(out_dir=tmp_path)
   assert written and all(p.parent == tmp_path for p in written)
   assert not any(p.name.startswith("suite-") for p in written)
+  assert charts() == originals
 
 
 def test_compiler_diagnostics_are_in_the_appendix():

@@ -138,7 +138,6 @@ def measure_projected_moments(device, threads, repeats, *, scale: str = "default
   inputs = tuple(par.to_device(x, backend="cuda") for x in host) if cuda else host
   arms = {}
   for mode in ("ptx", "nvrtc") if cuda else ("cpu",):
-    launches = []
     with par.options(
       backend="cuda" if cuda else "multicore",
       num_threads=threads,
@@ -146,19 +145,11 @@ def measure_projected_moments(device, threads, repeats, *, scale: str = "default
       device_fallback="error",
       cuda_compiler=mode if cuda else "nvrtc",
     ):
-
-      def compute():
-        before = gpu.launches if cuda else 0
-        out = projected_moments(*inputs)
-        if cuda:
-          launches.append(gpu.launches - before)
-          if launches[-1] <= 0:
-            raise AssertionError("projected moment kernel did not launch on CUDA")
-        return out
-
       if cuda:
         previous = gpu.driver.ptx_compiled_count, gpu.driver.nvrtc_compiled_count
-      stats = time_callable(compute, repeats=repeats, sync=sync, check=check)
+      stats = time_callable(
+        lambda: projected_moments(*inputs), repeats=repeats, sync=sync, check=check, cuda_device=gpu if cuda else None
+      )
       if mode == "ptx":
         spec = projected_moments.specialize(*inputs)
         assert any(k.loop.column_reduce for k in spec.module.kernels)
@@ -171,8 +162,6 @@ def measure_projected_moments(device, threads, repeats, *, scale: str = "default
         if native <= 0 or gpu.driver.ptx_compiled_count != previous[0]:
           raise AssertionError("expected fresh NVRTC compilation for the projected reduction")
         stats["nvrtc_kernels"] = native
-      if cuda:
-        stats["launches_per_sample"] = launches[-repeats:]
       label = "Parakeet" if mode in ("ptx", "cpu") else "Parakeet (" + mode.upper() + ")"
       arms[label] = stats
   target = jax.devices("gpu" if cuda else "cpu")[0]
@@ -285,13 +274,13 @@ def run(device, threads, repeats, *, scale: str = "default"):
           if planned
           else ("index network planning", "contraction reassociation", "shared-factor tiling"),
         ):
-          before = CudaDevice.get().launches if cuda else 0
-          result = time_callable(lambda f=fn, inp=inputs: f(*inp), repeats=repeats, sync=sync, check=check)
-          if cuda:
-            count = CudaDevice.get().launches - before
-            if count == 0:
-              raise AssertionError("expected a CUDA kernel launch")
-            result["launches_per_call"] = count / (repeats + 2)
+          result = time_callable(
+            lambda f=fn, inp=inputs: f(*inp),
+            repeats=repeats,
+            sync=sync,
+            check=check,
+            cuda_device=CudaDevice.get() if cuda else None,
+          )
           arms[label] = result
       except Exception as exc:
         arms[label] = {"error": f"{type(exc).__name__}: {exc}"}

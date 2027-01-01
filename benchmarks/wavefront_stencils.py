@@ -104,22 +104,9 @@ def run(device, threads, repeats, *, scale: str = "default"):
     dinp = par.to_device(dx, backend="cuda") if cuda else dx
 
     def time_parakeet(fn, validate):
-      launches = []
-
-      def run_sample():
-        before = CudaDevice.get().launches if cuda else 0
-        result = fn()
-        if cuda:
-          launches.append(CudaDevice.get().launches - before)
-          if launches[-1] <= 0:
-            raise AssertionError("wavefront sample issued no CUDA kernel")
-        return result
-
-      stats = time_callable(run_sample, repeats=repeats, sync=sync, check=validate)
-      if cuda:
-        stats["launches_per_sample"] = launches[-repeats:]
-        stats["launches_per_call"] = np.mean(launches[-repeats:]).item()
-      return stats
+      return time_callable(
+        fn, repeats=repeats, sync=sync, check=validate, cuda_device=CudaDevice.get() if cuda else None
+      )
 
     pk = time_parakeet(lambda: sweep(inp), check)
     pk_loop = time_parakeet(lambda: sweep_loop(inp), check)

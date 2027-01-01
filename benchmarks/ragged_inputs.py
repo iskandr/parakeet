@@ -110,17 +110,7 @@ def measure_grouped(device, threads, repeats, *, cfg=None):
   else:
     batch_dev, weights_dev = batch, weights
 
-  launches = []
-
-  def product():
-    before = CudaDevice.get().launches if cuda else 0
-    result = par.grouped_matmul(batch_dev, weights_dev)
-    if cuda:
-      launches.append(CudaDevice.get().launches - before)
-      if launches[-1] <= 0:
-        raise AssertionError("grouped product did not launch on CUDA")
-    return result
-
+  gpu = CudaDevice.get() if cuda else None
   atol = 1e-4 if k_dim > 256 else 3e-5
   rtol = 5e-5 if k_dim > 256 else 2e-5
 
@@ -132,20 +122,21 @@ def measure_grouped(device, threads, repeats, *, cfg=None):
     np.testing.assert_array_equal(np.asarray(result.offsets), offsets)
     check_array(result.values)
 
-  pk = time_callable(product, repeats=repeats, sync=sync, check=check_packed)
-  if cuda:
-    pk["launches_per_call"] = launches
-
-  def product_loop():
-    before = CudaDevice.get().launches if cuda else 0
-    result = grouped_products_loop(batch_dev.values, offsets, weights_dev)
-    if cuda and CudaDevice.get().launches <= before:
-      raise AssertionError("grouped product loop did not launch on CUDA")
-    return result
-
   arms = {
-    "Parakeet": pk,
-    "Parakeet (per-group loop)": time_callable(product_loop, repeats=repeats, sync=sync, check=check_array),
+    "Parakeet": time_callable(
+      lambda: par.grouped_matmul(batch_dev, weights_dev),
+      repeats=repeats,
+      sync=sync,
+      check=check_packed,
+      cuda_device=gpu,
+    ),
+    "Parakeet (per-group loop)": time_callable(
+      lambda: grouped_products_loop(batch_dev.values, offsets, weights_dev),
+      repeats=repeats,
+      sync=sync,
+      check=check_array,
+      cuda_device=gpu,
+    ),
     "JAX ragged_dot": time_callable(lambda: jax_fn(*jargs).block_until_ready(), repeats=repeats, check=check_array),
   }
   try:

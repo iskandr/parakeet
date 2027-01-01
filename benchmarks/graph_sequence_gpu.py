@@ -81,11 +81,7 @@ def run_graph_sequence(repeats, *, scale: str = "default"):
       inputs = tuple(par.to_device(v, backend="cuda") for v in args)
       gpu = CudaDevice.get()
       for pk_label, pk_fn in pk_variants:
-        start = gpu.launches
-        pk = time_callable(lambda f=pk_fn: f(*inputs), repeats=repeats, check=check, sync=sync)
-        pk["launches_per_call"] = (gpu.launches - start) / (repeats + 2)
-        if pk["launches_per_call"] < 1:
-          raise AssertionError(f"{key} ({pk_label}) did not launch CUDA kernels")
+        pk = time_callable(lambda f=pk_fn: f(*inputs), repeats=repeats, check=check, sync=sync, cuda_device=gpu)
         arms[pk_label] = pk
     if not parakeet_only_mode():
       j_inputs = jax.block_until_ready(jax.device_put(alt_args, target))

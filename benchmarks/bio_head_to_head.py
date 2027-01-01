@@ -1784,8 +1784,8 @@ def write_svg(report: dict, svg_path: pathlib.Path) -> None:
   svg_path.write_text("\n".join(lines) + "\n")
 
 
-def _bench_gpu(fn, repeats: int = 5, warmup: int = 2, *, sync, check=None) -> dict:
-  return time_callable(fn, repeats=repeats, warmup=warmup, check=check, sync=sync)
+def _bench_gpu(fn, repeats: int = 5, warmup: int = 2, *, sync, check=None, cuda_device=None) -> dict:
+  return time_callable(fn, repeats=repeats, warmup=warmup, check=check, sync=sync, cuda_device=cuda_device)
 
 
 def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dict:
@@ -1807,21 +1807,9 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
         from parakeet.backends.cuda import CudaDevice
 
         device = CudaDevice.get()
-        launches = []
-
-        def measured():
-          before = device.launches
-          result = fn()
-          delta = device.launches - before
-          if delta <= 0:
-            raise RuntimeError("the explicit CUDA arm issued no CUDA kernel")
-          launches.append(delta)
-          return result
-
-        arms[name] = _bench_gpu(measured, repeats, sync=sync, check=check)
-        arms[name]["launches_per_sample"] = launches[-repeats:]
       else:
-        arms[name] = _bench_gpu(fn, repeats, sync=sync, check=check)
+        device = None
+      arms[name] = _bench_gpu(fn, repeats, sync=sync, check=check, cuda_device=device)
     except Exception as exc:  # noqa: BLE001
       arms[name] = {"error": f"{type(exc).__name__}: {exc}"}
       print(f"  [skip {name}: {type(exc).__name__}: {exc}]", flush=True)
