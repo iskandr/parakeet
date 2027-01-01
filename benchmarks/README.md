@@ -10,6 +10,14 @@ timing/provenance harness (`benchmarks/harness.py`), and unified CLI
 python -m benchmarks --list
 ```
 
+## Alignment processing on CPU
+
+Run `python -m benchmarks --device cpu --benchmarks cigar_walk --scale suite`
+to project 100k alignments onto 32 loci, decode the overlapping bases, and
+extract three BAM tags. The two timings separate projection from tag extraction.
+The default input uses 2k reads and eight loci. The runner compares both
+Parakeet backends with Numba and Python and verifies every output field.
+
 ## Running locally
 
 ```bash

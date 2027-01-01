@@ -328,10 +328,15 @@ def _print_audit(paths: list[Path], *, strict: bool = False) -> int:
   return 0
 
 
-def _expand_requested(raw: str) -> list[str]:
+def _expand_requested(raw: str, *, tier: str | None = None) -> list[str]:
   items = [s.strip() for s in raw.split(",") if s.strip()]
   if not items or "all" in items:
-    return list(DEFAULT_SUITES)
+    return [
+      suite
+      for suite in DEFAULT_SUITES
+      if tier is None
+      or any(b.suite == suite and (b.supports_gpu if tier == "gpu" else b.supports_cpu) for b in BENCHMARKS)
+    ]
   expanded: list[str] = []
   for item in items:
     if item in SUITES:
@@ -425,7 +430,7 @@ def main(argv: list[str] | None = None) -> int:
   if args.audit_bundles:
     return _print_audit(args.audit_bundles, strict=args.audit_strict)
 
-  selected = _expand_requested(args.benchmarks)
+  selected = _expand_requested(args.benchmarks, tier="gpu" if args.device == "cuda" else "cpu")
   if args.training_baseline:
     if args.device != "cuda" or "nanogpt" not in selected:
       ap.error("--training-baseline requires the CUDA nanoGPT suite")

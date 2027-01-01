@@ -565,10 +565,12 @@ def test_gcp_release_bench_dry_run_and_stamp():
 
   shards_gpu = gcp_release_bench.partition_suites("all", 3, tier="gpu", release_extras=True)
   assert len(shards_gpu) == 3
-  assert sum(len(s) for s in shards_gpu) == len(gcp_release_bench._expand_requested("all"))
+  assert sum(len(s) for s in shards_gpu) == len(gcp_release_bench._expand_requested("all", tier="gpu"))
+  assert not any("cigar_walk" in s for s in shards_gpu)
   assert all("cuda_compilers" not in s for s in shards_gpu)
   shards_cpu = gcp_release_bench.partition_suites("all", 3, tier="cpu", release_extras=True)
   assert len(shards_cpu) == 3
+  assert sum("cigar_walk" in s for s in shards_cpu) == 1
   assert all("cuda_compilers" not in s for s in shards_cpu)
 
   b0 = gcp_release_bench.stamp_release_bundle(
@@ -728,3 +730,23 @@ def test_common_sampling_window_and_quartiles(monkeypatch):
         assert len(syncs) == 1 + len(expected)
       if wrapper == diverse_suite._time_fn:
         assert result["_out"] == "first"
+
+
+def test_alignment_benchmark_schema_and_parity(monkeypatch, tmp_path, capsys):
+  from benchmarks import cigar_walk
+  from tools.render_release_benchmarks import collect, DEVICES
+
+  monkeypatch.setenv("PARAKEET_BENCH_ONLY_PARAKEET", "1")
+  path = tmp_path / "cigar.json"
+  cigar_walk.main(
+    ["--scale", "suite", "--reads", "300", "--loci", "4", "--threads", "2", "--repeats", "1", "--json", str(path)]
+  )
+  stage = json.loads(path.read_text())
+  assert stage["scale"] == "suite" and cigar_walk.SCALES["suite"] == (100_000, 32)
+  assert set(stage["workloads"]) == {"projection", "tags"}
+  empty = {"array": {"rows": []}}
+  groups = collect([{"stages": empty}, {"stages": {**empty, "cigar_walk": stage}}])
+  for workload in groups["cigar_walk"].values():
+    assert not workload.arms[DEVICES[0]]
+    assert len(workload.arms[DEVICES[1]]) == 2
+    assert all(arm["samples_ms"] for arm in workload.arms[DEVICES[1]].values())

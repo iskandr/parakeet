@@ -762,7 +762,7 @@ BENCHMARKS: tuple[BenchmarkSpec, ...] = (
     comparator_sources=(
       SourceRef("matched Numba / pure Python CIGAR & BAM aux harness", "benchmarks/cigar_walk.py", "run_benchmark"),
     ),
-    default_in_all=False,
+    default_in_all=True,
   ),
   BenchmarkSpec(
     id="pandas",

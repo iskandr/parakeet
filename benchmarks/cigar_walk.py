@@ -1,13 +1,13 @@
 """Benchmark 100k-read CIGAR geometry, multi-locus projection, base decoding, and BAM aux tag extraction (#869).
 
-Compares Parakeet (compiled ``multicore`` default & ``blas=False``, plus 1T ``c``)
+Compares Parakeet (multicore and single-threaded C)
 against matched Numba (``@njit(parallel=True)`` and ``@njit``) and pure-Python
 reference implementations performing the exact same computations and producing
 verified bit-identical outputs.
 
 Usage::
 
-    python -m benchmarks.cigar_walk --reads 100000 --loci 32 --threads 8 --json out.json
+    python -m benchmarks.cigar_walk --scale suite --threads 8 --json out.json
 """
 
 from __future__ import annotations
@@ -16,16 +16,14 @@ import argparse
 import json
 import os
 import platform
-import statistics
 import struct
-import time
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 import parakeet as par
-from benchmarks.harness import parakeet_only_mode, time_first_call
+from benchmarks.harness import parakeet_only_mode, time_callable
 from parakeet.alignment import (
   AlignmentBatch,
   cigar_geometry,
@@ -41,35 +39,7 @@ _BASES = "=ACMGRSVTWYHKDBN"
 _CODE_TO_ASCII = np.frombuffer(_BASES.encode("ascii"), dtype=np.uint8).copy()
 
 
-def _time_fn(fn, repeats: int) -> dict[str, Any]:
-  out, first_s, compilation = time_first_call(fn)
-  if first_s <= 2.0:
-    fn()
-  eff_rep = max(1, int(repeats))
-  samples: list[float] = []
-  while len(samples) < eff_rep:
-    t0 = time.perf_counter()
-    fn()
-    dt = time.perf_counter() - t0
-    samples.append(dt * 1e3)
-    if len(samples) == 1:
-      if dt > 10.0:
-        eff_rep = 1
-      elif dt > 2.0:
-        eff_rep = min(eff_rep, 2)
-  samples.sort()
-  med = statistics.median(samples)
-  q1 = samples[len(samples) // 4]
-  q3 = samples[(3 * len(samples)) // 4]
-  return {
-    "first_call_compilation": compilation,
-    "first_call_s": round(first_s, 4),
-    "min_ms": round(samples[0], 4),
-    "median_ms": round(med, 4),
-    "iqr_ms": round(q3 - q1, 4),
-    "samples_ms": [round(x, 4) for x in samples],
-    "_out": out,
-  }
+SCALES = {"default": (2_000, 8), "suite": (100_000, 32)}
 
 
 def make_synthetic_cigar_dataset(
@@ -1039,147 +1009,87 @@ def run_benchmark(
   eff_threads = threads or os.cpu_count() or 1
   batch, loc_chrom, loc_start, loc_end = make_synthetic_cigar_dataset(n_reads=n_reads, n_loci=n_loci)
 
-  rows: list[dict[str, Any]] = []
+  workloads = {
+    "projection": {
+      "label": f"Project and decode {n_reads:,} reads at {n_loci} loci",
+      "shapes": [[n_reads, n_loci]],
+      "arms": {},
+    },
+    "tags": {"label": f"Extract three BAM tags from {n_reads:,} reads", "shapes": [[n_reads]], "arms": {}},
+  }
+  references = {}
 
-  def _record(task: str, method: str, fn, ref_out=None):
-    res = _time_fn(fn, repeats=repeats)
-    out = res.pop("_out")
-    if ref_out is not None:
-      for a, b in zip(out, ref_out, strict=True):
-        if np.issubdtype(np.asarray(a).dtype, np.floating):
-          np.testing.assert_allclose(a, b, rtol=0.0, atol=0.0, equal_nan=True)
-        else:
+  def measure(label, project, tags):
+    for key, fn in (
+      ("projection", lambda: project(batch, loc_chrom, loc_start, loc_end)),
+      ("tags", lambda: tags(batch)),
+    ):
+
+      def verify(out):
+        ref = references.setdefault(key, out)
+        for a, b in zip(out, ref, strict=True):
           np.testing.assert_array_equal(a, b)
-    res["task"] = task
-    res["method"] = method
-    res["reads_per_sec"] = round(n_reads / (res["median_ms"] / 1e3), 1) if res["median_ms"] > 0 else 0.0
-    rows.append(res)
-    return out
 
-  # Workload 1: CIGAR geometry + multi-locus projection + base decoding
-  with par.options(backend="multicore", num_threads=eff_threads, blas=True):
-    ref_cigar = _record(
-      f"cigar_walk_{n_reads}x{n_loci}",
-      f"Parakeet (multicore, {eff_threads}T)",
-      lambda: run_cigar_parakeet(batch, loc_chrom, loc_start, loc_end),
-    )
-  with par.options(backend="multicore", num_threads=eff_threads, blas=False):
-    _record(
-      f"cigar_walk_{n_reads}x{n_loci}",
-      f"Parakeet (multicore, blas=False, {eff_threads}T)",
-      lambda: run_cigar_parakeet(batch, loc_chrom, loc_start, loc_end),
-      ref_out=ref_cigar,
-    )
+      result = time_callable(fn, repeats=repeats, check=verify)
+      result["reads_per_sec"] = round(n_reads * 1e3 / result["median_ms"], 1) if result["median_ms"] else 0.0
+      workloads[key]["arms"][label] = result
+
+  # The runner selects the BLAS mode for the entire bundle.
+  with par.options(backend="multicore", num_threads=eff_threads):
+    measure(f"Parakeet (multicore, {eff_threads}T)", run_cigar_parakeet, run_aux_parakeet)
   with par.options(backend="c", num_threads=1):
-    _record(
-      f"cigar_walk_{n_reads}x{n_loci}",
-      "Parakeet (c, 1T)",
-      lambda: run_cigar_parakeet(batch, loc_chrom, loc_start, loc_end),
-      ref_out=ref_cigar,
-    )
-
-  # Workload 2: BAM v1 binary auxiliary tag extraction (NM + AS + RG)
-  with par.options(backend="multicore", num_threads=eff_threads, blas=True):
-    ref_aux = _record(
-      f"bam_aux_tags_{n_reads}",
-      f"Parakeet (multicore, {eff_threads}T)",
-      lambda: run_aux_parakeet(batch),
-    )
-  with par.options(backend="multicore", num_threads=eff_threads, blas=False):
-    _record(
-      f"bam_aux_tags_{n_reads}",
-      f"Parakeet (multicore, blas=False, {eff_threads}T)",
-      lambda: run_aux_parakeet(batch),
-      ref_out=ref_aux,
-    )
-  with par.options(backend="c", num_threads=1):
-    _record(
-      f"bam_aux_tags_{n_reads}",
-      "Parakeet (c, 1T)",
-      lambda: run_aux_parakeet(batch),
-      ref_out=ref_aux,
-    )
-
+    measure("Parakeet (c, 1T)", run_cigar_parakeet, run_aux_parakeet)
   if not parakeet_only_mode():
     try:
       import numba
-
-      numba.set_num_threads(eff_threads)
-      nb_cigar_p, nb_aux_p = _build_numba_arms(parallel=True)
-      nb_cigar_s, nb_aux_s = _build_numba_arms(parallel=False)
-      _record(
-        f"cigar_walk_{n_reads}x{n_loci}",
-        f"Numba (parallel, {eff_threads}T)",
-        lambda: nb_cigar_p(batch, loc_chrom, loc_start, loc_end),
-        ref_out=ref_cigar,
-      )
-      _record(
-        f"cigar_walk_{n_reads}x{n_loci}",
-        "Numba (1T)",
-        lambda: nb_cigar_s(batch, loc_chrom, loc_start, loc_end),
-        ref_out=ref_cigar,
-      )
-      _record(
-        f"bam_aux_tags_{n_reads}",
-        f"Numba (parallel, {eff_threads}T)",
-        lambda: nb_aux_p(batch),
-        ref_out=ref_aux,
-      )
-      _record(
-        f"bam_aux_tags_{n_reads}",
-        "Numba (1T)",
-        lambda: nb_aux_s(batch),
-        ref_out=ref_aux,
-      )
     except ImportError:
       pass
-
-    if include_python and n_reads <= 10_000:
-      _record(
-        f"cigar_walk_{n_reads}x{n_loci}",
-        "Pure Python",
-        lambda: _run_cigar_python(batch, loc_chrom, loc_start, loc_end),
-        ref_out=ref_cigar,
-      )
-      _record(
-        f"bam_aux_tags_{n_reads}",
-        "Pure Python",
-        lambda: _run_aux_python(batch),
-        ref_out=ref_aux,
-      )
-
+    else:
+      previous = numba.get_num_threads()
+      available = min(eff_threads, numba.config.NUMBA_NUM_THREADS)
+      try:
+        numba.set_num_threads(available)
+        measure(f"Numba (parallel, {available}T)", *_build_numba_arms(parallel=True))
+        measure("Numba (1T)", *_build_numba_arms(parallel=False))
+      finally:
+        numba.set_num_threads(previous)
+    if include_python:
+      measure("Pure Python", _run_cigar_python, _run_aux_python)
   return {
     "suite": "cigar_walk",
     "platform": platform.platform(),
+    "device": "cpu",
     "n_reads": n_reads,
     "n_loci": n_loci,
     "threads": eff_threads,
-    "rows": rows,
+    "workloads": workloads,
   }
 
 
 def main(argv: list[str] | None = None) -> None:
   ap = argparse.ArgumentParser(description="Benchmark compiled CIGAR geometry/projection and BAM aux tag extraction.")
-  ap.add_argument("--device", default="cpu", choices=["cpu", "cuda", "metal"])
-  ap.add_argument("--reads", type=int, default=100_000)
-  ap.add_argument("--loci", type=int, default=32)
+  ap.add_argument("--device", default="cpu", choices=["cpu"])
+  ap.add_argument("--scale", choices=tuple(SCALES), default="default")
+  ap.add_argument("--reads", type=int)
+  ap.add_argument("--loci", type=int)
   ap.add_argument("--threads", type=int, default=None)
   ap.add_argument("--repeats", type=int, default=7)
   ap.add_argument("--no-python", action="store_true")
   ap.add_argument("--json", type=Path, default=None)
   args = ap.parse_args(argv)
 
+  reads, loci = SCALES[args.scale]
   result = run_benchmark(
-    n_reads=args.reads,
-    n_loci=args.loci,
+    n_reads=reads if args.reads is None else args.reads,
+    n_loci=loci if args.loci is None else args.loci,
     threads=args.threads,
     repeats=args.repeats,
     include_python=not args.no_python,
   )
-  for r in result["rows"]:
-    print(
-      f"{r['task']:30s} | {r['method']:42s} | med {r['median_ms']:7.2f} ms (min {r['min_ms']:6.2f}, iqr {r['iqr_ms']:6.2f}) | {r['reads_per_sec']:11.0f} reads/s"
-    )
+  result["scale"] = args.scale
+  for name, w in result["workloads"].items():
+    for label, arm in w["arms"].items():
+      print(f"{name:14s} {label:38s} {arm['median_ms']:.3f} ms")
   if args.json is not None:
     args.json.parent.mkdir(parents=True, exist_ok=True)
     args.json.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")

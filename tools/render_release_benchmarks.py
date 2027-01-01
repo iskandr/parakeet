@@ -114,6 +114,7 @@ def collect(bundles):
       "scientific",
       "bio",
       "isovar",
+      "cigar_walk",
       "pandas",
       "index_networks",
       "segmented_normalization",
@@ -583,6 +584,9 @@ def validate_release(bundles, version, changelog):
       b.suite for b in BENCHMARKS if b.default_in_all and (b.supports_gpu if device == "cuda" else b.supports_cpu)
     }
     required = supported | {"guide", "pairwise" if device == "cuda" else "shape_reuse"}
+    # Archived releases through 2.6 predate the CPU alignment stage.
+    if tuple(map(int, version.split(".")[:2])) <= (2, 6):
+      required.discard("cigar_walk")
     missing = required.difference(bundle["stages"])
     if missing:
       raise ValueError(f"{device} release bundle is missing {sorted(missing)}")
@@ -605,6 +609,8 @@ def main(*, check=False):
 
   def replace(match):
     names = match[1].split(",")
+    if "bio" in names and "cigar_walk" in groups and "cigar_walk" not in names:
+      names.append("cigar_walk")
     blocks = []
     for name in names:
       if not groups.get(name):
