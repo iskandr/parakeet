@@ -1234,3 +1234,27 @@ def test_reassociate_hoist_preserves_aliases_filter_and_callsub():
   reassociate.reassociate_contractions(fn_sub, opts)
   verify(fn_sub, "after reassociation (CallSub)")
   assert Bool is not None
+
+
+def test_coupled_identity_probes_built_once_per_domain(monkeypatch):
+  from parakeet.ndtypes import Float64
+  from parakeet.syntax import ops
+  from parakeet.transforms import algebraic_properties as laws
+
+  left = [ir.Var(f"a{i}", Float64) for i in range(7)]
+  right = [ir.Var(f"b{i}", Float64) for i in range(7)]
+  outputs = [left[0]] + [
+    ops.prim("add", (left[0], ops.prim("sub", (v, right[0]), Float64)), Float64) for v in right[1:]
+  ]
+  original = laws._identity_probe_states
+  domains = []
+
+  def record(types, positive, nonnegative):
+    domains.append((positive, nonnegative))
+    return original(types, positive, nonnegative)
+
+  monkeypatch.setattr(laws, "_identity_probe_states", record)
+  expected = [(frozenset(p), frozenset(n)) for p, n in [((), ()), ((1,), ()), ((), (3,))]]
+  for pos, nn in expected:
+    assert laws._synthesize_identity([], left, right, outputs, None, pos, nn) is None
+  assert domains == expected
