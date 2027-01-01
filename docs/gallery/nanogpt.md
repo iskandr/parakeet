@@ -95,6 +95,6 @@ def train_step(model, m, v, step, tokens, targets):
 
 The entire step — forward pass, rematerialized backward pass, and horizontally
 batched Adam parameter updates — captures into a single zero-round-trip CUDA
-Graph DAG. See [nanoGPT benchmarks](../release-benchmarks.md#end-to-end-nanogpt-training-nvidia-a100)
+Graph DAG. See [nanoGPT benchmarks](../benchmark-results.md#end-to-end-nanogpt-training-nvidia-a100)
 for A100 and 32-core CPU timings against PyTorch (`eager`, `torch.compile`) and
 JAX.
