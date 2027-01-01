@@ -859,8 +859,20 @@ def test_page_counter_scope_inconsistency_cluster_capabilities_and_ptx_check_844
 
 
 @_SKIP_NON_POSIX
-def test_lexical_bindings_ptx_match_host_cpp(tmp_path):
+@pytest.mark.parametrize("hardware", [False, True])
+def test_lexical_bindings_ptx_match_host_cpp(tmp_path, hardware):
   from parakeet.backends.kernel_ir import BlockScope
+
+  if hardware:
+    if os.environ.get("PARAKEET_CUDA_SIMULATE") == "1":
+      pytest.skip("requires a physical NVIDIA GPU")
+    cp = pytest.importorskip("cupy")
+    try:
+      devices = cp.cuda.runtime.getDeviceCount()
+    except cp.cuda.runtime.CUDARuntimeError:
+      devices = 0
+    if not devices or int(cp.cuda.Device().compute_capability) < 80:
+      pytest.skip("requires SM80 or newer")
 
   cxx = shutil.which("clang++") or shutil.which("g++")
   if not cxx:
@@ -899,7 +911,14 @@ def test_lexical_bindings_ptx_match_host_cpp(tmp_path):
     ptx = emit_ptx_from_kernel_fn(fn, arch="sm_80")
     verify_ptx(ptx)
     actual = np.zeros(1, dtype=np.int64)
-    _run_ptx_cta_collectives(ptx, [actual], block=1)
+    if hardware:
+      buf = cp.zeros(1, dtype=cp.int64)
+      module = cp.cuda.Module()
+      module.load(ptx.encode() + b"\0")
+      module.get_function(fn.name)((1,), (1,), (buf,))
+      actual = cp.asnumpy(buf)
+    else:
+      _run_ptx_cta_collectives(ptx, [actual], block=1)
     assert actual[0] == expected, middle
     source.append(emit_cuda_kernel(fn, cuda_mod.CudaEmitter(), ""))
     calls.append(f'{{long long y = 0; scope_{i}(&y); std::printf("%lld\\n", y);}}')
