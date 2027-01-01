@@ -35,7 +35,7 @@ the first call's measurements under `first_call_compilation`.
 | `cuda_kernel_cache_hits` | Lookups that reuse an already loaded CUDA function. |
 | `cuda_binary_cache_hits` and `cuda_binary_cache_misses` | Successful and unsuccessful lookups in Parakeet’s on-disk CUDA binary cache. |
 | `core_op_compile_count`, `core_op_cache_hits`, `core_op_cache_misses` | Tier-1 `@core_op` builds and persistent `core/` cache lookups. |
-| `spec_disk_cache_hits`, `spec_disk_cache_misses`, `spec_disk_cache_load_ms` | Frontend `@par.jit` specialization disk-cache hits, misses, and reload latency (`512 MiB` bounded LRU under `PARAKEET_CACHE_DIR/user/spec_cache/`). |
+| `spec_disk_cache_hits`, `spec_disk_cache_misses`, `spec_disk_cache_load_ms` | Hits, misses and reload latency for [`par.jit`](api.md#parakeet.jit) specializations under `PARAKEET_CACHE_DIR/user/specs/`. The user cache defaults to 512 MiB. |
 
 For example, 250 ms of specialization followed by 100 ms of CUDA preparation
 accounts for 350 ms of a 400 ms first call. The remaining 50 ms includes
@@ -43,6 +43,11 @@ execution and other overhead. A disk cache hit can still require loading
 the binary. A prepared kernel can run again without a cache lookup.
 Measurements cover the current context and the time spent waiting for its
 compiler workers. Independent calls on unrelated threads are excluded.
+
+Processes sharing a cache [serialize updates to each specialization index](https://github.com/iskandr/parakeet/blob/v2.6.0/parakeet/backends/spec_cache.py#L2773).
+Readers can continue using the last published index while another process
+compiles a new specialization. Publication is best effort. A missed write
+can cause a later call to compile again.
 
 In the [v1.53.36 comparison](https://github.com/iskandr/parakeet/pull/603),
 A100 index alignment took 375.5 ms longer on its first call than in v1.53.35.
@@ -70,7 +75,7 @@ table reports the independent full-suite run.
 
 ## Profiling a nanoGPT step on CUDA
 
-Run the [GPU profiler](https://github.com/iskandr/parakeet/blob/v2.5.0/benchmarks/nanogpt_profile.py#L100)
+Run the [GPU profiler](https://github.com/iskandr/parakeet/blob/v2.6.0/benchmarks/nanogpt_profile.py#L100)
 from a checkout with CUDA builds of JAX, PyTorch and CuPy. PyTorch records
 a separate step with CUPTI, which requires GPU profiling access.
 
@@ -90,26 +95,26 @@ combined device time.
 
 ## CPU microbenchmarks
 
-The v2.5.0 CPU run uses float64 inputs. Native backends report the best of
+The v2.6.0 CPU run uses float64 inputs. Native backends report the best of
 five warmed calls. The NumPy column reports the best of two calls.
-[Benchmark source](https://github.com/iskandr/parakeet/blob/v2.5.0/benchmarks/run.py).
+[Benchmark source](https://github.com/iskandr/parakeet/blob/v2.6.0/benchmarks/run.py).
 
 <!-- CPU microbenchmarks -->
 
 | Workload | NumPy (ms) | 1 core (ms) | 32 cores (ms) | Numba (ms) | PyTorch (ms) | JAX (ms) |
 |---|---:|---:|---:|---:|---:|---:|
-| tanh_rescale | 17.88 | 11.51 | 1.15 | 3.53 | 53.47 | 2.42 |
-| euclidean_norm | 12.89 | 4.88 | 0.74 | 0.50 | 5.40 | 0.43 |
-| arc_distance | 247.38 | 313.13 | 10.26 | 9.82 | 335.15 | 11.19 |
-| rosenbrock_derivative | 46.24 | 4.67 | 0.50 | 4.95 | 22.89 | 0.80 |
-| harris | 87.58 | 4.79 | 0.54 | 1.78 | 13.08 | 4.03 |
-| diffuse (20 steps) | 103.15 | 30.99 | 1.06 | 164.59 | 4.15 | 19.05 |
-| allpairs_distances | 342.93 | 13.45 | 0.73 | 2.09 | 59.07 | 0.58 |
-| convolution_3x3 | 74.70 | 7.82 | 0.67 | 0.36 | 30.67 | 9.79 |
-| julia set | 729.32 | 64.67 | 2.29 | 4.72 | 79.34 | 62.94 |
-| matmult 300x300 | 0.13 | 0.15 | 0.14 | 0.11 | 5.99 | 0.50 |
-| sum_loop | — | 2.18 | 0.42 | 5.09 | 0.03 | 0.18 |
-| growcut 64x64 | — | 3.14 | 0.13 | 0.06 | — | — |
+| tanh_rescale | 16.98 | 11.50 | 0.79 | 2.09 | 51.04 | 2.31 |
+| euclidean_norm | 11.15 | 4.38 | 0.69 | 0.62 | 6.03 | 0.44 |
+| arc_distance | 248.16 | 309.09 | 10.23 | 9.51 | 367.37 | 11.15 |
+| rosenbrock_derivative | 47.15 | 4.65 | 0.56 | 1.51 | 24.86 | 0.81 |
+| harris | 94.47 | 4.71 | 0.60 | 2.84 | 12.63 | 4.31 |
+| diffuse (20 steps) | 111.65 | 35.03 | 5.34 | 163.84 | 5.11 | 16.74 |
+| allpairs_distances | 338.67 | 13.44 | 0.79 | 2.04 | 52.01 | 0.60 |
+| convolution_3x3 | 75.63 | 7.59 | 0.93 | 0.33 | 34.23 | 11.12 |
+| julia set | 698.10 | 64.60 | 2.29 | 4.67 | 69.61 | 115.69 |
+| matmult 300x300 | 0.16 | 0.17 | 0.17 | 0.14 | 5.60 | 0.79 |
+| sum_loop | — | 2.24 | 0.47 | 5.05 | 0.03 | 0.19 |
+| growcut 64x64 | — | 3.15 | 0.13 | 0.06 | — | — |
 
 <!-- end CPU microbenchmarks -->
 
@@ -117,17 +122,17 @@ five warmed calls. The NumPy column reports the best of two calls.
 
 The A100 timings include host transfers for float32 inputs. NumPy and
 single-core C use one timed call. Other columns show the best of two warm calls.
-[Benchmark source](https://github.com/iskandr/parakeet/blob/v2.5.0/benchmarks/gpu_showcase.py).
+[Benchmark source](https://github.com/iskandr/parakeet/blob/v2.6.0/benchmarks/gpu_showcase.py).
 
 <!-- GPU showcase -->
 
 | Kernel and size | NumPy (ms) | 1 core (ms) | 32 cores (ms) | Numba 32c (ms) | PyTorch 32c (ms) | JAX 32c (ms) | A100 (ms) | PyTorch A100 (ms) | JAX A100 (ms) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| Black-Scholes · 20M options | 393.04 | 168.40 | 7.22 | 38.22 | 373.16 | 138.19 | 67.51 | 116.21 | 98.06 |
-| Julia set · 4,096 × 4,096 | — | 1,111.70 | 37.88 | 84.19 | 13,344.71 | 1,547.94 | 28.01 | 446.62 | 165.99 |
-| n-body forces · 16,384 bodies | — | 279.33 | 10.17 | 28.79 | 2,198.65 | 5,997.37 | 5.07 | 32.58 | 8.14 |
-| k-means assignment · 2M × 256 × 16 | 1,755.23 | 2,355.70 | 72.78 | 167.64 | 519.18 | 288.38 | 66.28 | 39.30 | 42.08 |
-| heat equation · 2048², 200 steps | 4,141.57 | 507.92 | 22.95 | 13.88 | 177.68 | 505.85 | 32.07 | 63.94 | 49.70 |
+| Black-Scholes · 20M options | 354.09 | 169.41 | 11.47 | 38.87 | 453.63 | 135.97 | 66.11 | 115.62 | 97.59 |
+| Julia set · 4,096 × 4,096 | — | 1,109.85 | 37.60 | 83.82 | 13,693.35 | 1,658.10 | 28.09 | 447.94 | 166.19 |
+| n-body forces · 16,384 bodies | — | 300.21 | 9.89 | 28.86 | 2,406.02 | 6,120.66 | 5.05 | 32.56 | 8.39 |
+| k-means assignment · 2M × 256 × 16 | 1,705.52 | 2,303.70 | 65.19 | 231.08 | 569.95 | 332.04 | 67.65 | 38.66 | 41.08 |
+| heat equation · 2048², 200 steps | 3,957.41 | 500.58 | 23.32 | 17.38 | 128.92 | 672.70 | 32.18 | 64.74 | 48.74 |
 
 <!-- end GPU showcase -->
 
@@ -145,9 +150,9 @@ For a 1,024 × 1,024 float64 matrix product, the 32-core release worker measured
 
 | Schedule | 1 core (ms) | 32-core worker (ms) |
 |---|---:|---:|
-| Untiled | 308.55 | 16.51 |
-| Tiled | 96.45 | 3.94 |
-| NumPy BLAS | — | 1.54 |
+| Untiled | 300.98 | 13.62 |
+| Tiled | 95.41 | 3.94 |
+| NumPy BLAS | — | 1.76 |
 
 <!-- end CPU tiling -->
 

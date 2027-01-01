@@ -86,8 +86,8 @@ structured combiners — including user lambdas, `@dataclass` states, and
   `neg: (min) ↔ (max)`, `not: (or) ↔ (and)`, `exp: (+) → (*)` under `fast_math`).
 * **Explicit exactness & counterexamples:** every certified law records its
   exactness level (`EXACT`, `FP_REASSOC`, `FP_RESCALED`, or `APPROX`) plus
-  stability facts; non-associative combiners are refuted with a concrete
-  counterexample witness.
+  stability facts. A concrete counterexample can disprove a law. If the
+  analysis is inconclusive, the compiler cannot rely on that law.
 * **Stratified value summaries:** `PrimarySummary` (with `(pointwise_axes,
   core_axes)` partitioning), `StaticSummary`, `TupleSummary`, and
   `RecordSummary` (full container transparency for dataclasses, `MaskedArray`,
@@ -131,6 +131,37 @@ Proven laws directly unlock parallel execution for custom [`par.reduce`](api.md#
 `vram_budget_bytes` chunked streaming.
 
 ---
+
+### Checking a specialization
+
+Use [`par.inspect_algebraic_properties`](api.md#parakeet.inspect_algebraic_properties)
+to see which laws the compiler inferred. Use [`check`](https://github.com/iskandr/parakeet/blob/v2.6.0/parakeet/testing.py#L125)
+to compare a specific call with Python on each selected backend.
+
+```python
+import numpy as np
+import parakeet as par
+from parakeet.testing import check
+
+
+def difference(a, b):
+    return a - b
+
+
+print(par.inspect_algebraic_properties(difference, 3, 2))
+check(difference, np.arange(8), np.ones(8, dtype=np.int64),
+      backends=("c", "multicore"))
+```
+
+Subtraction fails associativity. For example, `(3 - 2) - 1` gives 0 and
+`3 - (2 - 1)` gives 2. The elementwise call still passes on both backends.
+The check compares return types, values and changes to positional array
+arguments. It executes the function several times, so avoid external side
+effects. Repeat it for the shapes, dtypes and boundary cases that matter.
+
+Fusion checks the actual combiner and its domain assumptions. For instance,
+factoring a fractional power requires evidence that its base is positive.
+An earlier specialization with an integer exponent cannot supply that evidence.
 
 ## 3. Generalized Variable Elimination (GVE) & log-space GVE {#bilinear-contraction-reassociation}
 
