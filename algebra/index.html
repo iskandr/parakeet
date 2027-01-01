@@ -27,7 +27,7 @@
     
     
       
-        <title>Data-parallel optimization - Parakeet v2.5.0</title>
+        <title>Data-parallel optimization - Parakeet v2.6.0</title>
       
     
     
@@ -98,7 +98,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v2.5.0" class="md-header__button md-logo" aria-label="Parakeet v2.5.0" data-md-component="logo">
+    <a href=".." title="Parakeet v2.6.0" class="md-header__button md-logo" aria-label="Parakeet v2.6.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -112,7 +112,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v2.5.0
+            Parakeet v2.6.0
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -406,13 +406,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v2.5.0" class="md-nav__button md-logo" aria-label="Parakeet v2.5.0" data-md-component="logo">
+    <a href=".." title="Parakeet v2.6.0" class="md-nav__button md-logo" aria-label="Parakeet v2.6.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v2.5.0
+    Parakeet v2.6.0
   </label>
   
     <div class="md-nav__source">
@@ -937,6 +937,23 @@
       
     </span>
   </a>
+  
+    <nav class="md-nav" aria-label="2. Per-specialization property inference (spec.algebra &amp; spec.algebraic_signature)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#checking-a-specialization" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Checking a specialization
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
   
 </li>
       
@@ -2001,6 +2018,23 @@
     </span>
   </a>
   
+    <nav class="md-nav" aria-label="2. Per-specialization property inference (spec.algebra &amp; spec.algebraic_signature)">
+      <ul class="md-nav__list">
+        
+          <li class="md-nav__item">
+  <a href="#checking-a-specialization" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Checking a specialization
+      
+    </span>
+  </a>
+  
+</li>
+        
+      </ul>
+    </nav>
+  
 </li>
       
         <li class="md-nav__item">
@@ -2332,8 +2366,8 @@ structured combiners — including user lambdas, <code>@dataclass</code> states,
   <code>neg: (min) ↔ (max)</code>, <code>not: (or) ↔ (and)</code>, <code>exp: (+) → (*)</code> under <code>fast_math</code>).</li>
 <li><strong>Explicit exactness &amp; counterexamples:</strong> every certified law records its
   exactness level (<code>EXACT</code>, <code>FP_REASSOC</code>, <code>FP_RESCALED</code>, or <code>APPROX</code>) plus
-  stability facts; non-associative combiners are refuted with a concrete
-  counterexample witness.</li>
+  stability facts. A concrete counterexample can disprove a law. If the
+  analysis is inconclusive, the compiler cannot rely on that law.</li>
 <li><strong>Stratified value summaries:</strong> <code>PrimarySummary</code> (with <code>(pointwise_axes, core_axes)</code> partitioning), <code>StaticSummary</code>, <code>TupleSummary</code>, and
   <code>RecordSummary</code> (full container transparency for dataclasses, <code>MaskedArray</code>,
   <a href="../api/#parakeet.RaggedArray"><code>RaggedArray</code></a>, and <code>DataFrame</code> records).</li>
@@ -2369,6 +2403,31 @@ elaborator:</p>
 <a href="../api/#parakeet.fold"><code>par.fold</code></a> / <a href="../api/#parakeet.scan"><code>par.scan</code></a> combiners, log-space GVE, and automatic
 <code>vram_budget_bytes</code> chunked streaming.</p>
 <hr />
+<h3 id="checking-a-specialization">Checking a specialization<a class="headerlink" href="#checking-a-specialization" title="Permanent link">&para;</a></h3>
+<p>Use <a href="../api/#parakeet.inspect_algebraic_properties"><code>par.inspect_algebraic_properties</code></a>
+to see which laws the compiler inferred. Use <a href="https://github.com/iskandr/parakeet/blob/v2.6.0/parakeet/testing.py#L125"><code>check</code></a>
+to compare a specific call with Python on each selected backend.</p>
+<div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
+<a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
+<a id="__codelineno-2-3" name="__codelineno-2-3" href="#__codelineno-2-3"></a><span class="kn">from</span><span class="w"> </span><span class="nn">parakeet.testing</span><span class="w"> </span><span class="kn">import</span> <span class="n">check</span>
+<a id="__codelineno-2-4" name="__codelineno-2-4" href="#__codelineno-2-4"></a>
+<a id="__codelineno-2-5" name="__codelineno-2-5" href="#__codelineno-2-5"></a>
+<a id="__codelineno-2-6" name="__codelineno-2-6" href="#__codelineno-2-6"></a><span class="k">def</span><span class="w"> </span><span class="nf">difference</span><span class="p">(</span><span class="n">a</span><span class="p">,</span> <span class="n">b</span><span class="p">):</span>
+<a id="__codelineno-2-7" name="__codelineno-2-7" href="#__codelineno-2-7"></a>    <span class="k">return</span> <span class="n">a</span> <span class="o">-</span> <span class="n">b</span>
+<a id="__codelineno-2-8" name="__codelineno-2-8" href="#__codelineno-2-8"></a>
+<a id="__codelineno-2-9" name="__codelineno-2-9" href="#__codelineno-2-9"></a>
+<a id="__codelineno-2-10" name="__codelineno-2-10" href="#__codelineno-2-10"></a><span class="nb">print</span><span class="p">(</span><span class="n">par</span><span class="o">.</span><span class="n">inspect_algebraic_properties</span><span class="p">(</span><span class="n">difference</span><span class="p">,</span> <span class="mi">3</span><span class="p">,</span> <span class="mi">2</span><span class="p">))</span>
+<a id="__codelineno-2-11" name="__codelineno-2-11" href="#__codelineno-2-11"></a><span class="n">check</span><span class="p">(</span><span class="n">difference</span><span class="p">,</span> <span class="n">np</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="mi">8</span><span class="p">),</span> <span class="n">np</span><span class="o">.</span><span class="n">ones</span><span class="p">(</span><span class="mi">8</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">np</span><span class="o">.</span><span class="n">int64</span><span class="p">),</span>
+<a id="__codelineno-2-12" name="__codelineno-2-12" href="#__codelineno-2-12"></a>      <span class="n">backends</span><span class="o">=</span><span class="p">(</span><span class="s2">"c"</span><span class="p">,</span> <span class="s2">"multicore"</span><span class="p">))</span>
+</code></pre></div>
+<p>Subtraction fails associativity. For example, <code>(3 - 2) - 1</code> gives 0 and
+<code>3 - (2 - 1)</code> gives 2. The elementwise call still passes on both backends.
+The check compares return types, values and changes to positional array
+arguments. It executes the function several times, so avoid external side
+effects. Repeat it for the shapes, dtypes and boundary cases that matter.</p>
+<p>Fusion checks the actual combiner and its domain assumptions. For instance,
+factoring a fractional power requires evidence that its base is positive.
+An earlier specialization with an integer exponent cannot supply that evidence.</p>
 <h2 id="bilinear-contraction-reassociation">3. Generalized Variable Elimination (GVE) &amp; log-space GVE<a class="headerlink" href="#bilinear-contraction-reassociation" title="Permanent link">&para;</a></h2>
 <p><a id="law-3-bilinear-contraction-reassociation-shared-kv-tiling"></a></p>
 <p><code>index_network.py</code> and <code>reassociate.py</code> generalize matrix-chain ordering to
