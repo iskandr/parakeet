@@ -20,6 +20,7 @@ inside dynamic control flow), `compile_split_vjp` returns `None` and
 from __future__ import annotations
 
 import inspect
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from .. import api as _api
@@ -323,6 +324,41 @@ def _is_pure_scalar_expr(e: Expr) -> bool:
     if not isinstance(node, (Var, Const, Prim, Cast, RtCall)):
       return False
   return True
+
+
+def _bind_result_dimensions(sub: Function, bindings: dict[int, Expr], shapes: Iterable[tuple[Expr, ...]]) -> None:
+  """Expose pure single-assignment shape expressions in the caller's scope.
+
+  A saved intermediate can have a local dimension such as batch * length
+  even when the subfunction returns no scalar for it. Leave unresolved
+  shapes to the joint VJP instead of leaking a private variable.
+  """
+  needed = {v.uid for shape in shapes for d in shape for v in ir.walk_expr(d) if isinstance(v, Var)}
+  if needed <= bindings.keys():
+    return
+  defined = set()
+  mutable = set()
+  for st in ir.walk_stmts(sub.body):
+    for v in ir.stmt_defs(st):
+      if v.uid in defined:
+        mutable.add(v.uid)
+      defined.add(v.uid)
+  params = {v.uid for v in sub.params if isinstance(v, Var)}
+  mutable.update(params & defined)
+  chain = []
+  for st in reversed(sub.body):
+    if not isinstance(st, Assign) or st.var.uid not in needed or st.var.uid in bindings or st.var.uid in mutable:
+      continue
+    if not _is_pure_scalar_expr(st.value):
+      continue
+    deps = {v.uid for v in ir.walk_expr(st.value) if isinstance(v, Var)}
+    if deps & mutable:
+      continue
+    needed.update(deps)
+    chain.append((st, deps))
+  for st, deps in reversed(chain):
+    if deps <= bindings.keys():
+      bindings[st.var.uid] = _clone.subst_expr(st.value, bindings)
 
 
 def _param_var_uids(params: list) -> set[int]:
@@ -630,8 +666,13 @@ def _elaborate_split_once(primal, arg_keys, state: ElabState, options: Options, 
         for sr, co in zip(sub_fn.results, st.outs):
           if isinstance(sr, Var) and not isinstance(sr.type, BufType):
             sub_subst[sr.uid] = co
+        _bind_result_dimensions(sub_fn, sub_subst, (meta[1] for meta in sub_abi.buf_results.values()))
         for k, ov in enumerate(st.outs):
           if isinstance(ov.type, BufType) and k in sub_abi.buf_results:
+            if any(
+              isinstance(v, Var) and v.uid not in sub_subst for d in sub_abi.buf_results[k][1] for v in ir.walk_expr(d)
+            ):
+              continue
             shp_exprs = tuple(_clone.subst_expr(d, sub_subst) for d in sub_abi.buf_results[k][1])
             top_buf_counts[ov.uid] = iprod(shp_exprs) if shp_exprs else ONE
 
