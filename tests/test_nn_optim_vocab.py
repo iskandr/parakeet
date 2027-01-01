@@ -236,3 +236,26 @@ def test_normalization_vector_axis(backend, axis):
     np.testing.assert_allclose(rms, x / np.sqrt(np.mean(x**2, axis=axis, keepdims=True) + 1e-5) * gain)
   with pytest.raises(ValueError, match="normalization vector"):
     run(x, np.ones(4), b)
+
+
+@pytest.mark.parametrize("backend", [None, "c", "multicore"])
+def test_causal_attention_shared_and_per_head_masks(backend):
+  model = par.nn.CausalSelfAttention(4, 2, rng=np.random.default_rng(1))
+  model.wq.weight[:] = 0
+  model.wk.weight[:] = 0
+  model.wv.weight[:] = np.eye(4)
+  model.wo.weight[:] = np.eye(4)
+
+  def attend(layer, x, mask):
+    return layer(x, mask)
+
+  run = par.jit(attend, backend=backend) if backend else attend
+  x = np.arange(1, 13, dtype=np.float32).reshape(3, 4)
+  shared = np.array([[False, False, False], [False, True, True], [True, False, True]])
+  expected = np.stack([np.zeros_like(x[0]), x[1], (x[0] + x[2]) / 2])
+  for batch in (x, x[None]):
+    np.testing.assert_allclose(run(model, batch, shared), expected.reshape(batch.shape))
+    per_head = np.stack([shared, np.zeros_like(shared)])
+    partial = expected.copy()
+    partial[:, 2:] = 0
+    np.testing.assert_allclose(run(model, batch, per_head), partial.reshape(batch.shape))

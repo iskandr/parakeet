@@ -2901,7 +2901,9 @@ def backprop_ssa(
 def _dim_key(d: ir.Expr) -> tuple:
   """Canonical structural key for a dimension expression (for axis multiset comparison)."""
   if isinstance(d, ir.Const):
-    return ("const", int(d.value))
+    # This key also compares reduction payloads, including fractional and
+    # non-finite mask constants. Integer conversion loses that distinction.
+    return ("const", d.type, repr(d.value))
   if isinstance(d, ir.Var):
     return ("var", d.uid)
   if isinstance(d, ssa.Val):

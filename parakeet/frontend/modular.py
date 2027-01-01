@@ -1052,6 +1052,10 @@ def try_call_modular(
     from .elab import _MISSING, Frame
 
     path = parent_path + ((id(node) if node is not None else 0, id(fnode), sig),)
+    # Early returns and checks inside a subfunction must not flush deferred
+    # gathers that belong to the caller and refer to its private bindings.
+    caller_checks = el._pending_gather_checks
+    el._pending_gather_checks = []
     try:
       with el.in_block(sub_block, sub_scope):
         frame = Frame(
@@ -1179,6 +1183,7 @@ def try_call_modular(
 
         raw_tpl = _pack_out(raw_out)
     finally:
+      el._pending_gather_checks = caller_checks
       for lex_env, nm, orig_val in reversed(saved_lex_overrides):
         lex_env[nm] = orig_val
 
