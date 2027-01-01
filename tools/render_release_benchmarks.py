@@ -551,7 +551,7 @@ def render_guide(bundles, *, check=False):
 
 def validate_release(bundles, version, changelog):
   """Reject stale or mixed results before touching any published measurements."""
-  from benchmarks.__main__ import _row_failures, cross_backend_audit
+  from benchmarks.__main__ import _row_failures, comparator_coverage_audit, cross_backend_audit
 
   heading = re.search(r"^## (\S+)", changelog, re.M)
   if not heading or heading[1] != version:
@@ -586,16 +586,20 @@ def validate_release(bundles, version, changelog):
       b.suite for b in BENCHMARKS if b.default_in_all and (b.supports_gpu if device == "cuda" else b.supports_cpu)
     }
     required = supported | {"guide", "pairwise" if device == "cuda" else "shape_reuse"}
-    # Archived releases through 2.6 predate the CPU alignment stage.
-    if tuple(map(int, version.split(".")[:2])) <= (2, 6):
+    # Archived releases through 2.7 predate the CPU alignment stage.
+    if tuple(map(int, version.split(".")[:2])) <= (2, 7):
       required.discard("cigar_walk")
     missing = required.difference(bundle["stages"])
     if missing:
       raise ValueError(f"{device} release bundle is missing {sorted(missing)}")
-  audit = cross_backend_audit(dict(zip(("cuda", "cpu"), bundles, strict=True)))
+  by_device = dict(zip(("cuda", "cpu"), bundles, strict=True))
+  audit = cross_backend_audit(by_device)
   for failures in audit.values():
     if failures:
       raise ValueError(f"Inconsistent release measurements: {failures[0]}")
+  missing_comparators = comparator_coverage_audit(by_device)["missing_comparators"]
+  if missing_comparators:
+    raise ValueError(f"Missing release comparators: {missing_comparators[0]}")
 
 
 def main(*, check=False):

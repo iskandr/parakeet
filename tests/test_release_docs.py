@@ -171,3 +171,16 @@ def test_compiler_diagnostics_are_in_the_appendix():
     marker = f"<!-- measurements {group} -->"
     assert marker not in workloads and marker in appendix
   assert "benchmark-results.md#compiler-measurements" in (docs / "release-benchmarks.md").read_text(encoding="utf-8")
+
+
+def test_release_requires_working_external_comparators(bundles):
+  cpu = bundles[1]
+  arms = cpu["stages"]["scientific"]["workloads"]
+  key = next(iter(arms))
+  measurements = arms[key]["arms"]
+  for label in list(measurements):
+    if not label.lower().startswith("parakeet"):
+      del measurements[label]
+  with pytest.raises(ValueError, match="Missing release comparators") as exc:
+    validate_release(bundles, cpu["release"][1:], (ROOT / "CHANGELOG.md").read_text(encoding="utf-8"))
+  assert key in str(exc.value) and "cpu" in str(exc.value)

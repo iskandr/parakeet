@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -109,15 +110,23 @@ def cross_backend_audit(bundles_by_device: dict[str, dict]) -> dict:
   # Track whether a workload has at least one passing Parakeet arm on each device
   workload_passed: dict[tuple[str, str], set[str]] = {}
 
-  import math
-
   dimensions = {}
   for device, bundle in bundles_by_device.items():
-    for stage_name, stage_data in bundle.get("stages", {}).items():
+    stages = bundle.get("stages", {})
+    if not stages:
+      arm_failures.append({"device": device, "path": ["stages"], "error": "no benchmark stages"})
+    for stage, error in bundle.get("failures", {}).items():
+      arm_failures.append({"device": device, "path": [stage], "error": str(error)})
+    for stage_name, stage_data in stages.items():
       for fail in _row_failures(stage_data, (stage_name,)):
         arm_failures.append({"device": device, **fail})
+      seen = set()
+      parakeet_workloads = set()
       for wkey, label, row, shape in _measurements(stage_name, stage_data):
+        seen.add(wkey)
         is_parakeet = label.lower().startswith("parakeet")
+        if is_parakeet:
+          parakeet_workloads.add(wkey)
         path = [stage_name, wkey, label]
 
         def failure(reason):
@@ -129,10 +138,8 @@ def cross_backend_audit(bundles_by_device: dict[str, dict]) -> dict:
           ref_device, ref_shape = dimensions.setdefault((stage_name, wkey), (device, shape))
           if shape != ref_shape:
             failure(f"shapes {shape} differ from {ref_device} {ref_shape}")
-        if not is_parakeet:
-          continue
         key = (stage_name, wkey, label)
-        if stage_name != "shape_reuse":
+        if is_parakeet and stage_name != "shape_reuse":
           if device in parakeet_matrix.setdefault(key, {}):
             failure("duplicate measurement")
           parakeet_matrix[key][device] = row
@@ -147,8 +154,18 @@ def cross_backend_audit(bundles_by_device: dict[str, dict]) -> dict:
           )
         ):
           failure("missing or invalid samples_ms")
-        else:
+        elif is_parakeet:
           workload_passed.setdefault((stage_name, wkey), set()).add(device)
+
+      # Empty containers disappear from per-arm iteration. Count them even
+      # when both devices lost the same row or the suite is CPU-only.
+      if isinstance(stage_data, dict):
+        for schema in ("workloads", "configs", "datasets"):
+          seen.update(str(k).removesuffix("_gpu") for k in stage_data.get(schema, {}))
+      if stage_name != "guide" and not seen:
+        arm_failures.append({"device": device, "path": [stage_name], "error": "no measurements"})
+      for name in sorted(seen - parakeet_workloads):
+        arm_failures.append({"device": device, "path": [stage_name, name], "error": "missing timed Parakeet arm"})
 
   cross_backend_gaps = []
   if len(devices) > 1:
