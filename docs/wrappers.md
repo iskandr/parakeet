@@ -135,7 +135,7 @@ complete NumPy function table.
 For joins and grouped aggregations, measure the same boundary used in
 your application. Passing a DataFrame to the compiled function includes
 input conversion on every call. Reusing preconverted columns can amortize
-that work. The [pandas benchmarks](release-benchmarks.md#tabular-pandas-and-idiomatic-python-styles)
+that work. The [pandas benchmarks](benchmark-results.md#tabular-pandas-and-idiomatic-python-styles)
 distinguish those cases. The [reuse calculation](performance.md#first-call-and-reuse)
 shows how many calls recover a higher first-call cost.
 

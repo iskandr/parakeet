@@ -65,7 +65,8 @@ nav:
       - nanoGPT: gallery/nanogpt.md
       - Bioinformatics: bioinformatics.md
   - Benchmarks:
-      - Current: release-benchmarks.md
+      - Highlights: release-benchmarks.md
+      - Full results: benchmark-results.md
       - Archive: benchmarks-archive.md
   - Reference:
       - API: api.md

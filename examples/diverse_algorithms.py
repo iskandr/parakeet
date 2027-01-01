@@ -448,6 +448,33 @@ def dtw_batch_par(xs, ys):
   return out
 
 
+def _dtw_one_seq(x_row, y_row):
+  t_len = x_row.shape[0]
+  prev = np.full(t_len + 1, 1e30, dtype=np.float64)
+  curr = np.full(t_len + 1, 1e30, dtype=np.float64)
+  prev[0] = 0.0
+  for i in range(1, t_len + 1):
+    xi = x_row[i - 1]
+    curr[0] = 1e30
+    for j in range(1, t_len + 1):
+      d = xi - y_row[j - 1]
+      c = prev[j]
+      if curr[j - 1] < c:
+        c = curr[j - 1]
+      if prev[j - 1] < c:
+        c = prev[j - 1]
+      curr[j] = d * d + c
+    for j in range(t_len + 1):
+      prev[j] = curr[j]
+  return np.sqrt(prev[t_len])
+
+
+@par.jit
+def dtw_batch_comp(xs, ys):
+  """Idiomatic comprehension batched exact Euclidean DTW."""
+  return [_dtw_one_seq(xs[b], ys[b]) for b in range(xs.shape[0])]
+
+
 @par.jit
 def dtw_batch_loop(xs, ys):
   """Single-threaded batched DTW."""
@@ -537,6 +564,50 @@ def viterbi_batch_par(log_init, log_trans, log_emit):
 
   par.parfor(_decode, b_size)
   return paths, scores
+
+
+def _viterbi_one_seq(log_init, log_trans, emit_b):
+  t_len = emit_b.shape[0]
+  k_states = emit_b.shape[1]
+  dp_prev = np.empty(k_states, dtype=np.float64)
+  dp_curr = np.empty(k_states, dtype=np.float64)
+  bp = np.empty((t_len, k_states), dtype=np.int64)
+  path = np.empty(t_len, dtype=np.int64)
+  for s in range(k_states):
+    dp_prev[s] = log_init[s] + emit_b[0, s]
+    bp[0, s] = 0
+  for t in range(1, t_len):
+    for s in range(k_states):
+      best_v = dp_prev[0] + log_trans[0, s]
+      best_i = 0
+      for p in range(1, k_states):
+        cand = dp_prev[p] + log_trans[p, s]
+        if cand > best_v:
+          best_v = cand
+          best_i = p
+      dp_curr[s] = best_v + emit_b[t, s]
+      bp[t, s] = best_i
+    for s in range(k_states):
+      dp_prev[s] = dp_curr[s]
+  best_last = dp_prev[0]
+  best_s = 0
+  for s in range(1, k_states):
+    if dp_prev[s] > best_last:
+      best_last = dp_prev[s]
+      best_s = s
+  path[t_len - 1] = best_s
+  cur = best_s
+  for step in range(t_len - 1):
+    t_idx = t_len - 1 - step
+    cur = bp[t_idx, cur]
+    path[t_idx - 1] = cur
+  return path, best_last
+
+
+@par.jit
+def viterbi_batch_comp(log_init, log_trans, log_emit):
+  """Idiomatic comprehension batched log-space HMM Viterbi decoding."""
+  return [_viterbi_one_seq(log_init, log_trans, log_emit[b]) for b in range(log_emit.shape[0])]
 
 
 # ---------------------------------------------------------------------------

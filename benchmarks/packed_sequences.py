@@ -21,6 +21,16 @@ def gather(view, indices):
   return par.imap(lambda i: view[indices[i]], len(indices))
 
 
+@par.jit
+def gather_index(view, indices):
+  return view[indices]
+
+
+@par.jit
+def gather_comp(view, indices):
+  return [view[i] for i in indices]
+
+
 def run(device, threads, repeats, *, scale: str = "default"):
   import jax
   import jax.numpy as jnp
@@ -52,14 +62,19 @@ def run(device, threads, repeats, *, scale: str = "default"):
   ):
     args = par.to_device((packed, indices), backend="cuda") if cuda else (packed, indices)
 
-    def once():
-      before = CudaDevice.get().launches if cuda else 0
-      value = gather(*args)
-      if cuda and CudaDevice.get().launches <= before:
-        raise AssertionError("packed gather did not launch a CUDA kernel")
-      return value
+    def run_pk(fn):
+      def once():
+        before = CudaDevice.get().launches if cuda else 0
+        value = fn(*args)
+        if cuda and CudaDevice.get().launches <= before:
+          raise AssertionError("packed gather did not launch a CUDA kernel")
+        return value
 
-    pk = time_callable(once, repeats=repeats, sync=sync, check=check)
+      return time_callable(once, repeats=repeats, sync=sync, check=check)
+
+    pk = run_pk(gather)
+    pk_idx = run_pk(gather_index)
+    pk_comp = run_pk(gather_comp)
 
   @jax.jit
   def alternative(data, ids, start):
@@ -70,7 +85,12 @@ def run(device, threads, repeats, *, scale: str = "default"):
     jax.device_put((words, indices, np.int32(offset)), jax.devices("gpu" if cuda else "cpu")[0])
   )
   alt = time_callable(lambda: jax.block_until_ready(alternative(*jargs)), repeats=repeats, check=check)
-  arms = {"Parakeet": pk, "JAX jit (packed gather)": alt}
+  arms = {
+    "Parakeet": pk,
+    "Parakeet (plain indexing)": pk_idx,
+    "Parakeet (comprehension)": pk_comp,
+    "JAX jit (packed gather)": alt,
+  }
 
   try:
     import torch

@@ -42,13 +42,82 @@ class BitPackedArray:
   def __len__(self):
     return self.n_items
 
-  def __getitem__(self, i):
+  def _get_scalar(self, i):
     idx = np.int64(i)
     if idx < 0:
       idx += self.n_items
     if idx < 0 or idx >= self.n_items:
       raise IndexError("packed index out of range")
     return self._read(idx + self.item_offset)
+
+  def __getitem__(self, i):
+    if isinstance(i, slice):
+      n = self.n_items
+      step = 1 if i.step is None else np.int64(i.step)
+      if step == 0:
+        raise ValueError("slice step cannot be zero")
+      if step > 0:
+        start = np.int64(0) if i.start is None else np.int64(i.start)
+        stop = np.int64(n) if i.stop is None else np.int64(i.stop)
+        if start < 0:
+          start += n
+        if stop < 0:
+          stop += n
+        if start < 0:
+          start = np.int64(0)
+        elif start > n:
+          start = np.int64(n)
+        if stop < 0:
+          stop = np.int64(0)
+        elif stop > n:
+          stop = np.int64(n)
+        if step == 1:
+          return BitPackedArray(
+            words=self.words,
+            n_items=max(stop - start, np.int64(0)),
+            bit_width=self.bit_width,
+            order=self.order,
+            item_offset=self.item_offset + start,
+          )
+        count = (stop - start + step - 1) // step if stop > start else np.int64(0)
+      else:
+        start = np.int64(n - 1) if i.start is None else np.int64(i.start)
+        stop = np.int64(-1) if i.stop is None else np.int64(i.stop)
+        if start < 0:
+          start += n
+        if i.stop is not None and stop < 0:
+          stop += n
+        if start < -1:
+          start = np.int64(-1)
+        elif start >= n:
+          start = np.int64(n - 1)
+        if stop < -1:
+          stop = np.int64(-1)
+        elif stop >= n:
+          stop = np.int64(n - 1)
+        count = (start - stop - step - 1) // (-step) if start > stop else np.int64(0)
+      out = np.empty(count, dtype=np.uint8)
+      for k in range(count):
+        out[k] = self._read(start + k * step + self.item_offset)
+      return out
+    if np.ndim(i) > 0:
+      idx = np.asarray(i)
+      if idx.dtype == np.bool_:
+        if idx.ndim != 1 or idx.shape[0] != self.n_items:
+          raise IndexError("boolean mask shape does not match BitPackedArray length")
+        pos = np.nonzero(idx)[0]
+        out = np.empty(pos.shape[0], dtype=np.uint8)
+        for k in range(pos.shape[0]):
+          out[k] = self._read(pos[k] + self.item_offset)
+        return out
+      if idx.dtype.kind not in "iu":
+        raise TypeError("packed indices must be integers or a boolean mask")
+      flat = idx.reshape(-1)
+      out = np.empty(flat.shape[0], dtype=np.uint8)
+      for k in range(flat.shape[0]):
+        out[k] = self._get_scalar(flat[k])
+      return out.reshape(idx.shape)
+    return self._get_scalar(i)
 
   def _read(self, pos):
     width = self.bit_width

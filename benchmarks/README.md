@@ -128,12 +128,15 @@ runplz collect --outputs-dir /tmp/parakeet-cpu-spot
 
 ## Regenerating benchmark figures
 
-After refreshing both release bundles in `docs/assets/suite-a100.json` and
-`docs/assets/suite-cpu32.json`, regenerate the release report, its figures,
-and the performance guide tables from those measurements.
+The [highlights](../docs/release-benchmarks.md) feature one example per task.
+Choose examples for the computation or tradeoff they illustrate. Keep all
+sizes, variants and comparisons in the [full results](../docs/benchmark-results.md).
+
+After refreshing `docs/assets/suite-a100.json` and `docs/assets/suite-cpu32.json`,
+regenerate the charts, full results and performance tables.
 
 ```bash
-python tools/gen_benchmark_figures.py
+python -m tools.render_release_benchmarks
 ```
 
 For a release that targets nanoGPT training performance, pass

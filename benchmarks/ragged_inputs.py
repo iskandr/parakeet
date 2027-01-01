@@ -32,8 +32,42 @@ def windowed(events, code, horizon):
 
 
 @par.jit
+def windowed_comp(events, code, horizon):
+  return [
+    np.sum(
+      events.values[events.offsets[i] : events.offsets[i + 1]][
+        (events.codes[events.offsets[i] : events.offsets[i + 1]] == code)
+        & (
+          events.timestamps[events.offsets[i] : events.offsets[i + 1]]
+          >= events.timestamps[events.offsets[i + 1] - 1] - horizon
+        )
+      ]
+    )
+    if events.offsets[i + 1] > events.offsets[i]
+    else 0.0
+    for i in range(len(events.offsets) - 1)
+  ]
+
+
+@par.jit
 def token_sum(batch):
   return par.imap(lambda i: np.sum(batch.codes[i] != batch.special_tokens["pad"]), len(batch.codes))
+
+
+@par.jit
+def token_sum_comp(batch):
+  pad = batch.special_tokens["pad"]
+  return [np.sum(row != pad) for row in batch.codes]
+
+
+@par.jit
+def grouped_products_loop(values, offsets, weights):
+  out = np.empty((values.shape[0], weights.shape[2]), dtype=values.dtype)
+  for g in range(weights.shape[0]):
+    lo, hi = offsets[g], offsets[g + 1]
+    if hi > lo:
+      out[lo:hi] = values[lo:hi] @ weights[g]
+  return out
 
 
 def event_ref(xp, ts, ids, vals, ptr, rows, code, horizon):
@@ -101,8 +135,17 @@ def measure_grouped(device, threads, repeats, *, cfg=None):
   pk = time_callable(product, repeats=repeats, sync=sync, check=check_packed)
   if cuda:
     pk["launches_per_call"] = launches
+
+  def product_loop():
+    before = CudaDevice.get().launches if cuda else 0
+    result = grouped_products_loop(batch_dev.values, offsets, weights_dev)
+    if cuda and CudaDevice.get().launches <= before:
+      raise AssertionError("grouped product loop did not launch on CUDA")
+    return result
+
   arms = {
     "Parakeet": pk,
+    "Parakeet (per-group loop)": time_callable(product_loop, repeats=repeats, sync=sync, check=check_array),
     "JAX ragged_dot": time_callable(lambda: jax_fn(*jargs).block_until_ready(), repeats=repeats, check=check_array),
   }
   try:
@@ -214,10 +257,12 @@ def run(device, threads, repeats, *, scale: str = "default"):
     grouped_wl = measure_grouped(device, threads, repeats, cfg=cfg)
     hist_arms = {
       "Parakeet": measure(lambda: windowed(events, 4, 50), event_expected, True),
+      "Parakeet (comprehension)": measure(lambda: windowed_comp(events, 4, 50), event_expected, True),
       alt: measure(lambda: event_ref(xp, *args, 4, 50), event_expected),
     }
     tok_arms = {
       "Parakeet": measure(lambda: token_sum(packed), token_expected, True),
+      "Parakeet (comprehension)": measure(lambda: token_sum_comp(packed), token_expected, True),
       alt: measure(
         lambda: xp.bincount(args[-1], weights=(args[1] != 0).astype(xp.float64), minlength=len(ptr) - 1),
         token_expected,

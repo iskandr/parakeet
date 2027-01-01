@@ -56,7 +56,7 @@ L1/SRAM tiles and keeps NumPy's exact first-index rule on ties and NaNs.
 
 `nearest_numpy`, `nearest_comp`, and `nearest_par` all lower to the same tiled
 pairwise schedule on CPU, Metal, and CUDA
-([compare scaling & memory](release-benchmarks.md#scaling-exact-1-nn-with-reference-count)).
+([compare scaling & memory](benchmark-results.md#scaling-exact-1-nn-with-reference-count)).
 
 ### Inverse-distance smoothing
 
@@ -363,4 +363,4 @@ tile so all `G` query heads share one SRAM load of `k` and `v`:
 | **Complex radix-2 FFT** | Unboxed `complex64` Cooley–Tukey FFT and Wirtinger spectral-filter AD | [`examples/fft.py`](https://github.com/iskandr/parakeet/blob/master/examples/fft.py) |
 | **FASTA & CSV byte parsing** | Zero-`PyObject` byte parsing with [`par.split_bytes`](api.md#parakeet.split_bytes), `par.Alphabet.mask`, and [`par.parse_float32`](api.md#parakeet.parse_float32) | [`examples/fasta_io.py`](https://github.com/iskandr/parakeet/blob/master/examples/fasta_io.py) |
 | **Adaptive CudaTree GBDT** | Level-wise BFS histograms + histogram subtraction + thread-per-subtree DFS via [`par.fixed_list`](api.md#parakeet.fixed_list) | [`examples/cudatree_gbdt.py`](https://github.com/iskandr/parakeet/blob/master/examples/cudatree_gbdt.py) |
-| **Diverse algorithms** | Sparse CSR PageRank, 2D bilateral filter, Sinkhorn OT, logistic regression, DTW, HMM Viterbi, RK4 Lorenz | [Benchmarks](release-benchmarks.md#diverse-algorithms-24-core-epyc-and-nvidia-a100) · [`examples/diverse_algorithms.py`](https://github.com/iskandr/parakeet/blob/master/examples/diverse_algorithms.py) |
+| **Diverse algorithms** | Sparse CSR PageRank, 2D bilateral filter, Sinkhorn OT, logistic regression, DTW, HMM Viterbi, RK4 Lorenz | [Benchmarks](benchmark-results.md#diverse-algorithms-24-core-epyc-and-nvidia-a100) · [`examples/diverse_algorithms.py`](https://github.com/iskandr/parakeet/blob/master/examples/diverse_algorithms.py) |

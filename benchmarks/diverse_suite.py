@@ -34,6 +34,7 @@ from benchmarks.harness import parakeet_only_mode, time_first_call
 from examples.diverse_algorithms import (
   bilateral_filter_comp,
   bilateral_filter_par,
+  dtw_batch_comp,
   dtw_batch_par,
   logreg_train_fused_par,
   logreg_train_grad,
@@ -45,6 +46,7 @@ from examples.diverse_algorithms import (
   pagerank_csr_par,
   sinkhorn_online_par,
   sinkhorn_precomp_numpy,
+  viterbi_batch_comp,
   viterbi_batch_par,
 )
 
@@ -72,8 +74,14 @@ PARAKEET_VARIANTS: dict[str, tuple[tuple[str, object], ...]] = {
     ("Parakeet (per-node loop)", pagerank_csr_par),
     ("Parakeet (comprehension)", pagerank_csr_comp),
   ),
-  "dtw": (("Parakeet (per-pair DP)", dtw_batch_par),),
-  "viterbi": (("Parakeet (per-sequence DP)", viterbi_batch_par),),
+  "dtw": (
+    ("Parakeet (per-pair DP)", dtw_batch_par),
+    ("Parakeet (comprehension)", dtw_batch_comp),
+  ),
+  "viterbi": (
+    ("Parakeet (per-sequence DP)", viterbi_batch_par),
+    ("Parakeet (comprehension)", viterbi_batch_comp),
+  ),
 }
 
 

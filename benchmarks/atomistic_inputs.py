@@ -67,6 +67,45 @@ def similarity(words, query):
   return np.where(total == 0, 1.0, common / np.maximum(1, total))
 
 
+@par.jit
+def similarity_numpy(words, query):
+  common = np.bitwise_count(words & query).sum(axis=1)
+  total = np.bitwise_count(words | query).sum(axis=1)
+  return np.where(total == 0, 1.0, common / np.maximum(1, total))
+
+
+def pair_energy_numpy(pos, box, edges):
+  disp = pos[edges.target] - pos[edges.source] + edges.shifts @ box
+  r2 = np.sum(disp * disp, axis=1)
+  q = 1.0 / (r2 * r2 * r2)
+  return 2.0 * np.sum(q * (q - 1.0))
+
+
+@par.jit
+def moments_numpy(pos, box, edges):
+  disp = pos[edges.target] - pos[edges.source] + edges.shifts @ box
+  r2 = np.sum(disp * disp, axis=1)
+  out = np.zeros_like(pos)
+  np.add.at(out, edges.source, disp * (np.exp(-r2) / np.sqrt(r2))[:, None])
+  return out
+
+
+def angular_energy_numpy(pos, box, edges):
+  disp = pos[edges.target] - pos[edges.source] + edges.shifts @ box
+  r2 = np.sum(disp * disp, axis=1)
+  mom = np.zeros_like(pos)
+  np.add.at(mom, edges.source, disp * (np.exp(-r2) / np.sqrt(r2))[:, None])
+  return 0.5 * np.sum(mom * mom)
+
+
+@par.jit
+def messages_numpy(src, dst, features, weight):
+  mapped = features @ weight
+  out = np.zeros_like(mapped)
+  np.add.at(out, dst, mapped[src])
+  return out
+
+
 def run(device, threads, repeats, *, scale: str = "default"):
   from rdkit import Chem, DataStructs
   from rdkit.Chem import rdFingerprintGenerator
@@ -158,8 +197,10 @@ def run(device, threads, repeats, *, scale: str = "default"):
   ):
     neighbors = par.jit(periodic_neighbors)
     grad = par.value_and_grad(pair_energy)
+    grad_np = par.value_and_grad(pair_energy_numpy)
     moment = par.jit(radial_vectors)
     angular = par.value_and_grad(angular_energy)
+    angular_np = par.value_and_grad(angular_energy_numpy)
     project = par.jit(message_sum)
     args = resident((pos, cell, np.linalg.inv(cell), np.ones(3, dtype=bool)))
     positions, box = args[:2]
@@ -167,17 +208,20 @@ def run(device, threads, repeats, *, scale: str = "default"):
     ref_pos = xp.asarray(pos)
     ref_edges = Neighbors(*(xp.asarray(getattr(expected_edges, s)) for s in ("offsets", "source", "target", "shifts")))
     gargs = resident((graph, x, weight))
+    msg_np_args = resident((src, dst, x, weight))
     ref_args = tuple(xp.asarray(a) for a in (src, dst, x, weight))
     w_ingest = pack(vectors)
     w = np.tile(w_ingest, (res_tile, 1)) if res_tile > 1 else w_ingest
     wargs = resident((w, w[0]))
     rows = {}
 
-    def pair(name, label, compiled, alternative, expected, comparator=ref_label):
-      rows[name] = {
-        "label": label,
-        "arms": {"Parakeet": timed(compiled, expected, True), comparator: timed(alternative, expected)},
-      }
+    def pair(name, label, compiled, alternative, expected, comparator=ref_label, extra_pk=None):
+      arms_d = {"Parakeet": timed(compiled, expected, True)}
+      if extra_pk:
+        for pk_lbl, pk_fn in extra_pk:
+          arms_d[pk_lbl] = timed(pk_fn, expected, True)
+      arms_d[comparator] = timed(alternative, expected)
+      rows[name] = {"label": label, "arms": arms_d}
 
     pair(
       "neighbors",
@@ -192,6 +236,7 @@ def run(device, threads, repeats, *, scale: str = "default"):
       lambda: grad(positions, box, edges),
       lambda: analytic(xp, ref_pos, side, ref_edges),
       expected_grad,
+      extra_pk=(("Parakeet (NumPy + value_and_grad)", lambda: grad_np(positions, box, edges)),),
     )
     pair(
       "moments",
@@ -199,6 +244,7 @@ def run(device, threads, repeats, *, scale: str = "default"):
       lambda: moment(positions, box, edges),
       lambda: analytic(xp, ref_pos, side, ref_edges, True),
       expected_moment,
+      extra_pk=(("Parakeet (NumPy np.add.at)", lambda: moments_numpy(positions, box, edges)),),
     )
     pair(
       "angular",
@@ -206,6 +252,7 @@ def run(device, threads, repeats, *, scale: str = "default"):
       lambda: angular(positions, box, edges),
       lambda: angular_reference(xp, ref_pos, side, ref_edges),
       expected_angular,
+      extra_pk=(("Parakeet (NumPy np.add.at + value_and_grad)", lambda: angular_np(positions, box, edges)),),
     )
     pair(
       "messages",
@@ -213,6 +260,7 @@ def run(device, threads, repeats, *, scale: str = "default"):
       lambda: project(*gargs),
       lambda: messages(xp, *ref_args),
       expected_msg,
+      extra_pk=(("Parakeet (NumPy np.add.at)", lambda: messages_numpy(*msg_np_args)),),
     )
     pair(
       "resident",
@@ -221,6 +269,7 @@ def run(device, threads, repeats, *, scale: str = "default"):
       lambda: bulk(res_vectors),
       expected_sim,
       "RDKit bulk (CPU)",
+      extra_pk=(("Parakeet (NumPy bitwise_count)", lambda: similarity_numpy(*wargs)),),
     )
     pair(
       "ingest",

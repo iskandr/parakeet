@@ -1,12 +1,21 @@
 """Keep the release report tied to the package, changelog and recorded checkouts."""
 
 import json
+import re
 from pathlib import Path
 
 import pytest
 
 from tools.mkdocs_source_links import on_config
-from tools.render_release_benchmarks import _publish, render_hardware, validate_release
+from tools.render_release_benchmarks import (
+  _publish,
+  collect,
+  compact_sizes,
+  figure_path,
+  render_hardware,
+  shape_text,
+  validate_release,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -23,6 +32,29 @@ def test_release_site_header():
   from parakeet import __version__
 
   assert on_config({})["site_name"] == f"Parakeet v{__version__}"
+
+
+def test_compact_workload_sizes():
+  assert compact_sizes("50,000,000 rows × 250,000 features") == "50M rows × 250k features"
+  assert compact_sizes("5,500,000 × 2000000") == "5.5M × 2M"
+  assert compact_sizes("22.6 MB, 300,000 records") == "22.6 MB, 300k records"
+  assert compact_sizes("16,777,216 indices from 33M symbols") == "≈16.78M indices from 33M symbols"
+  assert shape_text([[16_000_000]] * 3) == "3 inputs · 16M each"
+  assert shape_text([[1_024, 32], [4_096, 32]]) == "1,024 × 32 · 4,096 × 32"
+
+
+def test_highlights_are_a_subset_of_the_complete_results(bundles):
+  groups = collect(bundles)
+  expected = [figure_path(group, key) for group, workloads in groups.items() for key in workloads]
+
+  def charts(page):
+    markdown = (ROOT / "docs" / page).read_text(encoding="utf-8")
+    return re.findall(r"!\[[^\]]*\]\(assets/([^)]+\.svg)\)", markdown)
+
+  highlights = charts("release-benchmarks.md")
+  assert 0 < len(highlights) == len(set(highlights))
+  assert set(highlights) < set(expected)
+  assert sorted(charts("benchmark-results.md")) == sorted(expected)
 
 
 def test_check_never_rewrites_stale_figures(tmp_path):

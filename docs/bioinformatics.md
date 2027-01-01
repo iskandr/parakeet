@@ -129,4 +129,4 @@ first over `=ACMGRSVTWYHKDBN`.
 
 ---
 
-**See also:** [Bioinformatics benchmarks](release-benchmarks.md#bioinformatics-and-structural-biology-32-core-cpu) · [Library adapters](wrappers.md) · [Data-parallel operators](operators.md)
+**See also:** [Bioinformatics benchmarks](benchmark-results.md#bioinformatics-and-structural-biology-32-core-cpu) · [Library adapters](wrappers.md) · [Data-parallel operators](operators.md)

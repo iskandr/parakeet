@@ -22,6 +22,38 @@ def normalized_product(matrix, rhs):
   return par.normalize_rows(matrix) @ rhs
 
 
+@par.jit
+def normalized_product_comp(indptr, indices, data, rhs):
+  def row_dot(i):
+    lo, hi = indptr[i], indptr[i + 1]
+    w = data[lo:hi]
+    total = np.sum(w)
+    inv = np.float32(1.0) if total == np.float32(0.0) else np.float32(1.0) / total
+    return (w * inv) @ rhs[indices[lo:hi]]
+
+  return [row_dot(i) for i in range(len(indptr) - 1)]
+
+
+@par.jit
+def coverage_numpy(batch, size):
+  pos, chrom, mapq, flags = batch.pos, batch.chrom_id, batch.mapq, batch.flag
+  ptr, words = batch.cigar.offsets, batch.cigar.values
+  rows = np.repeat(np.arange(pos.size), np.diff(ptr))
+  ops = words & np.uint32(15)
+  widths = (words >> np.uint32(4)).astype(np.int64)
+  matches = (ops == 0) | (ops == 7) | (ops == 8)
+  consumes = matches | (ops == 2) | (ops == 3)
+  offsets = np.concatenate((np.zeros(1, dtype=np.int64), np.cumsum(np.where(consumes, widths, 0))))
+  starts = pos[rows] + offsets[:-1] - offsets[ptr[rows]]
+  valid = matches & (chrom[rows] == 0) & (mapq[rows] >= 20) & ((flags[rows] & 4) == 0)
+  lo = np.clip(starts[valid], 0, size)
+  hi = np.clip((starts + widths)[valid], 0, size)
+  diff = np.zeros(size + 1, dtype=np.int64)
+  np.add.at(diff, lo, 1)
+  np.add.at(diff, hi, -1)
+  return np.cumsum(diff)[:-1]
+
+
 def sparse_reference(matrix, rhs, xp):
   totals = xp.asarray(matrix.sum(axis=1)).reshape(-1)
   inverse = 1 / xp.where(totals == 0, 1, totals)
@@ -149,6 +181,7 @@ def run(device, threads, repeats, *, scale: str = "default"):
       return par.to_device(x, backend="cuda") if cuda else x
 
     parakeet_matrix, parakeet_rhs = resident((par.from_scipy(mat), rhs))
+    pk_indptr, pk_indices, pk_data = resident((mat.indptr, mat.indices, mat.data))
     parakeet_batch = resident(batch)
     # Check a separate control-flow path for base calls on the physical device.
     # A covered read contributes exactly one code at the queried position.
@@ -173,10 +206,14 @@ def run(device, threads, repeats, *, scale: str = "default"):
     np.testing.assert_array_equal(observed, expected_calls)
     product = {
       "Parakeet (resident CSR)": timed(lambda: normalized_product(parakeet_matrix, parakeet_rhs), expected, True),
+      "Parakeet (CSR comprehension)": timed(
+        lambda: normalized_product_comp(pk_indptr, pk_indices, pk_data, parakeet_rhs), expected, True
+      ),
       ("CuPy sparse" if cuda else "SciPy sparse"): timed(lambda: sparse_reference(ref_matrix, ref_rhs, xp), expected),
     }
     cov = {
       "Parakeet (resident columns)": timed(lambda: calc_cov(parakeet_batch, 0, 0, size, 20), expected_cov, True),
+      "Parakeet (NumPy arrays)": timed(lambda: coverage_numpy(parakeet_batch, size), expected_cov, True),
       ("CuPy" if cuda else "NumPy"): timed(lambda: vector_coverage(xp, columns, size), expected_cov),
       "Parakeet (Arrow batch to result)": timed(
         lambda: calc_cov(resident(par.from_packed_columns(arrow_table, header)), 0, 0, size, 20), expected_cov, True

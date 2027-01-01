@@ -9,7 +9,7 @@ from ..errors import StaticValueError, TypeInferenceError, UnsupportedError
 from ..ndtypes import Bool, Float32, Float64, Int64, ScalarType, UInt64, WeakBool, join, weak_of_kind
 from ..syntax import ops
 from ..syntax.ir import Assign, Const, Expr, ForRange, If, IndexScatter, ReleaseScope, ScatterUpdate, Scope, Store, Var
-from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, imul, isub
+from ..syntax.ops import ONE, ZERO, I, cast, cmp, iadd, imul, iprod, isub
 from ..syntax.values import (
   CHEAP_COST,
   ArrayVal,
@@ -880,13 +880,140 @@ def tile(el, a, reps):
 @register(np.repeat)
 def repeat(el, a, repeats, axis=None):
   a = _arr(el, a)
-  r = el.tmp(el.as_index(repeats, "repeats"))
-  el.check(cmp("ge", r, 0), "ValueError", "repeats may not contain negative values")
   if axis is None:
     a = el.flat_view(a) if a.rank != 1 else a
     k = 0
   else:
     k = norm_axis(el, axis, a.rank)
+
+  if isinstance(repeats, ArrayVal) and repeats.rank > 0:
+    from ..ndtypes import BufType
+    from ..syntax.ir import IndexExpand
+    from ..syntax.values import Root
+
+    rep = _arr(el, repeats)
+    if rep.rank != 1 or rep.elt.kind not in "iu":
+      raise el.error(TypeInferenceError, f"repeat() array repeats must be 1-d integers, got {describe(rep)}")
+    n = a.shape[k]
+    if isinstance(rep.shape[0], Const) and rep.shape[0].value == 1:
+      r = el.tmp(cast(el.elem(rep, (ZERO,)), I), "rep")
+      el.check(cmp("ge", r, ZERO), "ValueError", "repeats may not contain negative values")
+      a = _use(el, a)
+      shape = tuple(el.tmp(imul(d, r), "n") if j == k else d for j, d in enumerate(a.shape))
+
+      def fn_s(idx):
+        return el.elem(a, tuple(ops.idiv(i, ops.imax(r, 1)) if j == k else i for j, i in enumerate(idx)))
+
+      return el.delayed(a.elt, shape, fn_s, roots=el.get_roots(a), cost=a.cost + 1)
+
+    el.check(
+      cmp("eq", rep.shape[0], n),
+      "ValueError",
+      "operands could not be broadcast together with shape ({0},) ({1},)",
+      n,
+      rep.shape[0],
+    )
+    rep_c = el.as_concrete(rep) if rep.buf is None and rep.cost > CHEAP_COST else rep
+    el.consume(rep_c)
+    idx = Var("i", I)
+    el.nonneg.add(idx.uid)
+    el.upper[idx.uid] = n
+    can_par = el.can_parallel((n,))
+    count_scope = el.new_scope("repeat_cnt")
+    count_blk: list = []
+    with el.in_block(count_blk, count_scope, loop=True, par=can_par, full_axes=((idx, n),)):
+      c_val = cast(el.elem(rep_c, (idx,)), I)
+      el.check(cmp("ge", c_val, ZERO), "ValueError", "repeats may not contain negative values")
+      count_expr = el.tmp(c_val, "cnt")
+
+    emit_k = Var("k", I)
+    el.nonneg.add(emit_k.uid)
+    emit_scope = el.new_scope("repeat_emit")
+    emit_blk: list = []
+    offsets_buf = Var("rep_off", BufType(Int64))
+    total_var = Var("rep_tot", I)
+    el.nonneg.add(total_var.uid)
+    el.scope.owned.append(offsets_buf)
+
+    if a.rank == 1:
+      a_c = el.as_concrete(a) if a.buf is None and a.cost > CHEAP_COST else a
+      el.consume(a_c)
+      with el.in_block(emit_blk, emit_scope, loop=True, par=can_par, full_axes=((idx, n),)):
+        ev = el.tmp(el.elem(a_c, (idx,)), "rv")
+      out_buf = Var("rep_v", BufType(a_c.elt))
+      el.scope.owned.append(out_buf)
+      el.emit(
+        IndexExpand(
+          n,
+          idx,
+          count_blk,
+          count_expr,
+          emit_k,
+          emit_blk,
+          [(out_buf, cast(ev, a_c.elt))],
+          offsets_buf,
+          total_var,
+          count_scope,
+          emit_scope,
+          can_par,
+          el.loc(),
+        )
+      )
+      out_arr = ArrayVal(
+        a_c.elt,
+        (total_var,),
+        buf=out_buf,
+        offset=ZERO,
+        strides=(ONE,),
+        roots=frozenset({Root(el.scope, out_buf.name)}),
+        contig=True,
+      )
+      out_arr.inj = True
+      return out_arr
+
+    # Higher-rank `a` along axis `k`: expand axis indices once and index `a` lazily.
+    with el.in_block(emit_blk, emit_scope, loop=True, par=can_par, full_axes=((idx, n),)):
+      pass
+    idx_buf = Var("rep_idx", BufType(Int64))
+    el.scope.owned.append(idx_buf)
+    el.emit(
+      IndexExpand(
+        n,
+        idx,
+        count_blk,
+        count_expr,
+        emit_k,
+        emit_blk,
+        [(idx_buf, idx)],
+        offsets_buf,
+        total_var,
+        count_scope,
+        emit_scope,
+        can_par,
+        el.loc(),
+      )
+    )
+    idx_arr = ArrayVal(
+      Int64,
+      (total_var,),
+      buf=idx_buf,
+      offset=ZERO,
+      strides=(ONE,),
+      roots=frozenset({Root(el.scope, idx_buf.name)}),
+      contig=True,
+    )
+    idx_arr.inj = True
+    a = _use(el, a)
+    shape = tuple(total_var if j == k else d for j, d in enumerate(a.shape))
+
+    def fn_nd(coord):
+      src_k = el.elem(idx_arr, (coord[k],))
+      return el.elem(a, tuple(src_k if j == k else c for j, c in enumerate(coord)))
+
+    return el.delayed(a.elt, shape, fn_nd, roots=el.get_roots(a) | el.get_roots(idx_arr), cost=a.cost + 2)
+
+  r = el.tmp(el.as_index(repeats, "repeats"))
+  el.check(cmp("ge", r, 0), "ValueError", "repeats may not contain negative values")
   a = _use(el, a)
   shape = tuple(el.tmp(imul(d, r), "n") if j == k else d for j, d in enumerate(a.shape))
 
@@ -1869,76 +1996,262 @@ def _emit_scatter_add(
   )
 
 
-def ufunc_at(el, op: str, a, indices, b=None):
-  """In-place unbuffered scatter (`np.{add,multiply,minimum,maximum}.at(a, idx, b)`)
-  lowered to `IndexScatter`."""
-  scatter_op = {
-    "add": "add",
-    "multiply": "mul",
-    "mul": "mul",
-    "minimum": "min",
-    "min": "min",
-    "maximum": "max",
-    "max": "max",
-  }.get(op)
-  if scatter_op is None:
-    raise el.error(
-      UnsupportedError, f"np.{op}.at() is not supported; add, multiply, minimum, and maximum are supported"
-    )
+_NATIVE_UFUNC_AT_OPS = {
+  "add": "add",
+  "multiply": "mul",
+  "mul": "mul",
+  "minimum": "min",
+  "min": "min",
+  "maximum": "max",
+  "max": "max",
+  "bitwise_and": "bitand",
+  "bitand": "bitand",
+  "bitwise_or": "bitor",
+  "bitor": "bitor",
+  "bitwise_xor": "bitxor",
+  "bitxor": "bitxor",
+  "logical_and": "and",
+  "and": "and",
+  "logical_or": "or",
+  "or": "or",
+  "logical_xor": "xor",
+  "xor": "xor",
+}
+
+
+def ufunc_at(el, op: str, a, indices, b=None, *, ufunc=None):
+  """In-place unbuffered scatter (`np.<ufunc>.at(a, idx, b)`) lowered to `IndexScatter`.
+
+  Supports concrete destination arrays of any rank (`>= 1`), single or tuple
+  integer indices (optionally combined with full `:` slices), NumPy broadcasting
+  for both indices and values, native hardware-accelerated combiners, and
+  arbitrary binary ufuncs analyzed via `analyze_combiner_ir`.
+  """
+  from ..syntax import ir
+  from ..transforms.algebraic_properties import analyze_combiner_ir
+
+  out = _arr(el, a)
+  if out.buf is None:
+    raise el.error(UnsupportedError, f"np.{op}.at() requires a concrete destination array")
+  if out.rank < 1:
+    raise el.error(TypeInferenceError, f"np.{op}.at() requires an array of rank >= 1, got {describe(out)}")
+  if out.readonly:
+    raise el.error(TypeInferenceError, f"np.{op}.at() destination array is read-only")
   if b is None:
     raise el.error(TypeInferenceError, f"{op}.at() requires a third argument 'b'")
-  out = _arr(el, a)
-  if out.rank != 1 or out.buf is None:
-    raise el.error(UnsupportedError, f"np.{op}.at() requires a concrete 1-d destination array")
-  if out.elt.kind == "b":
-    raise el.error(TypeInferenceError, f"np.{op}.at() does not support boolean destination arrays")
-  idx = _arr(el, indices)
-  if idx.rank != 1 or idx.elt.kind not in "iu":
-    raise el.error(TypeInferenceError, f"np.{op}.at() expects 1-d integer indices, got {describe(idx)}")
+
+  scatter_op = _NATIVE_UFUNC_AT_OPS.get(op)
+  fold_obj = None
+  associative = True
+  commutative = True
+
+  if scatter_op is not None:
+    if scatter_op in ("add", "mul", "min", "max") and out.elt.kind == "b":
+      raise el.error(TypeInferenceError, f"np.{op}.at() does not support boolean destination arrays")
+    if scatter_op in ("bitand", "bitor", "bitxor") and out.elt.kind not in "iu":
+      raise el.error(TypeInferenceError, f"np.{op}.at() requires an integer destination array, got {out.elt}")
+    if scatter_op in ("and", "or", "xor") and out.elt.kind != "b":
+      raise el.error(TypeInferenceError, f"np.{op}.at() requires a boolean destination array, got {out.elt}")
+  else:
+    if ufunc is None:
+      raise el.error(UnsupportedError, f"np.{op}.at() is not supported without a binary ufunc combiner")
+    # General binary ufunc path: elaborate `(acc, val) -> cast(ufunc(acc, val), out.elt)`
+    # and infer algebraic properties via `analyze_combiner_ir`.
+    from .adverbs import _const_from_inferred_identity
+
+    acc_var = Var("acc", out.elt)
+    val_var = Var("val", out.elt)
+    c_body: list = []
+    with el.in_block(c_body, loop=True):
+      res = el.call(ufunc, [acc_var, val_var])
+      if not isinstance(res, Expr):
+        raise el.error(
+          TypeInferenceError,
+          f"np.{op}.at() combiner must return a scalar, got {describe(res)}",
+        )
+      res_c = cast(res, out.elt)
+    laws = analyze_combiner_ir(c_body, [acc_var], [val_var], [res_c])
+    law = laws[0] if len(laws) == 1 else None
+    assoc = bool(law is not None and law.associative)
+    comm = bool(law is not None and law.commutative)
+    canon_op = law.canonical_op if (law is not None and assoc and comm) else None
+    pure_combine = all(isinstance(st, (ir.Assign, ir.If, ir.Comment)) for st in ir.walk_stmts(c_body))
+    if (
+      canon_op in ("add", "mul", "min", "max", "bitand", "bitor", "bitxor", "and", "or", "xor")
+      and pure_combine
+      and (canon_op not in ("add", "mul", "min", "max") or out.elt.kind != "b")
+    ):
+      scatter_op = canon_op
+      fold_obj = None
+      associative = True
+      commutative = True
+    else:
+      proven_id_raw = (
+        law.identity[0] if (law is not None and assoc and comm and law.identity and len(law.identity) == 1) else None
+      )
+      proven_id = _const_from_inferred_identity(proven_id_raw, out.elt)
+      fold_obj = ir.Fold(
+        result=Var("uf_res", out.elt),
+        value=Const(False if out.elt.kind == "b" else 0, out.elt),
+        a=acc_var,
+        b=val_var,
+        combine=c_body,
+        combined=res_c,
+        init=proven_id,
+        op="structured" if assoc else None,
+      )
+      scatter_op = "fold"
+      associative = assoc
+      commutative = comm
+
+  # Normalize indices: scalar, array, or tuple of scalars/arrays/full slices (`:`).
+  raw_items = indices if isinstance(indices, tuple) else (indices,)
+  if len(raw_items) == 0 or len(raw_items) > out.rank:
+    raise el.error(
+      TypeInferenceError,
+      f"np.{op}.at() received {len(raw_items)} indices for a {out.rank}-d destination array",
+    )
+
+  # Classify each index entry as "slice" (full axis `:`), "array" (integer ArrayVal), or "scalar" (int Expr).
+  entries: list[tuple[str, object]] = []
+  fancy_axes: list[int] = []
+  for ax, item in enumerate(raw_items):
+    if isinstance(item, slice):
+      if item.start is not None or item.stop is not None or item.step is not None:
+        raise el.error(UnsupportedError, f"np.{op}.at() only supports full slices ':' in index tuples")
+      entries.append(("slice", None))
+    elif isinstance(item, ArrayVal):
+      if item.elt.kind not in "iu":
+        raise el.error(TypeInferenceError, f"np.{op}.at() expects integer indices, got {describe(item)}")
+      entries.append(("array", item))
+      fancy_axes.append(ax)
+    else:
+      sc_idx = el.as_scalar(item, "indices")
+      if sc_idx.type.kind not in "iu":
+        raise el.error(TypeInferenceError, f"np.{op}.at() expects integer indices, got {describe(sc_idx)}")
+      entries.append(("scalar", cast(sc_idx, I)))
+      fancy_axes.append(ax)
+
+  # Check whether fancy indices are contiguous (NumPy moves separated fancy axes to the front).
+  if fancy_axes and (fancy_axes[-1] - fancy_axes[0] + 1 != len(fancy_axes)):
+    raise el.error(
+      UnsupportedError,
+      f"np.{op}.at() does not support non-contiguous integer indices separated by slices",
+    )
+
+  arr_indices = [val for kind, val in entries if kind == "array"]
+  idx_shape: tuple[Expr, ...] = (
+    el.broadcast_shapes([ai.shape for ai in arr_indices], what=f"np.{op}.at() indices") if arr_indices else ()
+  )
+
+  bcast_entries: list[tuple[str, object]] = []
+  for kind, val in entries:
+    if kind == "array":
+      bcast = el.broadcast_to(val, idx_shape, check=True, what=f"np.{op}.at() indices")
+      if bcast.buf is None and bcast.cost > CHEAP_COST:
+        bcast = el.as_concrete(bcast)
+      el.consume(bcast)
+      bcast_entries.append(("array", bcast))
+    else:
+      bcast_entries.append((kind, val))
+
+  # Build the NumPy result/iteration shape:
+  # - before first fancy axis: full slices `:`
+  # - at fancy axes block: `idx_shape`
+  # - after last fancy axis: remaining full slices `:` + trailing axes `out.shape[len(raw_items):]`
+  first_fancy = fancy_axes[0] if fancy_axes else len(raw_items)
+  last_fancy = fancy_axes[-1] if fancy_axes else len(raw_items) - 1
+  pre_slice_axes = [ax for ax in range(first_fancy) if entries[ax][0] == "slice"]
+  post_slice_axes = [ax for ax in range(last_fancy + 1, len(raw_items)) if entries[ax][0] == "slice"]
+  tail_axes = list(range(len(raw_items), out.rank))
+
+  val_shape = (
+    tuple(out.shape[ax] for ax in pre_slice_axes)
+    + idx_shape
+    + tuple(out.shape[ax] for ax in post_slice_axes)
+    + tuple(out.shape[ax] for ax in tail_axes)
+  )
+  scalar_slot = len(val_shape) == 0
+  iter_shape = (ONE,) if scalar_slot else val_shape
+
   if isinstance(b, ArrayVal) and b.rank > 0:
     val_arr = _arr(el, b)
-    if val_arr.rank != 1:
-      raise el.error(TypeInferenceError, f"np.{op}.at() expects scalar or 1-d values, got {describe(val_arr)}")
-    if not (
-      (isinstance(idx.shape[0], Var) and isinstance(val_arr.shape[0], Var) and idx.shape[0].uid == val_arr.shape[0].uid)
-      or (
-        isinstance(idx.shape[0], Const)
-        and isinstance(val_arr.shape[0], Const)
-        and idx.shape[0].value == val_arr.shape[0].value
+    if scalar_slot:
+      raise el.error(
+        TypeInferenceError,
+        f"np.{op}.at() cannot broadcast {val_arr.rank}-d values to a scalar destination element",
       )
-    ):
-      el.check(
-        cmp("eq", idx.shape[0], val_arr.shape[0]), "ValueError", f"np.{op}.at() indices and values lengths differ"
-      )
+    val_arr = el.broadcast_to(val_arr, val_shape, check=True, what=f"np.{op}.at() values")
   else:
     val_s = el.as_scalar(b, "b")
-    val_arr = el.delayed(val_s.type.strong, idx.shape, lambda _: val_s, cost=0)
+    val_arr = el.delayed(val_s.type.strong, iter_shape, lambda _: val_s, cost=0)
 
-  idx_c = el.as_concrete(idx) if idx.buf is None and idx.cost > CHEAP_COST else idx
   val_c = el.as_concrete(val_arr) if val_arr.buf is None and val_arr.cost > CHEAP_COST else val_arr
-  el.consume(idx_c)
   el.consume(val_c)
-  n = out.shape[0]
-  iv = Var("i", I)
+
+  ivs = tuple(Var("i" if len(iter_shape) == 1 else f"i{k}", I) for k in range(len(iter_shape)))
+  for iv, dim in zip(ivs, iter_shape):
+    el.nonneg.add(iv.uid)
+    el.upper[iv.uid] = dim
+
+  n_pre = len(pre_slice_axes)
+  n_idx = len(idx_shape)
+  n_post = len(post_slice_axes)
+  pre_ivs = ivs[:n_pre]
+  idx_ivs = ivs[n_pre : n_pre + n_idx]
+  post_ivs = ivs[n_pre + n_idx : n_pre + n_idx + n_post]
+  tail_ivs = () if scalar_slot else ivs[n_pre + n_idx + n_post :]
+  slice_iv_by_ax = {ax: iv for ax, iv in zip(pre_slice_axes, pre_ivs)}
+  slice_iv_by_ax.update({ax: iv for ax, iv in zip(post_slice_axes, post_ivs)})
+
+  can_par = el.par_depth == 0 and associative and commutative
   sc = Scope("scatter")
   body: list = []
   updates: list[ScatterUpdate] = []
-  with el.in_block(body, sc, loop=True, par=el.par_depth == 0, full_axes=((iv, idx_c.shape[0]),)):
-    raw = cast(el.tmp(el.elem(idx_c, (iv,)), "idx"), I)
-    pos = el.tmp(ops.select(cmp("lt", raw, ZERO), iadd(raw, n), raw), "pos")
-    if el.options.bounds_check:
-      el.check(
-        ops.prim("and", (cmp("ge", pos, ZERO), cmp("lt", pos, n)), Bool),
-        "IndexError",
-        "index {0} is out of bounds for axis 0 with size {1}",
-        raw,
-        n,
+  with el.in_block(body, sc, loop=True, par=can_par, full_axes=tuple(zip(ivs, iter_shape))):
+    dest_coords_list: list[Expr] = []
+    for ax, (kind, entry_val) in enumerate(bcast_entries):
+      if kind == "slice":
+        dest_coords_list.append(slice_iv_by_ax[ax])
+      else:
+        n_ax = out.shape[ax]
+        if kind == "array":
+          raw = cast(el.tmp(el.elem(entry_val, idx_ivs), f"idx_{ax}" if len(bcast_entries) > 1 else "idx"), I)
+        else:
+          raw = entry_val
+        pos_ax = el.tmp(
+          ops.select(cmp("lt", raw, ZERO), iadd(raw, n_ax), raw), f"pos_{ax}" if len(bcast_entries) > 1 else "pos"
+        )
+        if el.options.bounds_check:
+          el.check(
+            ops.prim("and", (cmp("ge", pos_ax, ZERO), cmp("lt", pos_ax, n_ax)), Bool),
+            "IndexError",
+            f"index {{0}} is out of bounds for axis {ax} with size {{1}}",
+            raw,
+            n_ax,
+          )
+        dest_coords_list.append(pos_ax)
+    dest_coords_list.extend(tail_ivs)
+    dest_coords = tuple(dest_coords_list)
+    dest_pos = el.tmp(el.index_expr(out, dest_coords), "dpos")
+    val = cast(el.tmp(el.elem(val_c, ivs), "val"), out.elt)
+    updates.append(
+      ScatterUpdate(
+        out.buf,
+        val,
+        scatter_op,
+        fold=fold_obj,
+        associative=associative,
+        commutative=commutative,
       )
-    dest_pos = el.tmp(el.index_expr(out, (pos,)), "dpos")
-    val = cast(el.tmp(el.elem(val_c, (iv,)), "val"), out.elt)
-    updates.append(ScatterUpdate(out.buf, val, scatter_op))
-  sc_stmt = IndexScatter((idx_c.shape[0],), (iv,), body, n, dest_pos, updates, sc, el.par_depth == 0, el.loc())
-  el.ssa_emitter.record_scatter(sc_stmt, (out,), (pos,))
+    )
+
+  root_arr = out
+  while getattr(root_arr, "view_parent", None) is not None:
+    root_arr = root_arr.view_parent
+  dest_size = iprod(root_arr.shape)
+  sc_stmt = IndexScatter(iter_shape, ivs, body, dest_size, dest_pos, updates, sc, can_par, el.loc())
+  el.ssa_emitter.record_scatter(sc_stmt, (out,), dest_coords)
   el.emit(sc_stmt)
   el.record_store(out)
   return None

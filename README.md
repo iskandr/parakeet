@@ -203,27 +203,17 @@ CPU with a warning, use `with par.options(device_fallback="warn"): ...`.
 Benchmarks
 ==========
 
-Parakeet is strongest where NumPy or CuPy allocates large intermediates
-(pairwise distances, attention scores, chained elementwise expressions) or where
-Python loops replace vectorization. Hand-tuned libraries (`Faiss`, `cuDNN SDPA`,
-`cuBLAS`, `XGBoost`, `LightGBM`) and LLVM/XLA compilers (`Numba`, `JAX`,
-`torch.compile`) still lead on many workloads; every benchmark reports both
-where Parakeet leads and where other tools are faster.
+The [v2.5.0 release report](https://rubinsteyn.com/parakeet/release-benchmarks/)
+compares 12 workloads on an NVIDIA A100 and a 32-core CPU.
+For exact nearest-neighbor search, storing every pairwise feature difference
+would take 77 GB. Parakeet keeps only the closest match for each query.
 
 ![Exact 1-NN search on A100 and 32-core CPU](docs/assets/bench-suite-1nn-gpu-cpu.svg)
 
-The v2.4.0 release report includes warmed timings, first-call costs, and individual
-measurements across all 85 workloads on matched NVIDIA A100 and 32-core CPU
-tiers (plus multi-GPU scaling across Hopper H100/H200 and Blackwell B200),
-with symmetric device-agnostic PyTorch and JAX comparators alongside
-Numba, CuPy, cuDF, Polars, DuckDB, and domain-specific libraries.
-
+The [full results](https://rubinsteyn.com/parakeet/benchmark-results/) include
+first-call costs, warm timings and individual samples for every workload.
 Use [`par.measure_compilation()`](https://rubinsteyn.com/parakeet/api/#parakeet.measure_compilation)
-to see how much of the first call went to specialization and how much went
-to preparing CUDA kernels. The same breakdown appears in the release report.
-
-[Benchmarks report](https://rubinsteyn.com/parakeet/release-benchmarks/) ·
-[Performance guide](https://rubinsteyn.com/parakeet/performance/).
+to [measure compilation in your own code](https://rubinsteyn.com/parakeet/performance/#first-call-and-reuse).
 
 
 More information

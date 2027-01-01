@@ -7916,6 +7916,11 @@ class _VJPBuilder:
       self._emit_domain_pullback(s.shape, idx, full_post_local, post_pb)
 
     # Pull back through each nested ssa.Reduce in reverse order!
+    direct_yield_outer: dict[int, ssa.Val] = {}
+    for r, y in zip(s.results, s.yields):
+      if isinstance(y, ssa.Val) and y.uid in red_res_uids:
+        direct_yield_outer[y.uid] = r
+
     for k in reversed(red_indices):
       red_st = s.body[k]
       assert isinstance(red_st, ssa.Reduce)
@@ -7925,8 +7930,24 @@ class _VJPBuilder:
       needs_post_stmts = False
       for rr in red_st.results:
         if rr.uid in direct_yield_map:
-          dr = post_local_adj.get(rr.uid)
-          p_red_outs.append(TensorGet(direct_yield_map[rr.uid], idx))
+          mat_t = direct_yield_map[rr.uid]
+          outer_r = direct_yield_outer[rr.uid]
+          # Read fresh self.adj[mat_t.uid] so cotangents accumulated by post-ops
+          # and later nested ssa.Reduce statements are included!
+          mat_adj = self.adj.get(mat_t.uid)
+          if mat_t.uid == outer_r.uid:
+            dr = TensorGet(mat_adj, idx) if mat_adj is not None else None
+          else:
+            out_adj = self.adj.get(outer_r.uid)
+            if out_adj is not None and mat_adj is not None:
+              dr = _fop("add", rr.dtype, TensorGet(out_adj, idx), TensorGet(mat_adj, idx))
+            elif out_adj is not None:
+              dr = TensorGet(out_adj, idx)
+            elif mat_adj is not None:
+              dr = TensorGet(mat_adj, idx)
+            else:
+              dr = None
+          p_red_outs.append(TensorGet(mat_t, idx))
         else:
           # Find marker uid for rr
           mk_u = next(u for u, orig in red_markers.items() if orig.uid == rr.uid)
@@ -7934,7 +7955,13 @@ class _VJPBuilder:
           if dr is not None:
             dr = subst_ssa_expr(dr, ssa_map=mk_subst)
             needs_post_stmts = True
-          p_red_outs.append(TensorGet(mat_red_tensors[rr.uid], idx) if rr.uid in mat_red_tensors else rr)
+          # Also add any cotangents accumulated into mat_red_tensors[rr.uid]
+          # by later nested ssa.Reduce statements (e.g. `m = max(x); sum(exp(x - m))`)!
+          mat_t = mat_red_tensors.get(rr.uid)
+          if mat_t is not None and mat_t.uid in self.adj:
+            later_dr = TensorGet(self.adj[mat_t.uid], idx)
+            dr = later_dr if dr is None else _fop("add", rr.dtype, dr, later_dr)
+          p_red_outs.append(TensorGet(mat_t, idx) if mat_t is not None else rr)
         d_red_outs.append(dr)
 
       # Prepare outer_pre statements needed to evaluate `d_red_outs` and `red_st`

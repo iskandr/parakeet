@@ -5274,7 +5274,10 @@ class Elaborator(ArrayMixin):
       from ..lib.adverbs import LibFunction
       from ..lib.numpy_lib import ufunc_at
 
-      return LibFunction(f"{uf_name}.at", lambda el, a, indices, b=None, _op=uf_name: ufunc_at(el, _op, a, indices, b))
+      return LibFunction(
+        f"{uf_name}.at",
+        lambda el, a, indices, b=None, _op=uf_name, _uf=obj: ufunc_at(el, _op, a, indices, b, ufunc=_uf),
+      )
     if isinstance(obj, (ArrayVal, Expr)):
       prop = lib.lookup_property(name)
       if prop is not None:

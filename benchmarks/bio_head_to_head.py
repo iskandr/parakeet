@@ -50,7 +50,9 @@ from examples.bio_extended import (
 )
 from examples.bio_gallery import (
   single_pass_pileup,
+  single_pass_pileup_add_at,
   tanimoto_nearest_hit,
+  tanimoto_nearest_hit_bitwise_count,
 )
 from examples.patro_longread_rna import (
   build_unitig_sshash_index,
@@ -653,6 +655,11 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
     lambda: tanimoto_nearest_hit(q_fp, l_fp, _backend="multicore"), repeats, check=lambda out: ref_tan_box.append(out)
   )
   ref_tan = ref_tan_box[0]
+  tan_arms["Parakeet (NumPy bitwise_count)"] = _bench(
+    lambda: tanimoto_nearest_hit_bitwise_count(q_fp, l_fp, _backend="multicore"),
+    repeats,
+    check=lambda out: np.testing.assert_array_equal(ref_tan, out),
+  )
   try:
     from rdkit import DataStructs
     from rdkit.DataStructs import ExplicitBitVect
@@ -940,6 +947,11 @@ def run_all(fasta_path: str | None = None, repeats: int = 5, *, scale: str = "de
       lambda: single_pass_pileup(pos, bases, phred, is_rev, contig_len, _backend="multicore"),
       repeats,
       check=_chk_pile_tup,
+    ),
+    "Parakeet (NumPy np.add.at)": _bench(
+      lambda: single_pass_pileup_add_at(pos, bases, phred, is_rev, contig_len, _backend="multicore"),
+      repeats,
+      check=_chk_pile_arr,
     ),
     "NumPy (6× bincount)": _bench(_np_pileup, repeats),
   }
@@ -1991,6 +2003,13 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
     sync=cp_sync,
     check=lambda out: np.testing.assert_array_equal(np.asarray(out), ref_tan_idx),
   )
+  _try_arm(
+    tan_arms,
+    "Parakeet (NumPy bitwise_count)",
+    lambda: tanimoto_nearest_hit_bitwise_count(d_qfp, d_lfp, _backend="cuda"),
+    sync=cp_sync,
+    check=lambda out: np.testing.assert_array_equal(np.asarray(out), ref_tan_idx),
+  )
   if torch is not None:
     q_bits = np.unpackbits(q_fp.view(np.uint8), axis=1).astype(np.float32)
     l_bits = np.unpackbits(lib_fp.view(np.uint8), axis=1).astype(np.float32)
@@ -2090,6 +2109,13 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
     lambda: single_pass_pileup(*d_pile, contig_len, _backend="cuda"),
     sync=cp_sync,
     check=lambda out: np.testing.assert_array_equal(np.asarray(out), ref_pile),
+  )
+  _try_arm(
+    pile_arms,
+    "Parakeet (NumPy np.add.at)",
+    lambda: single_pass_pileup_add_at(*d_pile, contig_len, _backend="cuda"),
+    sync=cp_sync,
+    check=lambda out: np.testing.assert_array_equal(np.asarray(out), np.asarray(ref_pile)),
   )
   if torch is not None:
     trp, tbc, tpq, trev = (torch.as_tensor(x, device="cuda") for x in (ref_pos, base_code, phred_q, is_rev))
