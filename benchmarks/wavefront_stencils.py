@@ -29,6 +29,27 @@ def sweep_jvp(x, dx):
   return par.jvp(sweep, (x,), (dx,))
 
 
+@par.jit
+def sweep_loop(x):
+  m, n, k = x.shape
+  table = np.full((m + 1, n + 1, k + 2), np.float32(0.25))
+  for i in range(1, m + 1):
+    for j in range(1, n + 1):
+      for z in range(2, k + 2):
+        table[i, j, z] = (
+          np.float32(0.4) * x[i - 1, j - 1, z - 2]
+          + np.float32(0.3) * table[i - 1, j, z]
+          + np.float32(0.2) * table[i, j - 1, z]
+          + np.float32(0.1) * table[i, j, z - 2]
+        )
+  return table[m, n, k + 1]
+
+
+@par.jit
+def sweep_loop_jvp(x, dx):
+  return par.jvp(sweep_loop, (x,), (dx,))
+
+
 def reference(x, boundary=0.25):
   table = np.empty(x.shape, dtype=np.float64)
   for i, j, k in np.ndindex(x.shape):
@@ -100,7 +121,9 @@ def run(device, threads, repeats, *, scale: str = "default"):
       return stats
 
     pk = time_parakeet(lambda: sweep(inp), check)
+    pk_loop = time_parakeet(lambda: sweep_loop(inp), check)
     parakeet_jvp = time_parakeet(lambda: sweep_jvp(inp, dinp), check_pair)
+    parakeet_loop_jvp = time_parakeet(lambda: sweep_loop_jvp(inp, dinp), check_pair)
 
   @jax.jit
   def alternative(grid):
@@ -129,8 +152,12 @@ def run(device, threads, repeats, *, scale: str = "default"):
   direction = jax.block_until_ready(jax.device_put(dx, arg.device))
   alt_jvp = time_callable(lambda: jax.block_until_ready(directional(arg, direction)), repeats=repeats, check=check_pair)
 
-  causal_arms = {"Parakeet": pk, "JAX jit (rolling hyperplanes)": alt}
-  jvp_arms = {"Parakeet": parakeet_jvp, "JAX jit (rolling hyperplane JVP)": alt_jvp}
+  causal_arms = {"Parakeet": pk, "Parakeet (nested loop)": pk_loop, "JAX jit (rolling hyperplanes)": alt}
+  jvp_arms = {
+    "Parakeet": parakeet_jvp,
+    "Parakeet (nested loop)": parakeet_loop_jvp,
+    "JAX jit (rolling hyperplane JVP)": alt_jvp,
+  }
 
   try:
     import torch

@@ -81,6 +81,16 @@ def single_pass_pileup(ref_pos, base_code, phred_q, is_rev, contig_len):
 
 
 @par.jit
+def single_pass_pileup_add_at(ref_pos, base_code, phred_q, is_rev, contig_len):
+  """Idiomatic NumPy 6-channel BAM pileup using N-D ``np.add.at``."""
+  out = np.zeros((6, contig_len), dtype=np.int64)
+  np.add.at(out, (base_code, ref_pos), 1)
+  np.add.at(out[4], ref_pos, phred_q.astype(np.int64))
+  np.add.at(out[5], ref_pos, is_rev.astype(np.int64))
+  return out
+
+
+@par.jit
 def pileup_loop(ref_pos, base_code, phred_q, is_rev, contig_len):
   """Naive single-loop 6-channel BAM pileup (the first way most people write it)."""
   cnt_a = np.zeros(contig_len, dtype=np.int64)
@@ -159,6 +169,21 @@ def tanimoto_nearest_hit(queries, library):
   denom = pop_q[:, None] + pop_l[None, :] - inter
   sim = np.where(denom > 0, inter.astype(np.float32) / np.maximum(denom, 1).astype(np.float32), np.float32(0.0))
   return par.fold(BestHit, better_hit, sim, axis=1, indexed=True, emit=lambda hit: hit.index)
+
+
+@par.jit
+def tanimoto_nearest_hit_bitwise_count(queries, library):
+  """Idiomatic NumPy 2 Tanimoto 1-NN over packed uint64 fingerprints using ``np.bitwise_count``.
+
+  Fuses the 3-D broadcasting intersection/union expression with ``np.argmax``
+  into a zero-``O(N * M)`` tiled pairwise fold on CPU and CUDA.
+  """
+  pop_q = np.bitwise_count(queries).sum(axis=1)
+  pop_l = np.bitwise_count(library).sum(axis=1)
+  inter = np.bitwise_count(queries[:, None, :] & library[None, :, :]).sum(axis=2)
+  denom = pop_q[:, None] + pop_l[None, :] - inter
+  sim = np.where(denom > 0, inter.astype(np.float32) / np.maximum(denom, 1).astype(np.float32), np.float32(0.0))
+  return np.argmax(sim, axis=1)
 
 
 @par.jit

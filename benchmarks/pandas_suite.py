@@ -25,6 +25,7 @@ Run::
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 import pathlib
@@ -269,6 +270,36 @@ class Portfolio:
 @par.jit
 def portfolio_eval_record(shares, entry_px, live_px, fee_rate, scale):
   p = Portfolio(shares, entry_px, live_px, fee_rate)
+  pnl0 = p.net_pnl()
+  p = p.rebalance(scale)
+  return float(np.sum(pnl0)), float(np.sum(p.notional))
+
+
+@dataclasses.dataclass
+class PortfolioDataclass:
+  """Standard library ``@dataclass`` compiled natively by Parakeet."""
+
+  shares: np.ndarray
+  entry_px: np.ndarray
+  live_px: np.ndarray
+  fee_rate: float
+
+  @property
+  def notional(self):
+    return self.shares * self.live_px
+
+  def net_pnl(self):
+    gross = self.shares * (self.live_px - self.entry_px)
+    fees = np.abs(self.notional) * self.fee_rate
+    return gross - fees
+
+  def rebalance(self, scale):
+    return PortfolioDataclass(self.shares * scale, self.entry_px, self.live_px, self.fee_rate)
+
+
+@par.jit
+def portfolio_eval_dataclass(shares, entry_px, live_px, fee_rate, scale):
+  p = PortfolioDataclass(shares, entry_px, live_px, fee_rate)
   pnl0 = p.net_pnl()
   p = p.rebalance(scale)
   return float(np.sum(pnl0)), float(np.sum(p.notional))
@@ -956,6 +987,12 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
         repeats,
         check=_chk_port,
         ref_fn=lambda: portfolio_eval_record(shares, entry_px, live_px, 0.0005, 1.05),
+      ),
+      "Parakeet (Python @dataclass)": _pk_bench(
+        lambda: portfolio_eval_dataclass(shares_d, entry_px_d, live_px_d, 0.0005, 1.05),
+        repeats,
+        check=_chk_port,
+        ref_fn=lambda: portfolio_eval_dataclass(shares, entry_px, live_px, 0.0005, 1.05),
       ),
       "Python class + NumPy (eager)": _bench(
         lambda: portfolio_eval_python(shares, entry_px, live_px, 0.0005, 1.05),

@@ -20,6 +20,17 @@ def pool(scores, groups, batches):
   return np.sum(par.nested_segmented_logsumexp(scores, groups, batches))
 
 
+def pool_numpy(scores, groups, batches):
+  seg_ends = groups[batches[1:]]
+  ids = np.searchsorted(seg_ends, np.arange(scores.shape[0]), side="right")
+  n_seg = batches.shape[0] - 1
+  maxima = np.full((n_seg, scores.shape[1]), -np.inf, dtype=scores.dtype)
+  np.maximum.at(maxima, ids, scores)
+  masses = np.zeros((n_seg, scores.shape[1]), dtype=scores.dtype)
+  np.add.at(masses, ids, np.exp(scores - maxima[ids]))
+  return np.sum(maxima + np.log(masses))
+
+
 def inputs(scale: str = "default"):
   cfg = make_scale_config(scale, SCALE_CONFIGS)
   rng = np.random.default_rng(583)
@@ -62,6 +73,7 @@ def run(device, threads, repeats, *, scale: str = "default"):
 
     sync = cupy.cuda.runtime.deviceSynchronize
   compiled = par.value_and_grad(pool)
+  compiled_np = par.value_and_grad(pool_numpy)
   with par.options(
     backend="cuda" if cuda else "multicore", num_threads=threads, device_threshold=1, device_fallback="error"
   ):
@@ -73,8 +85,15 @@ def run(device, threads, repeats, *, scale: str = "default"):
       if count < repeats + 2:
         raise AssertionError("expected CUDA kernels on every pooling call")
       result["launches_per_call"] = count / (repeats + 2)
+    before_n = CudaDevice.get().launches if cuda else 0
+    result_np = time_callable(lambda: compiled_np(*args), repeats=repeats, sync=sync, check=check)
+    if cuda:
+      count_n = CudaDevice.get().launches - before_n
+      if count_n < repeats + 2:
+        raise AssertionError("expected CUDA kernels on every NumPy pooling call")
+      result_np["launches_per_call"] = count_n / (repeats + 2)
 
-  arms = {"Parakeet": result}
+  arms = {"Parakeet": result, "Parakeet (NumPy np.maximum.at + np.add.at)": result_np}
   target = jax.devices("gpu" if cuda else "cpu")[0]
   jargs = jax.block_until_ready(jax.device_put(host, target))
   optimized = jax.jit(jax.value_and_grad(jax_pool))
