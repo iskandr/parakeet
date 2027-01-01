@@ -464,6 +464,90 @@ def test_fusion_lp_norm_soundness_and_zero_denom_ieee():
     assert n_reds_absint == 2, "signed int32 abs(INT32_MIN) wraps negative and must not fuse as nonnegative Lp"
     np.testing.assert_allclose(abs_int32(i_min), abs_int32.fn(i_min), rtol=1e-12, atol=1e-12)
 
+  # Issue #913 regression: fusion associativity must depend ONLY on the actual combiner IR and
+  # its proven domain assumptions — never on private fusion cache history or substitute prototypes.
+  from parakeet.transforms import algebraic_properties as ap, fusion
+
+  assert not hasattr(fusion, "_FOLD_LAW_CACHE")
+
+  @par.jit
+  def lp_p20(x):
+    a = np.abs(x)
+    return np.sum((a / np.max(a)) ** 2.0)
+
+  @par.jit
+  def lp_p25(x):
+    a = np.abs(x)
+    return np.sum((a / np.max(a)) ** 2.5)
+
+  @par.jit
+  def lp_p15(x):
+    a = np.abs(x)
+    return np.sum((a / np.max(a)) ** 1.5)
+
+  def _extract_carried_folds(jfn, sample_x, *, fast_math: bool):
+    captured: list[tuple[bool, bool, bool, bool, bool, bool]] = []
+
+    def _trace(name, fn):
+      if name != "sibling fusion":
+        return
+      for st in ir.walk_stmts(fn.body):
+        if isinstance(st, ir.IndexReduce):
+          for fold in st.folds:
+            if fold.carries:
+              f_body = fusion._fold_is_associative(fold, st.body)
+              a_body = ap.is_associative_fold(fold, st.body)[0]
+              f_raw = fusion._fold_is_associative(fold)
+              a_raw = ap.is_associative_fold(fold)[0]
+              with ap._GLOBAL_COMBINER_LAW_CACHE_LOCK:
+                ap._GLOBAL_COMBINER_LAW_CACHE.clear()
+              f_body_after = fusion._fold_is_associative(fold, st.body)
+              f_raw_after = fusion._fold_is_associative(fold)
+              captured.append((f_body, a_body, f_body_after, f_raw, a_raw, f_raw_after))
+
+    with par.options(backend="c", fast_math=fast_math, disk_cache=False):
+      jfn.trace_passes(sample_x, _trace=_trace)
+    return captured
+
+  rng = np.random.default_rng(913)
+  x_sample = rng.standard_normal(256).astype(np.float64) * 4.0
+
+  # Test both compilation orders (p=2.0 -> p=2.5 AND p=2.5 -> p=2.0 after clearing shared cache)
+  # under both strict (fast_math=False) and fast_math=True.
+  for fm in (False, True):
+    with ap._GLOBAL_COMBINER_LAW_CACHE_LOCK:
+      ap._GLOBAL_COMBINER_LAW_CACHE.clear()
+    c_20_first = _extract_carried_folds(lp_p20, x_sample, fast_math=fm)
+    c_25_second = _extract_carried_folds(lp_p25, x_sample, fast_math=fm)
+
+    with ap._GLOBAL_COMBINER_LAW_CACHE_LOCK:
+      ap._GLOBAL_COMBINER_LAW_CACHE.clear()
+    c_25_first = _extract_carried_folds(lp_p25, x_sample, fast_math=fm)
+    c_15_next = _extract_carried_folds(lp_p15, x_sample, fast_math=fm)
+    c_20_second = _extract_carried_folds(lp_p20, x_sample, fast_math=fm)
+
+    for label, rows in (
+      ("p20_first", c_20_first),
+      ("p25_second", c_25_second),
+      ("p25_first", c_25_first),
+      ("p15_next", c_15_next),
+      ("p20_second", c_20_second),
+    ):
+      assert len(rows) == 1, f"{label} (fast_math={fm}) expected 1 fused carried fold, got {rows}"
+      f_body, a_body, f_body_after, f_raw, a_raw, f_raw_after = rows[0]
+      assert f_body is True and a_body is True and f_body_after is True, f"{label}: {rows[0]}"
+      assert f_raw == a_raw == f_raw_after, f"{label} history-dependent raw result: {rows[0]}"
+
+    # Numerical parity against unfused NumPy across regular, zero, mixed-zero, and (under strict IEEE) non-finite inputs
+    for jfn in (lp_p15, lp_p20, lp_p25):
+      with par.options(backend="c", verify=True, fast_math=fm, disk_cache=False):
+        np.testing.assert_allclose(jfn(x_sample), jfn.fn(x_sample), rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(jfn(x_mixed_zero), jfn.fn(x_mixed_zero), rtol=1e-12, atol=1e-12)
+        if not fm:
+          assert np.isnan(jfn(x_zero))
+          assert np.isnan(jfn(x_inf))
+          assert np.isnan(jfn(x_nan1))
+
   # Issue #260 regression 2: unrestricted weighted Lp must NOT overflow at local max under default fast_math=False
   x_ovf = np.array([1.0, 1.0, 2.0], dtype=np.float64)
   w_ovf = np.array([1e308, 1e308, 1.0], dtype=np.float64)

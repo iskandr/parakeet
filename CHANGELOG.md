@@ -1,5 +1,23 @@
 # Changelog
 
+## 2.6.0
+
+- Preserve live array values when writing a computed result directly into an existing buffer. Keep per-update destination indices and scheduling hints when cloning indexed accumulations. Nested verification now checks the enclosing parallel context ([#915](https://github.com/iskandr/parakeet/issues/915), [#907](https://github.com/iskandr/parakeet/issues/907), [#908](https://github.com/iskandr/parakeet/issues/908)).
+- Check associativity on the actual combiner with its domain assumptions. This removes a dependency on the order of previous compilations ([#913](https://github.com/iskandr/parakeet/issues/913)).
+- Serialize concurrent updates to ordinary and masked specialization indexes. Compare derivatives with analytical results and finite differences in the autodiff tests ([#911](https://github.com/iskandr/parakeet/issues/911), [#910](https://github.com/iskandr/parakeet/issues/910)).
+- Preserve historical release links when regenerating the [benchmark report](https://rubinsteyn.com/parakeet/benchmark-results/) ([#926](https://github.com/iskandr/parakeet/issues/926)).
+
+The [release measurements](https://rubinsteyn.com/parakeet/benchmark-results/) compare `6892e750` with v2.5.0 on the same 213 CPU and 202 A100 implementations. The table sums compilation and first calls where recorded (213 CPU and 190 A100 rows) and one warm median per implementation. First calls include compilation. Totals include shape variants, so they describe the suite rather than a single application.
+
+| Hardware and mode | Compile time | First calls | Warm medians |
+|---|---:|---:|---:|
+| CPU32 default | 85.616 s (−1.129 s, −1.30%) | 97.040 s (−1.466 s, −1.49%) | 4,005.28 ms (−60.70 ms, −1.49%) |
+| CPU32 BLAS disabled | 81.398 s (−1.458 s, −1.76%) | 102.442 s (−1.855 s, −1.78%) | 14,119.53 ms (−170.22 ms, −1.19%) |
+| A100 default | 180.022 s (−0.872 s, −0.48%) | 204.017 s (−1.038 s, −0.51%) | 3,831.24 ms (−1.03 ms, −0.03%) |
+| A100 BLAS disabled | 138.947 s (−9.899 s, −6.65%) | 160.994 s (−9.704 s, −5.69%) | 3,877.36 ms (+4.86 ms, +0.13%) |
+
+Individual timings vary. For example, on the A100 the native module training benchmark added 36.8 ms to its first call and saved 0.4384 ms per warm call, breaking even after 84 warm calls for that specialization. The release archive includes per-implementation changes, sample spreads and payback estimates. Both default bundles passed the strict comparator audit. The BLAS-disabled runs omit external baselines by design. All four bundles had zero recorded errors and zero cross-device Parakeet coverage gaps.
+
 ## 2.5.0
 
 - **General `BitPackedArray` indexing, arbitrary-rank & arbitrary-ufunc `np.<ufunc>.at`, variable-length `np.repeat`, and nested-reduce VJP soundness fix (`parakeet/packed.py`, `parakeet/lib/numpy_lib.py`, `parakeet/frontend/elab.py`, `parakeet/ssa/autodiff.py`, `tests/test_packed_and_nd_ufunc_at.py`):**

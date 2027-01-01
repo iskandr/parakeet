@@ -19,6 +19,8 @@ simplification, rematerialization, autodiff, and future SSA optimization passes:
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
+from typing import Any
 
 from ..syntax import ir
 from ..transforms.analysis import _EXPENSIVE_PRIMS, CHEAP_FUSE_COST, LOOP_COST
@@ -726,6 +728,59 @@ def clone_ssa_stmt(
   return s
 
 
+_UNSET = object()
+
+
+def rebuild_index_scatter(
+  s: ir.IndexScatter,
+  *,
+  subst_expr: Callable[[ir.Expr], ir.Expr],
+  subst_buf: Callable[[ir.Var], ir.Var],
+  subst_stmt: Callable[[ir.Stmt], ir.Stmt],
+  subst_fold: Callable[[ir.Fold], ir.Fold],
+  index: tuple[ir.Var, ...] | None = None,
+  scope: ir.Scope | None = None,
+  schedule_hint: Any = _UNSET,
+) -> ir.IndexScatter:
+  """Reconstruct an `ir.IndexScatter` using named fields, preserving per-update `target`
+  overrides, `where`, `parallel`, `loc`, `schedule`, and `schedule_hint`."""
+  if schedule_hint is _UNSET:
+    hint = s.schedule_hint
+    if isinstance(hint, ssa.IndexTileHint):
+      hint = ssa.IndexTileHint(
+        tile_shape=tuple(subst_expr(t) if isinstance(t, ir.Expr) else t for t in hint.tile_shape),
+        stages=hint.stages,
+        monoidal_tile=hint.monoidal_tile,
+      )
+  else:
+    hint = schedule_hint
+  return ir.IndexScatter(
+    shape=tuple(subst_expr(d) for d in s.shape),
+    index=s.index if index is None else index,
+    body=[subst_stmt(st) for st in s.body],
+    dest_size=subst_expr(s.dest_size),
+    target=subst_expr(s.target),
+    updates=[
+      ir.ScatterUpdate(
+        buf=subst_buf(u.buf),
+        value=subst_expr(u.value),
+        op=u.op,
+        fold=None if u.fold is None else subst_fold(u.fold),
+        associative=u.associative,
+        commutative=u.commutative,
+        target=None if u.target is None else subst_expr(u.target),
+      )
+      for u in s.updates
+    ],
+    scope=s.scope if scope is None else scope,
+    parallel=s.parallel,
+    loc=s.loc,
+    where=None if s.where is None else subst_expr(s.where),
+    schedule=s.schedule,
+    schedule_hint=hint,
+  )
+
+
 def _subst_legacy_ir_stmt(s: ir.Stmt, vm: dict[int, ir.Expr], sm: dict[int, ir.Expr]) -> ir.Stmt:
   """Substitute outer `vm`/`sm` into an opaque `ssa.LegacyStmt` (e.g. inside `CustomAD.primal_body`)."""
 
@@ -857,28 +912,12 @@ def _subst_legacy_ir_stmt(s: ir.Stmt, vm: dict[int, ir.Expr], sm: dict[int, ir.E
       schedule=s.schedule,
     )
   if isinstance(s, ir.IndexScatter):
-    return ir.IndexScatter(
-      tuple(se(d) for d in s.shape),
-      s.index,
-      [_subst_legacy_ir_stmt(st, vm, sm) for st in s.body],
-      se(s.dest_size),
-      se(s.target),
-      [
-        ir.ScatterUpdate(
-          sv(u.buf),
-          se(u.value),
-          u.op,
-          None if u.fold is None else sf(u.fold),
-          u.associative,
-          u.commutative,
-        )
-        for u in s.updates
-      ],
-      s.scope,
-      s.parallel,
-      s.loc,
-      None if s.where is None else se(s.where),
-      schedule=s.schedule,
+    return rebuild_index_scatter(
+      s,
+      subst_expr=se,
+      subst_buf=sv,
+      subst_stmt=lambda st: _subst_legacy_ir_stmt(st, vm, sm),
+      subst_fold=sf,
     )
   if isinstance(s, ir.IndexTile):
     from dataclasses import replace as _dc_replace
@@ -1314,6 +1353,7 @@ __all__ = [
   "collect_ssa_defs",
   "count_ssa_uses",
   "is_expanding_map",
+  "rebuild_index_scatter",
   "ssa_block_cost",
   "ssa_expr_cost",
   "ssa_map_cost",

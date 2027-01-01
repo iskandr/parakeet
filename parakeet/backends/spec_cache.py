@@ -2742,8 +2742,20 @@ def bin_path_for(entry_id: str, *, artifact_kind: str, ext: str) -> Path:
   return specs_root_dir() / "bin" / shard / f"{entry_id}{suffix}"
 
 
-def read_idx_candidates(type_key_hash: str) -> list[tuple]:
-  path = idx_path_for(type_key_hash)
+@dataclass(frozen=True, slots=True)
+class _IdxSchema:
+  tag: str
+  entry_id_index: int
+  min_len: int
+
+
+_ORDINARY_IDX_SCHEMA = _IdxSchema(tag="idx_v1", entry_id_index=6, min_len=7)
+_MASKED_IDX_SCHEMA = _IdxSchema(tag="midx_v1", entry_id_index=8, min_len=10)
+_IDX_LOCK_TIMEOUT_S = 5.0
+
+
+def _read_idx_with_schema(key_hash: str, schema: _IdxSchema) -> list[tuple]:
+  path = idx_path_for(key_hash)
   try:
     blob = path.read_bytes()
   except OSError:
@@ -2752,51 +2764,59 @@ def read_idx_candidates(type_key_hash: str) -> list[tuple]:
     _, _, payload = decode_envelope(blob)
   except CorruptCacheEntryError:
     return []
-  if not (isinstance(payload, tuple) and len(payload) == 2 and payload[0] == "idx_v1"):
+  if not (isinstance(payload, tuple) and len(payload) == 2 and payload[0] == schema.tag):
     return []
   _touch_if_stale(path)
   return list(payload[1])
 
 
+def _publish_idx_with_schema(
+  key_hash: str,
+  candidate: tuple,
+  schema: _IdxSchema,
+  reader: Any,
+) -> None:
+  """Serialize read-merge-replace updates to one `.idx` file across processes.
+
+  Uses a per-index lockfile next to `<key_hash>.idx` so concurrent writers for
+  the same index never clobber distinct specialization entries, while readers
+  remain lock-free via atomic rename and unrelated compilations never block
+  each other. Best-effort on I/O errors.
+  """
+  path = idx_path_for(key_hash)
+  lock_path = path.with_name(path.name + ".lock")
+  entry_id = candidate[schema.entry_id_index]
+  try:
+    with _BlockingFileLock(lock_path, timeout_s=_IDX_LOCK_TIMEOUT_S) as acquired:
+      if not acquired:
+        return
+      existing = reader(key_hash)
+      merged = [candidate] + [c for c in existing if len(c) >= schema.min_len and c[schema.entry_id_index] != entry_id]
+      if len(merged) > _MAX_IDX_CANDIDATES:
+        merged = merged[:_MAX_IDX_CANDIDATES]
+      blob = encode_envelope((schema.tag, tuple(merged)))
+      _atomic_write_replace(path, blob)
+  except OSError:
+    return
+
+
+def read_idx_candidates(type_key_hash: str) -> list[tuple]:
+  return _read_idx_with_schema(type_key_hash, _ORDINARY_IDX_SCHEMA)
+
+
 def publish_idx_candidate(type_key_hash: str, candidate: tuple) -> None:
-  """Update `idx/<ab>/<type_key_hash>.idx` via atomic read-merge-replace."""
-  path = idx_path_for(type_key_hash)
-  existing = read_idx_candidates(type_key_hash)
-  entry_id = candidate[6]
-  merged = [candidate] + [c for c in existing if len(c) >= 7 and c[6] != entry_id]
-  if len(merged) > _MAX_IDX_CANDIDATES:
-    merged = merged[:_MAX_IDX_CANDIDATES]
-  blob = encode_envelope(("idx_v1", tuple(merged)))
-  _atomic_write_replace(path, blob)
+  """Update `idx/<ab>/<type_key_hash>.idx` via locked atomic read-merge-replace."""
+  _publish_idx_with_schema(type_key_hash, candidate, _ORDINARY_IDX_SCHEMA, read_idx_candidates)
 
 
 def read_masked_idx_candidates(masked_idx_hash: str) -> list[tuple]:
   """Read masked dead-field specialization `.idx` candidates for `masked_idx_hash`."""
-  path = idx_path_for(masked_idx_hash)
-  try:
-    blob = path.read_bytes()
-  except OSError:
-    return []
-  try:
-    _, _, payload = decode_envelope(blob)
-  except CorruptCacheEntryError:
-    return []
-  if not (isinstance(payload, tuple) and len(payload) == 2 and payload[0] == "midx_v1"):
-    return []
-  _touch_if_stale(path)
-  return list(payload[1])
+  return _read_idx_with_schema(masked_idx_hash, _MASKED_IDX_SCHEMA)
 
 
 def publish_masked_idx_candidate(masked_idx_hash: str, candidate: tuple) -> None:
   """Atomically publish a masked dead-field specialization candidate under `masked_idx_hash`."""
-  path = idx_path_for(masked_idx_hash)
-  existing = read_masked_idx_candidates(masked_idx_hash)
-  entry_id = candidate[8]
-  merged = [candidate] + [c for c in existing if len(c) >= 10 and c[8] != entry_id]
-  if len(merged) > _MAX_IDX_CANDIDATES:
-    merged = merged[:_MAX_IDX_CANDIDATES]
-  blob = encode_envelope(("midx_v1", tuple(merged)))
-  _atomic_write_replace(path, blob)
+  _publish_idx_with_schema(masked_idx_hash, candidate, _MASKED_IDX_SCHEMA, read_masked_idx_candidates)
 
 
 def publish_host_plan_spec(entry_id: str, envelope_bytes: bytes) -> Path:
@@ -2808,6 +2828,79 @@ def publish_host_plan_spec(entry_id: str, envelope_bytes: bytes) -> Path:
 # ---------------------------------------------------------------------------
 # Multi-process safe bounded LRU eviction (512 MiB soft cap -> 80% low-water)
 # ---------------------------------------------------------------------------
+
+
+class _BlockingFileLock:
+  """Cross-platform per-file exclusive lock with bounded retry wait."""
+
+  def __init__(self, path: Path, *, timeout_s: float = _IDX_LOCK_TIMEOUT_S) -> None:
+    self.path = path
+    self.timeout_s = max(0.0, float(timeout_s))
+    self._fd: int | None = None
+    self.acquired = False
+
+  def __enter__(self) -> bool:
+    try:
+      self.path.parent.mkdir(parents=True, exist_ok=True)
+      fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
+      self._fd = fd
+      deadline = time.monotonic() + self.timeout_s
+      sleep_s = 0.001
+      while True:
+        if os.name == "nt":
+          import msvcrt
+
+          try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            self.acquired = True
+            return True
+          except OSError:
+            pass
+        else:
+          import fcntl
+
+          try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.acquired = True
+            return True
+          except OSError:
+            pass
+        if time.monotonic() >= deadline:
+          return False
+        time.sleep(sleep_s)
+        sleep_s = min(sleep_s * 1.5, 0.025)
+    except OSError:
+      self.acquired = False
+      return False
+
+  def __exit__(self, exc_type, exc, tb) -> None:
+    fd = self._fd
+    self._fd = None
+    if fd is None:
+      return
+    try:
+      if self.acquired:
+        if os.name == "nt":
+          import msvcrt
+
+          try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+          except OSError:
+            pass
+        else:
+          import fcntl
+
+          try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+          except OSError:
+            pass
+    finally:
+      try:
+        os.close(fd)
+      except OSError:
+        pass
 
 
 class _NonBlockingFileLock:
@@ -2940,7 +3033,7 @@ def evict_user_cache(
         except ValueError:
           pass
       for fn in filenames:
-        if fn == ".evict.lock":
+        if fn.endswith(".lock"):
           continue
         fp = root_p / fn
         try:

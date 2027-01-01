@@ -60,47 +60,25 @@ from .verify import verify_ssa
 
 @dataclass
 class ADStats:
-  """Counters tracking SSA AD usage vs legacy fallback."""
+  """Counters and metadata tracking SSA AD elaborations."""
 
   ssa_calls: int = 0
-  legacy_calls: int = 0
-  fallback_calls: int = 0
-  fallback_reasons: dict[str, int] = field(default_factory=dict)
   last_engine: str | None = None
-  last_fallback_reason: str | None = None
   last_vjp_meta: dict[str, Any] | None = None
 
   def reset(self) -> None:
     self.ssa_calls = 0
-    self.legacy_calls = 0
-    self.fallback_calls = 0
-    self.fallback_reasons.clear()
     self.last_engine = None
-    self.last_fallback_reason = None
     self.last_vjp_meta = None
 
   def record_ssa(self) -> None:
     self.ssa_calls += 1
     self.last_engine = "ssa"
 
-  def record_legacy(self) -> None:
-    self.legacy_calls += 1
-    self.last_engine = "legacy"
-
-  def record_fallback(self, reason: str) -> None:
-    self.fallback_calls += 1
-    self.fallback_reasons[reason] = self.fallback_reasons.get(reason, 0) + 1
-    self.last_engine = "fallback"
-    self.last_fallback_reason = reason
-
   def snapshot(self) -> dict[str, Any]:
     return {
       "ssa_calls": self.ssa_calls,
-      "legacy_calls": self.legacy_calls,
-      "fallback_calls": self.fallback_calls,
-      "fallback_reasons": dict(self.fallback_reasons),
       "last_engine": self.last_engine,
-      "last_fallback_reason": self.last_fallback_reason,
     }
 
 

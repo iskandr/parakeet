@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import itertools
 import math
+from collections.abc import Sequence
 from dataclasses import replace
 
 from ..ndtypes import Bool
@@ -29,10 +30,8 @@ from ..syntax import ir, ops
 from ..syntax.clone import Cloner, defined
 from ..syntax.ir import Assign, Const, Expr, IndexFilter, IndexMap, IndexReduce, IndexScan, IndexScatter, Var
 from .algebraic_properties import (
-  CoupledGroupLaw,
   analyze_combiner_ir,
   infer_fold_identity,
-  infer_homomorphism_ir,
   is_associative_fold,
 )
 from .analysis import (
@@ -47,9 +46,6 @@ from .analysis import (
 )
 from .normalize import split_invariant_map, squeeze_unit_map
 from .simplify import drop_buffers, has_effects
-
-_FOLD_LAW_CACHE: dict[object, tuple[CoupledGroupLaw, ...]] = {}
-_FOLD_CACHE_LIMIT = 2048
 
 
 def resolved(e: Expr, defs: dict[int, Expr], budget: int = 20) -> Expr:
@@ -1768,7 +1764,7 @@ def filter_reduce(
         f.count, Const(1, f.count.type), a, b, [], ir.Prim("add", (a, b), f.count.type), Const(0, f.count.type), "add"
       )
     )
-  parallel = f.parallel and r.parallel and all(_fold_is_associative(g) for g in folds)
+  parallel = f.parallel and r.parallel and all(_fold_is_associative(g, body) for g in folds)
   scope = rewriter.scope(r.scope)
   scope.owned.extend(f.scope.owned)
   return IndexReduce((f.n,), (f.index,), body, folds, scope, r.home, parallel, r.loc, list(f.body), f.keep)
@@ -1896,90 +1892,13 @@ def fuse_filters(fn: ir.Function, options, ctx=None) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _combiner_struct_expr(e: Expr, vmap: dict[int, object]) -> object:
-  if isinstance(e, Var):
-    return vmap.get(e.uid, ("F", e.uid, e.type.strong.name))
-  if isinstance(e, Const):
-    val = e.value
-    if isinstance(val, float) and math.isnan(val):
-      return ("C", "nan", e.type.strong.name)
-    return ("C", val, e.type.strong.name)
-  if isinstance(e, ir.Cast):
-    return ("Cast", e.type.strong.name, _combiner_struct_expr(e.arg, vmap))
-  if isinstance(e, ir.Prim):
-    return ("P", e.op, e.type.strong.name, tuple(_combiner_struct_expr(a, vmap) for a in e.args))
-  return ("O", type(e).__name__, id(e))
-
-
-def _combiner_struct_block(stmts: list[ir.Stmt], vmap: dict[int, object], nxt: list[int]) -> tuple:
-  items: list[object] = []
-  for st in stmts:
-    if isinstance(st, Assign):
-      rhs = _combiner_struct_expr(st.value, vmap)
-      slot = vmap.get(st.var.uid)
-      if slot is None:
-        slot = ("T", nxt[0], st.var.type.strong.name)
-        nxt[0] += 1
-        vmap[st.var.uid] = slot
-      items.append(("A", slot, rhs))
-    elif isinstance(st, ir.If):
-      items.append(
-        (
-          "I",
-          _combiner_struct_expr(st.cond, vmap),
-          _combiner_struct_block(st.then, vmap, nxt),
-          _combiner_struct_block(st.orelse, vmap, nxt),
-        )
-      )
-    elif isinstance(st, (ir.Comment, ir.ReleaseScope)):
-      continue
-    else:
-      items.append(("X", type(st).__name__))
-  return tuple(items)
-
-
-def _combiner_struct_key(
-  block: list[ir.Stmt],
-  left_vars: list[Var],
-  right_vars: list[Var],
-  out_exprs: list[Expr],
-) -> object:
-  vmap: dict[int, object] = {}
-  for i, v in enumerate(left_vars):
-    vmap[v.uid] = ("L", i, v.type.strong.name)
-  for i, v in enumerate(right_vars):
-    vmap[v.uid] = ("R", i, v.type.strong.name)
-  nxt = [0]
-  return (
-    tuple(v.type.strong.name for v in left_vars),
-    _combiner_struct_block(block, vmap, nxt),
-    tuple(_combiner_struct_expr(e, vmap) for e in out_exprs),
-  )
-
-
-def _analyze_combiner_cached(
-  block: list[ir.Stmt],
-  left_vars: list[Var],
-  right_vars: list[Var],
-  out_exprs: list[Expr],
-) -> tuple[CoupledGroupLaw, ...]:
-  ck = _combiner_struct_key(block, left_vars, right_vars, out_exprs)
-  hit = _FOLD_LAW_CACHE.get(ck)
-  if hit is not None:
-    return hit
-  return analyze_combiner_ir(block, left_vars, right_vars, out_exprs)
-
-
-def _fold_is_associative(f: ir.Fold) -> bool:
+def _fold_is_associative(
+  f: ir.Fold,
+  body: Sequence[ir.Stmt] = (),
+  outer_stmts: Sequence[ir.Stmt] = (),
+) -> bool:
   """Certify whether `f` (primitive or coupled `Fold` + `Carry`) is associative."""
-  left_vars = [f.a, *(c.a for c in f.carries)]
-  right_vars = [f.b, *(c.b for c in f.carries)]
-  outs = [f.combined, *(c.combined for c in f.carries)]
-  ck = _combiner_struct_key(f.combine, left_vars, right_vars, outs)
-  hit = _FOLD_LAW_CACHE.get(ck)
-  if hit is not None:
-    return bool(hit) and all(law.associative for law in hit)
-  ok, _ = is_associative_fold(f)
+  ok, _ = is_associative_fold(f, body=body, outer_stmts=outer_stmts)
   return ok
 
 
@@ -2018,8 +1937,8 @@ def compatible(a: IndexReduce, b: IndexReduce, defs: dict[int, Expr] | IndexFact
   if not same_shape(a.shape, b.shape, defs):
     return False
   # Preserve parallel eligibility: do not merge an associative reduction with a non-associative one
-  a_assoc = all(_fold_is_associative(f) for f in a.folds)
-  b_assoc = all(_fold_is_associative(f) for f in b.folds)
+  a_assoc = all(_fold_is_associative(f, a.body) for f in a.folds)
+  b_assoc = all(_fold_is_associative(f, b.body) for f in b.folds)
   if a_assoc != b_assoc:
     return False
   a_seeded = a.folds[0].init is not None
@@ -2326,17 +2245,6 @@ def _is_weight_overflow_safe(w_expr: Expr | None, fast_math: bool) -> bool:
   return False
 
 
-def _prove_neg_min_max_hom(t) -> bool:
-  """Prove `neg` is a homomorphism `(min) -> (max)` via `infer_homomorphism_ir`."""
-  ax, bx = Var("ha", t), Var("hb", t)
-  ay, by = Var("hc", t), Var("hd", t)
-  f_min = ir.Fold(Var("rmin", t), ax, ax, bx, [], ops.prim("min", (ax, bx), t), op="min")
-  f_max = ir.Fold(Var("rmax", t), ay, ay, by, [], ops.prim("max", (ay, by), t), op="max")
-  xv = Var("hx", t)
-  hom = infer_homomorphism_ir(ops.prim("neg", (xv,), t), xv, f_min, f_max, t, t)
-  return hom is not None
-
-
 def fuse_two_pass_monoid(
   a: IndexReduce,
   b: IndexReduce,
@@ -2426,60 +2334,31 @@ def fuse_two_pass_monoid(
           ma, mb = Var("ma", t), Var("mb", t)
           sa, sb = Var("sa", t), Var("sb", t)
           mnew = Var("mnew", t)
-          comb_stmts: list[ir.Stmt] = [Assign(mnew, ops.prim(f1.op, (ma, mb), t))]
           da = ops.prim("sub", (ma, mnew), t) if is_max else ops.prim("sub", (mnew, ma), t)
           db = ops.prim("sub", (mb, mnew), t) if is_max else ops.prim("sub", (mnew, mb), t)
-          scale_a = ops.prim("mul", (sa, ops.prim("exp", (da,), t)), t)
-          scale_b = ops.prim("mul", (sb, ops.prim("exp", (db,), t)), t)
-          snew = ops.prim("add", (scale_a, scale_b), t)
-          laws = _analyze_combiner_cached(comb_stmts, [ma, sa], [mb, sb], [mnew, snew])
+          # Guard +/-inf extreme merges (e.g. (-inf, -inf) -> (-inf, 0.0)) so a masked
+          # prefix or all-(-inf) parallel chunk never computes (-inf - -inf = NaN) and
+          # poisons later finite merges, while still matching two-pass NaN on all-inf input.
+          ext_c = Const(-math.inf if is_max else math.inf, t)
+          neg_inf_c = Const(-math.inf, t)
+          both_ext = Var("mext", Bool)
+          g_comb_stmts: list[ir.Stmt] = [
+            Assign(mnew, ops.prim(f1.op, (ma, mb), t)),
+            Assign(both_ext, ops.cmp("eq", mnew, ext_c)),
+          ]
+          g_da = ops.select(both_ext, neg_inf_c, da)
+          g_db = ops.select(both_ext, neg_inf_c, db)
+          g_snew = ops.prim(
+            "add",
+            (
+              ops.prim("mul", (sa, ops.prim("exp", (g_da,), t)), t),
+              ops.prim("mul", (sb, ops.prim("exp", (g_db,), t)), t),
+            ),
+            t,
+          )
+          laws = analyze_combiner_ir(g_comb_stmts, [ma, sa], [mb, sb], [mnew, g_snew])
           certified = len(laws) == 1 and laws[0].associative and laws[0].kind == "rescaled_monoid"
-          dlaws: tuple[CoupledGroupLaw, ...] = ()
-          if not certified and not is_max:
-            # Certify softmin via order-reversing isomorphism `neg: (min) -> (max)` + dual max-LSE law
-            dma, dmb = Var("dma", t), Var("dmb", t)
-            dsa, dsb = Var("dsa", t), Var("dsb", t)
-            dmnew = Var("dmnew", t)
-            dsnew = ops.prim(
-              "add",
-              (
-                ops.prim("mul", (dsa, ops.prim("exp", (ops.prim("sub", (dma, dmnew), t),), t)), t),
-                ops.prim("mul", (dsb, ops.prim("exp", (ops.prim("sub", (dmb, dmnew), t),), t)), t),
-              ),
-              t,
-            )
-            dlaws = _analyze_combiner_cached(
-              [Assign(dmnew, ops.prim("max", (dma, dmb), t))], [dma, dsa], [dmb, dsb], [dmnew, dsnew]
-            )
-            certified = (
-              len(dlaws) == 1
-              and dlaws[0].associative
-              and dlaws[0].kind == "rescaled_monoid"
-              and _prove_neg_min_max_hom(t)
-            )
           if certified:
-            # Guard +/-inf extreme merges (e.g. (-inf, -inf) -> (-inf, 0.0)) so a masked
-            # prefix or all-(-inf) parallel chunk never computes (-inf - -inf = NaN) and
-            # poisons later finite merges, while still matching two-pass NaN on all-inf input.
-            ext_c = Const(-math.inf if is_max else math.inf, t)
-            neg_inf_c = Const(-math.inf, t)
-            both_ext = Var("mext", Bool)
-            g_comb_stmts: list[ir.Stmt] = [
-              Assign(mnew, ops.prim(f1.op, (ma, mb), t)),
-              Assign(both_ext, ops.cmp("eq", mnew, ext_c)),
-            ]
-            g_da = ops.select(both_ext, neg_inf_c, da)
-            g_db = ops.select(both_ext, neg_inf_c, db)
-            g_snew = ops.prim(
-              "add",
-              (
-                ops.prim("mul", (sa, ops.prim("exp", (g_da,), t)), t),
-                ops.prim("mul", (sb, ops.prim("exp", (g_db,), t)), t),
-              ),
-              t,
-            )
-            cert_laws = laws if (len(laws) == 1 and laws[0].associative) else dlaws
-            _FOLD_LAW_CACHE[_combiner_struct_key(g_comb_stmts, [ma, sa], [mb, sb], [mnew, g_snew])] = cert_laws
             extra_body, w_val = _clone_weight(w_expr)
             s_raw = Var("lse_s_raw", t)
             carry = ir.Carry(s_raw, w_val, sa, sb, g_snew)
@@ -2539,30 +2418,20 @@ def fuse_two_pass_monoid(
         safe_m = Var("msafe", t)
         zero_c = Const(0.0, t)
         one_c = Const(1.0, t)
-        # Prove rational rescaled monoid associativity on integer p (or p=2 prototype for general positive p)
-        proof_p = p_val if p_val in (1.0, 2.0, 3.0) else 2.0
-        p_ma, p_mb = Var("pma", t), Var("pmb", t)
-        p_sa, p_sb = Var("psa", t), Var("psb", t)
-        p_mnew = Var("pmnew", t)
-        p_ra = _pow_expr(ops.prim("div", (p_ma, p_mnew), t), proof_p, t)
-        p_rb = _pow_expr(ops.prim("div", (p_mb, p_mnew), t), proof_p, t)
-        p_snew = ops.prim("add", (ops.prim("mul", (p_sa, p_ra), t), ops.prim("mul", (p_sb, p_rb), t)), t)
-        laws = _analyze_combiner_cached(
-          [Assign(p_mnew, ops.prim("max", (p_ma, p_mb), t))], [p_ma, p_sa], [p_mb, p_sb], [p_mnew, p_snew]
-        )
+        comb_stmts = [
+          Assign(mnew, ops.prim("max", (ma, mb), t)),
+          Assign(is_zero, ops.cmp("eq", mnew, zero_c)),
+          Assign(safe_m, ops.select(is_zero, one_c, mnew)),
+        ]
+        ra = _pow_expr(ops.prim("div", (ma, safe_m), t), p_val, t)
+        rb = _pow_expr(ops.prim("div", (mb, safe_m), t), p_val, t)
+        # Note: when is_zero holds (ma == mb == 0), safe_m == 1 so ra == rb == 0,
+        # keeping sa * 0.0 + sb * 0.0 so IEEE NaN (e.g. from inf * 0.0 or NaN * 0.0)
+        # propagates cleanly across both scalar steps and parallel chunk merges.
+        snew = ops.prim("add", (ops.prim("mul", (sa, ra), t), ops.prim("mul", (sb, rb), t)), t)
+        # Certify the actual emitted combiner directly over proven non-negative field 0.
+        laws = analyze_combiner_ir(comb_stmts, [ma, sa], [mb, sb], [mnew, snew], nonneg_fields=(0,))
         if len(laws) == 1 and laws[0].associative:
-          comb_stmts = [
-            Assign(mnew, ops.prim("max", (ma, mb), t)),
-            Assign(is_zero, ops.cmp("eq", mnew, zero_c)),
-            Assign(safe_m, ops.select(is_zero, one_c, mnew)),
-          ]
-          ra = _pow_expr(ops.prim("div", (ma, safe_m), t), p_val, t)
-          rb = _pow_expr(ops.prim("div", (mb, safe_m), t), p_val, t)
-          # Note: when is_zero holds (ma == mb == 0), safe_m == 1 so ra == rb == 0,
-          # keeping sa * 0.0 + sb * 0.0 so IEEE NaN (e.g. from inf * 0.0 or NaN * 0.0)
-          # propagates cleanly across both scalar steps and parallel chunk merges.
-          snew = ops.prim("add", (ops.prim("mul", (sa, ra), t), ops.prim("mul", (sb, rb), t)), t)
-          _FOLD_LAW_CACHE[_combiner_struct_key(comb_stmts, [ma, sa], [mb, sb], [mnew, snew])] = laws
           extra_body, w_val = _clone_weight(w_expr)
           zero_elem = zero_c if w_expr is None else ops.prim("mul", (w_val, zero_c), t)
           elem_s = ops.select(ops.cmp("eq", f1.value, zero_c), zero_elem, w_val)
@@ -2606,7 +2475,17 @@ def fuse_two_pass_monoid(
       nb, mb, m2b = Var("wnb", t), Var("wmb", t), Var("wm2b", t)
       nnew = Var("wnnew", t)
       delta = Var("wdelta", t)
-      mnew = ops.prim("add", (ma, ops.prim("div", (ops.prim("mul", (delta, nb), t), nnew), t)), t)
+      # Use weighted mean ma * (na / nnew) + mb * (nb / nnew) so opposite-sign finite
+      # operands (e.g. [1e308, -1e308]) never overflow mb - ma before scaling even under
+      # -ffast-math, and non-finite means (+/-inf, NaN) combine cleanly without inf - inf.
+      m_weighted = ops.prim(
+        "add",
+        (
+          ops.prim("mul", (ma, ops.prim("div", (na, nnew), t)), t),
+          ops.prim("mul", (mb, ops.prim("div", (nb, nnew), t)), t),
+        ),
+        t,
+      )
       m2_term = ops.prim(
         "div",
         (ops.prim("mul", (ops.prim("mul", (delta, delta), t), ops.prim("mul", (na, nb), t)), t), nnew),
@@ -2617,27 +2496,15 @@ def fuse_two_pass_monoid(
         Assign(nnew, ops.prim("add", (na, nb), t)),
         Assign(delta, ops.prim("sub", (mb, ma), t)),
       ]
-      laws = _analyze_combiner_cached(comb_stmts, [na, ma, m2a], [nb, mb, m2b], [nnew, mnew, m2new])
+      laws = analyze_combiner_ir(
+        comb_stmts, [na, ma, m2a], [nb, mb, m2b], [nnew, m_weighted, m2new], positive_fields=(0,)
+      )
       if len(laws) == 1 and laws[0].associative:
         n_res = Var("wf_n", t)
         m_res = Var("wf_mean", t)
         zero_c = Const(0.0, t)
         one_c = Const(1.0, t)
-        # Use weighted mean ma * (na / nnew) + mb * (nb / nnew) so opposite-sign finite
-        # operands (e.g. [1e308, -1e308]) never overflow mb - ma before scaling even under
-        # -ffast-math, and non-finite means (+/-inf, NaN) combine cleanly without inf - inf.
         # Leaf m2 = x - x propagates NaN on NaN / +/-inf (even on singletons).
-        m_weighted = ops.prim(
-          "add",
-          (
-            ops.prim("mul", (ma, ops.prim("div", (na, nnew), t)), t),
-            ops.prim("mul", (mb, ops.prim("div", (nb, nnew), t)), t),
-          ),
-          t,
-        )
-        _FOLD_LAW_CACHE[_combiner_struct_key(comb_stmts, [na, ma, m2a], [nb, mb, m2b], [nnew, m_weighted, m2new])] = (
-          laws
-        )
         wf_body = list(a.body)
         if isinstance(f1.value, Var):
           x_val: Expr = f1.value
@@ -3986,7 +3853,7 @@ def _match_row_pipeline(
     assert isinstance(red, IndexReduce)
     if red.scope.owned or red.where is not None or not red.shape or not red.folds:
       return None
-    if not all(_fold_is_associative(f) for f in red.folds):
+    if not all(_fold_is_associative(f, red.body) for f in red.folds):
       return None
     if _looks_like_contraction(s, red):
       return None
@@ -4275,7 +4142,7 @@ def _match_epilogue_row_pipeline(
     assert isinstance(red, IndexReduce)
     if red.scope.owned or red.where is not None or not red.shape or not red.folds:
       return None
-    if not all(_fold_is_associative(f) for f in red.folds):
+    if not all(_fold_is_associative(f, red.body) for f in red.folds):
       return None
     if _looks_like_contraction(s, red):
       return None

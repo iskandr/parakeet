@@ -1451,6 +1451,14 @@ class _ExpAtom:
 
 
 @dataclass(frozen=True)
+class _PowAtom:
+  """`base ** exp` for a positive finite constant exponent `exp > 0`."""
+
+  base: Any
+  exp: Fraction
+
+
+@dataclass(frozen=True)
 class _OpaqueAtom:
   op: str
   args: tuple[Any, ...]
@@ -1465,7 +1473,9 @@ def _atom_key(atom: Any) -> tuple[int, Any]:
     return (2, len(atom.terms), str(atom))
   if isinstance(atom, _MinSet):
     return (3, len(atom.terms), str(atom))
-  return (4, str(atom))
+  if isinstance(atom, _PowAtom):
+    return (4, str(atom.exp), str(atom.base))
+  return (5, str(atom))
 
 
 def _norm_monomial(pairs: dict[Any, int]) -> tuple[tuple[Any, int], ...]:
@@ -1991,7 +2001,9 @@ def _poly_eval_var_zero(poly: _Poly, var: _SymVar) -> _Poly | None:
       if atom == var:
         has_var = True
         break
-      if isinstance(atom, (_ExpAtom, _Piecewise, _MaxSet, _MinSet, _OpaqueAtom)) and _sym_mentions_vars(atom, vset):
+      if isinstance(atom, (_ExpAtom, _PowAtom, _Piecewise, _MaxSet, _MinSet, _OpaqueAtom)) and _sym_mentions_vars(
+        atom, vset
+      ):
         return None
     if not has_var:
       terms[mono] = coeff
@@ -2073,9 +2085,13 @@ def _sym_neg(x: Any) -> Any:
 
 
 def _sym_sub(a: Any, b: Any) -> Any:
-  # Keep `m1 - max(m1, m2)` as a polynomial atom difference (for online LSE / FlashAttention exp cancellation)
+  # Keep `m1 - max(m1, m2)` and `min(m1, m2) - m1` as polynomial atom differences
+  # (for online LSE, softmin, and FlashAttention exp cancellation) while preserving
+  # tropical distributivity `max(x, y) - c = max(x - c, y - c)` for external shifts `c`.
   def core(x: Any, y: Any) -> Any:
     if isinstance(y, (_MaxSet, _MinSet)) and isinstance(x, (_Rat, _MaxSet, _MinSet)):
+      return _as_rat(x) - _as_rat(y)
+    if isinstance(x, _MinSet) and isinstance(y, _Rat) and y in x.terms:
       return _as_rat(x) - _as_rat(y)
     return _sym_add(x, _sym_neg(y))
 
@@ -2119,6 +2135,20 @@ def _sym_mul(a: Any, b: Any) -> Any:
 
 def _sym_div(a: Any, b: Any) -> Any:
   return _lift_binary(lambda x, y: _as_rat(x) / _as_rat(y), a, b)
+
+
+def _sym_pow(base: Any, exp: Fraction) -> Any:
+  """Symbolic positive constant power `base ** exp` (`exp > 0`), lifted over `_Piecewise`."""
+
+  def core(v: Any) -> Any:
+    if isinstance(v, _Rat):
+      if v.is_zero():
+        return _RAT_ZERO
+      if _rat_equal(v, _RAT_ONE):
+        return _RAT_ONE
+    return _Rat(_Poly.atom(_PowAtom(v, exp)))
+
+  return _lift_unary(core, base)
 
 
 def _sym_exp(x: Any, base: str = "e") -> Any:
@@ -2238,8 +2268,10 @@ def _collect_guards(
   elif isinstance(e, _Rat):
     for m in (*e.num.terms.keys(), *e.den.terms.keys()):
       for atom, _ in m:
-        if isinstance(atom, (_MaxSet, _MinSet)):
+        if isinstance(atom, (_MaxSet, _MinSet, _Piecewise)):
           _collect_guards(atom, bool_vars, cmp_vars, zero_guards, cmp_edges)
+        elif isinstance(atom, _PowAtom):
+          _collect_guards(atom.base, bool_vars, cmp_vars, zero_guards, cmp_edges)
 
 
 def _single_var_name(x: Any) -> str | None:
@@ -2359,7 +2391,7 @@ def _eval_order_rank(x: Any, ranks: dict[str, int]) -> int | None:
 
 def _is_strictly_positive_poly(poly: _Poly, positive_vars: frozenset[str]) -> bool:
   """Return True iff `poly` is guaranteed strictly > 0 whenever every var in `positive_vars` is > 0."""
-  if not poly.terms or not positive_vars:
+  if not poly.terms:
     return False
   for mono, coeff in poly.terms.items():
     if coeff <= 0:
@@ -2370,9 +2402,25 @@ def _is_strictly_positive_poly(poly: _Poly, positive_vars: frozenset[str]) -> bo
           return False
       elif isinstance(atom, _ExpAtom):
         continue
+      elif isinstance(atom, _PowAtom):
+        if not _is_strictly_positive_sym(atom.base, positive_vars):
+          return False
       else:
         return False
   return True
+
+
+def _is_strictly_positive_sym(x: Any, positive_vars: frozenset[str]) -> bool:
+  """Return True iff symbolic expression `x` is guaranteed strictly > 0 under `positive_vars`."""
+  if isinstance(x, _Rat):
+    if x.is_poly():
+      return _is_strictly_positive_poly(x.num, positive_vars)
+    return _is_strictly_positive_poly(x.num, positive_vars) and _is_strictly_positive_poly(x.den, positive_vars)
+  if isinstance(x, _MaxSet):
+    return any(_is_strictly_positive_sym(t, positive_vars) for t in x.terms)
+  if isinstance(x, _MinSet):
+    return bool(x.terms) and all(_is_strictly_positive_sym(t, positive_vars) for t in x.terms)
+  return False
 
 
 def _join_sign(s0: str | None, s1: str | None) -> str | None:
@@ -2736,22 +2784,20 @@ def _eval_bool_in_world(
     if rl is not None and rr is not None:
       return {"lt": rl < rr, "le": rl <= rr, "gt": rl > rr, "ge": rl >= rr, "eq": rl == rr, "ne": rl != rr}[b.op]
     # Denominator-guard over explicitly proven positive count/normalizer variables only
-    if positive_vars and isinstance(rhs, _Rat) and rhs.is_zero() and isinstance(lhs, _Rat) and lhs.is_poly():
-      if _is_strictly_positive_poly(lhs.num, positive_vars):
-        if b.op == "eq":
-          return False
-        if b.op in ("ne", "gt", "ge"):
-          return True
-        if b.op in ("le", "lt"):
-          return False
-    if positive_vars and isinstance(lhs, _Rat) and lhs.is_zero() and isinstance(rhs, _Rat) and rhs.is_poly():
-      if _is_strictly_positive_poly(rhs.num, positive_vars):
-        if b.op == "eq":
-          return False
-        if b.op in ("ne", "lt", "le"):
-          return True
-        if b.op in ("ge", "gt"):
-          return False
+    if positive_vars and isinstance(rhs, _Rat) and rhs.is_zero() and _is_strictly_positive_sym(lhs, positive_vars):
+      if b.op == "eq":
+        return False
+      if b.op in ("ne", "gt", "ge"):
+        return True
+      if b.op in ("le", "lt"):
+        return False
+    if positive_vars and isinstance(lhs, _Rat) and lhs.is_zero() and _is_strictly_positive_sym(rhs, positive_vars):
+      if b.op == "eq":
+        return False
+      if b.op in ("ne", "lt", "le"):
+        return True
+      if b.op in ("ge", "gt"):
+        return False
   return None
 
 
@@ -2776,9 +2822,40 @@ def _poly_needs_world_simplify(poly: _Poly, tie_map: dict[str, str]) -> bool:
     for atom, _exp in mono:
       if isinstance(atom, _SymVar) and atom.name in tie_map:
         return True
-      if isinstance(atom, (_MaxSet, _MinSet, _Piecewise, _ExpAtom)):
+      if isinstance(atom, (_MaxSet, _MinSet, _Piecewise, _ExpAtom, _PowAtom)):
         return True
   return False
+
+
+def _pow_pos_poly(poly: _Poly, exp: Fraction) -> Any:
+  """Factor `(c * prod(a_k ** e_k)) ** exp` into positive multiplicative power atoms."""
+  if poly.is_const():
+    cv = poly.const_val()
+    if cv == 1:
+      return _RAT_ONE
+    return _Rat(_Poly.atom(_PowAtom(_Rat(poly), exp)))
+  if len(poly.terms) == 1:
+    mono, coeff = next(iter(poly.terms.items()))
+    out: Any = _RAT_ONE if coeff == 1 else _Rat(_Poly.atom(_PowAtom(_Rat(_Poly.const(coeff)), exp)))
+    for atom, power in mono:
+      fac = _Rat(_Poly.atom(_PowAtom(_Rat(_Poly.atom(atom)), exp)))
+      for _ in range(power):
+        out = _sym_mul(out, fac)
+    return out
+  return _Rat(_Poly.atom(_PowAtom(_Rat(poly), exp)))
+
+
+def _simplify_pow_in_world(base: Any, exp: Fraction, positive_vars: frozenset[str]) -> Any:
+  """Simplify `base ** exp` (`exp > 0`) in a world, splitting `(num / den) ** exp` ONLY when
+  both numerator and denominator are proven strictly positive in this world."""
+  if isinstance(base, _Rat):
+    if base.is_zero():
+      return _RAT_ZERO
+    if _rat_equal(base, _RAT_ONE):
+      return _RAT_ONE
+    if _is_strictly_positive_poly(base.num, positive_vars) and _is_strictly_positive_poly(base.den, positive_vars):
+      return _sym_div(_pow_pos_poly(base.num, exp), _pow_pos_poly(base.den, exp))
+  return _Rat(_Poly.atom(_PowAtom(base, exp)))
 
 
 def _simplify_poly_in_world(
@@ -2799,6 +2876,9 @@ def _simplify_poly_in_world(
       elif isinstance(atom, _ExpAtom):
         exp_sim = _simplify_poly_in_world(_poly_from_key(atom.exponent), bvals, ranks, positive_vars, tie_map)
         a_val = _sym_exp(exp_sim, atom.base)
+      elif isinstance(atom, _PowAtom):
+        b_sim = _simplify_in_world(atom.base, bvals, ranks, positive_vars)
+        a_val = _simplify_pow_in_world(b_sim, atom.exp, positive_vars)
       elif isinstance(atom, (_MaxSet, _MinSet, _Piecewise)):
         a_val = _simplify_in_world(atom, bvals, ranks, positive_vars)
       else:
@@ -2826,25 +2906,36 @@ def _simplify_in_world(e: Any, bvals: dict[str, bool], ranks: dict[str, int], po
     if v is not None:
       return _BOOL_TRUE if v else _BOOL_FALSE
     return e
-  if isinstance(e, _MaxSet) and ranks:
+  if isinstance(e, _MaxSet):
     sim_terms = [_simplify_in_world(t, bvals, ranks, positive_vars) for t in e.terms]
-    rs = [(t, _eval_order_rank(t, ranks)) for t in sim_terms]
-    if all(r is not None for _, r in rs):
-      best_r = max(r for _, r in rs)  # type: ignore[type-var]
-      winners = [t for t, r in rs if r == best_r]
-      # Under a strict winner, collapse to that single variable; on ties, pick canonical set
-      return winners[0] if len(winners) == 1 else _MaxSet.of(*winners)
+    if positive_vars and any(_is_strictly_positive_sym(t, positive_vars) for t in sim_terms):
+      sim_terms = [t for t in sim_terms if not (isinstance(t, _Rat) and t.is_zero())]
+    if len(sim_terms) == 1:
+      return sim_terms[0]
+    if ranks:
+      rs = [(t, _eval_order_rank(t, ranks)) for t in sim_terms]
+      if all(r is not None for _, r in rs):
+        best_r = max(r for _, r in rs)  # type: ignore[type-var]
+        winners = [t for t, r in rs if r == best_r]
+        # Under a strict winner, collapse to that single variable; on ties, pick canonical set
+        return winners[0] if len(winners) == 1 else _MaxSet.of(*winners)
     return _MaxSet.of(*sim_terms)
-  if isinstance(e, _MinSet) and ranks:
+  if isinstance(e, _MinSet):
     sim_terms = [_simplify_in_world(t, bvals, ranks, positive_vars) for t in e.terms]
-    rs = [(t, _eval_order_rank(t, ranks)) for t in sim_terms]
-    if all(r is not None for _, r in rs):
-      best_r = min(r for _, r in rs)  # type: ignore[type-var]
-      winners = [t for t, r in rs if r == best_r]
-      return winners[0] if len(winners) == 1 else _MinSet.of(*winners)
+    if positive_vars and any(isinstance(t, _Rat) and t.is_zero() for t in sim_terms):
+      if all((isinstance(t, _Rat) and t.is_zero()) or _is_strictly_positive_sym(t, positive_vars) for t in sim_terms):
+        return _RAT_ZERO
+    if len(sim_terms) == 1:
+      return sim_terms[0]
+    if ranks:
+      rs = [(t, _eval_order_rank(t, ranks)) for t in sim_terms]
+      if all(r is not None for _, r in rs):
+        best_r = min(r for _, r in rs)  # type: ignore[type-var]
+        winners = [t for t, r in rs if r == best_r]
+        return winners[0] if len(winners) == 1 else _MinSet.of(*winners)
     return _MinSet.of(*sim_terms)
-  if isinstance(e, _Rat) and ranks:
-    tie_map = _tie_rep_map(ranks)
+  if isinstance(e, _Rat) and (ranks or bvals or positive_vars):
+    tie_map = _tie_rep_map(ranks) if ranks else {}
     if _poly_needs_world_simplify(e.num, tie_map) or (not e.is_poly() and _poly_needs_world_simplify(e.den, tie_map)):
       num_s = _simplify_poly_in_world(e.num, bvals, ranks, positive_vars, tie_map)
       if e.is_poly():
@@ -3719,6 +3810,16 @@ def _eval_ir_expr_sym_range(
         and e.type.kind == "f"
       ):
         return _SYM_NAN, _RANGE_NAN
+      if op == "pow" and e.type.kind == "f":
+        base, exp = args
+        if isinstance(exp, _SymNaN):
+          if isinstance(base, _Rat) and _rat_equal(base, _RAT_ONE):
+            return _RAT_ONE, _RANGE_ONE
+          if isinstance(base, _SymNaN):
+            return _SYM_NAN, _RANGE_NAN
+          raise _SymOverflow
+        if isinstance(exp, _Rat) and exp.is_poly() and exp.num.is_const():
+          return (_RAT_ONE, _RANGE_ONE) if exp.num.const_val() == 0 else (_SYM_NAN, _RANGE_NAN)
       raise _SymOverflow
     if op == "neg":
       if isinstance(args[0], _SymInf):
@@ -3842,6 +3943,12 @@ def _eval_ir_expr_sym_range(
     if op == "pow":
       base, exp = args
       r_base = ranges[0]
+      if exp is _SYM_NAN:
+        return _SYM_NAN, _RANGE_NAN
+      if base is _SYM_NAN:
+        if isinstance(exp, _Rat) and exp.is_poly() and exp.num.is_const() and exp.num.const_val() == 0:
+          return _RAT_ONE, _RANGE_ONE
+        return _SYM_NAN, _RANGE_NAN
       if isinstance(base, _SymInf) or isinstance(exp, _SymInf):
         raise _SymOverflow
       if isinstance(exp, _Rat) and exp.is_poly() and exp.num.is_const():
@@ -3858,6 +3965,8 @@ def _eval_ir_expr_sym_range(
           return base, r_base
         if ev == 0:
           return _RAT_ONE, _RANGE_ONE
+        if ev > 0:
+          return _sym_pow(base, ev), _RANGE_TOP
       raise _SymOverflow
     if op in ("and", "bitand"):
       b0, b1 = _try_as_bool_expr(args[0]), _try_as_bool_expr(args[1])
@@ -4007,7 +4116,18 @@ def _eval_ir_expr_concrete(e: ir.Expr, env: dict[int, Any], *, exact_dtype: bool
     elif op == "mod":
       res = 0 if a[1] == 0 else (a[0] % a[1])
     elif op == "pow":
-      res = a[0] ** a[1]
+      if isinstance(a[0], (int, float)) and isinstance(a[1], (int, float)):
+        if a[0] < 0 and not float(a[1]).is_integer():
+          res = math.nan
+        elif a[0] == 0 and a[1] < 0:
+          res = math.inf
+        else:
+          try:
+            res = a[0] ** a[1]
+          except OverflowError:
+            res = math.inf
+      else:
+        res = a[0] ** a[1]
     elif op == "neg":
       res = -a[0]
     elif op == "pos":
@@ -4623,6 +4743,8 @@ def _sym_mentions_vars(obj: Any, var_names: set[str]) -> bool:
     return obj.name in var_names
   if isinstance(obj, _ExpAtom):
     return any(_sym_mentions_vars(a, var_names) for mono, _ in obj.exponent for a, _ in mono)
+  if isinstance(obj, _PowAtom):
+    return _sym_mentions_vars(obj.base, var_names)
   if isinstance(obj, _Poly):
     return any(_sym_mentions_vars(a, var_names) for mono in obj.terms for a, _ in mono)
   if isinstance(obj, _Rat):
@@ -5808,6 +5930,7 @@ def _prove_sorted_merge_monoid(
 def is_associative_fold(
   fold: ir.Fold,
   body: Sequence[ir.Stmt] = (),
+  outer_stmts: Sequence[ir.Stmt] = (),
 ) -> tuple[bool, tuple[CoupledGroupLaw, ...]]:
   """Prove associativity of `fold` strictly via `analyze_combiner_ir`.
 
@@ -5822,7 +5945,7 @@ def is_associative_fold(
   if not combine and not fold.carries and fold.op and out_exprs[0] is None:
     out_exprs = [ops.prim(fold.op, (fold.a, fold.b), fold.a.type)]
   try:
-    pos_f, nn_f = infer_fold_sign_fields([f.value for f in fields], body, [f.init for f in fields])
+    pos_f, nn_f = infer_fold_sign_fields([f.value for f in fields], body, [f.init for f in fields], outer_stmts)
     laws = analyze_combiner_ir(
       combine,
       [f.a for f in fields],
@@ -5872,7 +5995,15 @@ def _eval_ir_expr_ieee(e: ir.Expr, env: dict[int, Any]) -> Any:
       elif op == "mod":
         res = 0 if a[1] == 0 else (a[0] % a[1])
       elif op == "pow":
-        res = a[0] ** a[1]
+        if a[0] < 0 and not float(a[1]).is_integer():
+          res = math.nan
+        elif a[0] == 0 and a[1] < 0:
+          res = math.inf
+        else:
+          try:
+            res = float(np.power(np.float64(a[0]), np.float64(a[1]))) if tp.kind == "f" else (a[0] ** a[1])
+          except OverflowError:
+            res = math.inf
       elif op == "neg":
         res = -a[0]
       elif op == "pos":

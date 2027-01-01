@@ -678,6 +678,87 @@ def test_multiprocess_concurrent_compile_and_eviction_stress(tmp_path):
     assert "OK" in r.stdout
 
 
+def test_multiprocess_concurrent_idx_publish_no_lost_entries_and_cap(tmp_path):
+  """Regression #911: concurrent cross-process publishers for the same index key must never lose
+  distinct specialization entries in either ordinary (`idx_v1`) or masked (`midx_v1`) formats,
+  while deduplicating duplicate entry IDs and enforcing `_MAX_IDX_CANDIDATES`."""
+  # 1. Duplicate ID replacement & cap truncation for BOTH ordinary and masked formats
+  with par.options(cache_dir=str(tmp_path / "cache_local")):
+    for is_masked in (False, True):
+      key = f"{'masked' if is_masked else 'ordinary'}_key_0123456789abcdef"
+      pub = spec_cache.publish_masked_idx_candidate if is_masked else spec_cache.publish_idx_candidate
+      rd = spec_cache.read_masked_idx_candidates if is_masked else spec_cache.read_idx_candidates
+      id_pos = 8 if is_masked else 6
+
+      def _make_cand(eid: str, *, tag: str = "v1") -> tuple:
+        base = ((), f"fk_{eid}_{tag}", (), (), False, False, eid, "host_plan")
+        return ("mask", "proj") + base if is_masked else base
+
+      pub(key, _make_cand("dup_a", tag="v1"))
+      pub(key, _make_cand("dup_b", tag="v1"))
+      pub(key, _make_cand("dup_a", tag="v2"))
+      got = rd(key)
+      assert [c[id_pos] for c in got] == ["dup_a", "dup_b"]
+      fk_pos = 3 if is_masked else 1
+      assert got[0][fk_pos] == "fk_dup_a_v2"
+
+      # Cap truncation at _MAX_IDX_CANDIDATES
+      cap = spec_cache._MAX_IDX_CANDIDATES
+      total = cap + 8
+      for idx_i in range(total):
+        pub(key, _make_cand(f"cap_{idx_i:03d}"))
+      got_cap = rd(key)
+      assert len(got_cap) == cap
+      assert [c[id_pos] for c in got_cap] == [f"cap_{idx_i:03d}" for idx_i in range(total - 1, total - 1 - cap, -1)]
+
+  # 2. True multiprocess synchronized-start publish race for BOTH ordinary and masked formats
+  for mode in ("ordinary", "masked"):
+    cache_dir = tmp_path / f"mp_{mode}"
+    barrier_dir = tmp_path / f"barrier_{mode}"
+    barrier_dir.mkdir(parents=True, exist_ok=True)
+    idx_key = f"race_{mode}_deadbeefcafebabe"
+    worker_ids = ["entry_A", "entry_B", "entry_C", "entry_D"]
+
+    def _spawn_writer(wid: str):
+      code = f"""
+      import time
+      from pathlib import Path
+      from parakeet.backends import spec_cache as sc
+
+      bdir = Path({str(barrier_dir)!r})
+      (bdir / f"ready_{wid}").write_text("1")
+      deadline = time.monotonic() + 30.0
+      while len(list(bdir.glob("ready_*"))) < {len(worker_ids)}:
+        assert time.monotonic() < deadline, "barrier timeout"
+        time.sleep(0.002)
+
+      base = ((), "fk_" + {wid!r}, (), (), False, False, {wid!r}, "host_plan")
+      if {mode!r} == "ordinary":
+        sc.publish_idx_candidate({idx_key!r}, base)
+      else:
+        sc.publish_masked_idx_candidate({idx_key!r}, ("mask", "proj") + base)
+      print("DONE", {wid!r})
+      """
+      return _run_py(code, env_extra={"PARAKEET_CACHE_DIR": str(cache_dir), "PARAKEET_DISK_CACHE": "1"})
+
+    with ThreadPoolExecutor(max_workers=len(worker_ids)) as pool:
+      procs = list(pool.map(_spawn_writer, worker_ids))
+    for p in procs:
+      assert p.returncode == 0, f"stdout={p.stdout}\nstderr={p.stderr}"
+
+    with par.options(cache_dir=str(cache_dir)):
+      entries = (
+        spec_cache.read_idx_candidates(idx_key)
+        if mode == "ordinary"
+        else spec_cache.read_masked_idx_candidates(idx_key)
+      )
+    id_pos = 6 if mode == "ordinary" else 8
+    found_ids = {c[id_pos] for c in entries}
+    assert found_ids == set(worker_ids), (
+      f"{mode}: lost concurrent entries: found={found_ids}, expected={set(worker_ids)}"
+    )
+
+
 @pytest.mark.skipif(os.name == "nt", reason="CUDA simulator is POSIX-only")
 def test_cuda_direct_ptx_preserved_across_disk_cache_roundtrip(tmp_path, monkeypatch):
   """Encoding a CUDA CModule with ptx_arch persists direct-PTX entry bodies in DeviceBinaryStore

@@ -309,7 +309,6 @@ def test_lifted_compiler_helpers_create_zero_gc_cycles():
   try:
     for _ in range(20):
       algebraic_properties.combiner_canonical_key(blk, [a], [b], [t])
-      fusion._combiner_struct_key(blk, [a], [b], [t])
       index_simplify._dce_stmt_list(list(blk))
       defined_vars(blk)
       owned_vars(blk, sc)

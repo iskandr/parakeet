@@ -14,6 +14,7 @@ from tools.render_release_benchmarks import (
   figure_path,
   render_hardware,
   shape_text,
+  stamp_release_references,
   validate_release,
 )
 
@@ -32,6 +33,29 @@ def test_release_site_header():
   from parakeet import __version__
 
   assert on_config({})["site_name"] == f"Parakeet v{__version__}"
+
+
+def test_stamp_release_references_preserves_historical_tags():
+  """Regression #926: bumping current release references updates headers and blob/tree
+  source links while leaving historical release-tag links and captions pinned."""
+  sample = (
+    "Parakeet v2.5.0 was measured on an NVIDIA A100 and a 32-core CPU.\n"
+    "[`nanogpt.py`](https://github.com/iskandr/parakeet/blob/v2.5.0/examples/nanogpt.py#L47)\n"
+    "[Release source](https://github.com/iskandr/parakeet/tree/v2.5.0/benchmarks)\n"
+    "This separate [v2.1.0 comparison](https://github.com/iskandr/parakeet/releases/tag/v2.1.0)\n"
+    "In the [v1.54.2 paired A100 runs](https://github.com/iskandr/parakeet/releases/tag/v1.54.2),\n"
+  )
+  bumped = stamp_release_references(sample, "v2.6.0")
+  assert "Parakeet v2.6.0 was measured" in bumped
+  assert "https://github.com/iskandr/parakeet/blob/v2.6.0/examples/nanogpt.py#L47" in bumped
+  assert "https://github.com/iskandr/parakeet/tree/v2.6.0/benchmarks" in bumped
+  assert "[v2.1.0 comparison](https://github.com/iskandr/parakeet/releases/tag/v2.1.0)" in bumped
+  assert "[v1.54.2 paired A100 runs](https://github.com/iskandr/parakeet/releases/tag/v1.54.2)" in bumped
+  # Idempotent on repeated render
+  assert stamp_release_references(bumped, "v2.6.0") == bumped
+  # Live docs/benchmark-results.md must keep the v2.1.0 GPU generations link pinned
+  results_md = (ROOT / "docs" / "benchmark-results.md").read_text(encoding="utf-8")
+  assert "[v2.1.0 comparison](https://github.com/iskandr/parakeet/releases/tag/v2.1.0)" in results_md
 
 
 def test_compact_workload_sizes():
