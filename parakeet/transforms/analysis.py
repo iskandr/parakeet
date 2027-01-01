@@ -1519,11 +1519,11 @@ def buffer_accesses(stmts: list, *, implicit_scatter_reads: bool = True) -> tupl
           add_r(u.buf.uid)
         if u.fold is not None:
           # walk_stmts visits the combiner statements but not their yields.
-          for field in (u.fold, *u.fold.carries):
-            _scan_expr_all(field.value)
-            _scan_expr_all(field.combined)
-            if field.init is not None:
-              _scan_expr_all(field.init)
+          for fold_field in (u.fold, *u.fold.carries):
+            _scan_expr_all(fold_field.value)
+            _scan_expr_all(fold_field.combined)
+            if fold_field.init is not None:
+              _scan_expr_all(fold_field.init)
         _scan_expr_all(u.value)
         if u.target is not None:
           _scan_expr_all(u.target)
