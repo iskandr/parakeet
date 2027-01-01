@@ -27,6 +27,16 @@ Parakeet backends with Numba and Python and verifies every output field.
 
 The full report keeps tiling and shape-reuse measurements in the appendix. The highlights page links to the corresponding workloads in the full report.
 
+## Sampling and variability
+
+The shared timer validates the first result before collecting warm samples.
+It keeps samples in acquisition order and sorts a copy to compute the median
+and interquartile range. Quartiles use inclusive linear interpolation, the
+same convention as NumPy's default percentile method. A single sample has
+zero spread. Set `--min-window-s` to collect additional samples for short
+calls. The sampler caps long calls to bound the time spent on slow baselines.
+Archived measurements retain the quartile convention used when recorded.
+
 ## Running locally
 
 ```bash

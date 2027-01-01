@@ -161,3 +161,13 @@ def test_historical_figures_are_isolated(tmp_path):
   written = generate_all(out_dir=tmp_path)
   assert written and all(p.parent == tmp_path for p in written)
   assert not any(p.name.startswith("suite-") for p in written)
+
+
+def test_compiler_diagnostics_are_in_the_appendix():
+  docs = ROOT / "docs"
+  results = (docs / "benchmark-results.md").read_text(encoding="utf-8")
+  workloads, appendix = results.split("{#compiler-measurements}")
+  for group in ("index_networks", "shape_reuse", "pairwise", "dictionary_columns"):
+    marker = f"<!-- measurements {group} -->"
+    assert marker not in workloads and marker in appendix
+  assert "benchmark-results.md#compiler-measurements" in (docs / "release-benchmarks.md").read_text(encoding="utf-8")

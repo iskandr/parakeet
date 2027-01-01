@@ -114,4 +114,12 @@ Bars show median warm times. Each dot is one call. Lower is faster.
 
     ![Weighted temperature changes](assets/release/labeled_arrays-tendency.svg)
 
+## Compiler measurements
+
+The [appendix](benchmark-results.md#compiler-measurements) compares
+[planning choices](benchmark-results.md#17-distributive-index-network-planning),
+[dictionary layouts](benchmark-results.md#20-dictionary-label-comparisons),
+[tiling](benchmark-results.md#scaling-exact-1-nn-with-reference-count) and
+[shape reuse](benchmark-results.md#cold-compile-times-first-call-vs-warmed-runtime).
+
 [All measurements](benchmark-results.md) · [GPU generations](benchmark-results.md#multi-gpu-architecture-scaling-a100-h100-h200-b200) · [Earlier releases](benchmarks-archive.md)

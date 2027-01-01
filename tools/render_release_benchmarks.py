@@ -267,7 +267,9 @@ def _publish(path, text, check):
 def render(group, key, w, assets, release, *, check=False):
   title, _, details = w.title.partition(" (")
   subtitle = w.subtitle or details.removesuffix(")")
-  depth = "####" if group in {"pairwise", "cuda_compilers"} else "###"
+  depth = (
+    "####" if group in {"pairwise", "cuda_compilers", "shape_reuse", "dictionary_columns", "index_networks"} else "###"
+  )
   lines = [] if group == key and group in ARRAYS else [f"{depth} {w.title}", ""]
   if w.subtitle:
     lines.extend([w.subtitle, ""])
