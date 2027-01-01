@@ -52,6 +52,7 @@ from ..ndtypes import Bool, Float64, Int64, ScalarType
 from ..syntax import ir, ops
 from ..transforms.derivatives import _USES_RESULT, PARTIALS, is_float
 from . import ir as ssa
+from .analysis import rebuild_index_scatter
 from .ir import (
   RecurInitRegion,
   SetItem,
@@ -1448,31 +1449,12 @@ def _subst_legacy_ir_stmt(s: ir.Stmt, vm: dict[int, ir.Expr], sm: dict[int, ir.E
       s.schedule,
     )
   if isinstance(s, ir.IndexScatter):
-    new_ups = []
-    for u in s.updates:
-      ub = se(u.buf)
-      new_ups.append(
-        ir.ScatterUpdate(
-          ub if isinstance(ub, ir.Var) else u.buf,
-          se(u.value),
-          u.op,
-          None if u.fold is None else _clone_fold(u.fold, vm, sm),
-          u.associative,
-          u.commutative,
-        )
-      )
-    return ir.IndexScatter(
-      tuple(se(d) for d in s.shape),
-      s.index,
-      [_subst_legacy_ir_stmt(sub, vm, sm) for sub in s.body],
-      se(s.target),
-      se(s.dest_size),
-      new_ups,
-      s.scope,
-      None if s.where is None else se(s.where),
-      s.parallel,
-      s.loc,
-      s.schedule,
+    return rebuild_index_scatter(
+      s,
+      subst_expr=se,
+      subst_buf=lambda b: ub if isinstance((ub := se(b)), ir.Var) else b,
+      subst_stmt=lambda sub: _subst_legacy_ir_stmt(sub, vm, sm),
+      subst_fold=lambda f: _clone_fold(f, vm, sm),
     )
   if isinstance(s, ir.IndexFilter):
     return ir.IndexFilter(

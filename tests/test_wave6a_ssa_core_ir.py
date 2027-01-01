@@ -734,6 +734,373 @@ def test_bufferize_inplace_reuse_when_prior_version_dead():
   assert _compile_and_run_scalar_ir_fn(ir_fn) == pytest.approx(109.0)
 
 
+def test_bufferize_map_bridge_to_buf_preserves_live_ssa_values():
+  """Regression #915: direct-write fusion of `Map + BridgeToBuf` MUST NOT overwrite a
+  still-live SSA value (subsequent read, returned tensor, surviving slice, or nested block),
+  while still fusing single-use exports with zero temporary `ir.Alloc`."""
+  n = ir.Const(4, Int64)
+  ty = TensorType(Float64, (n,))
+
+  # 1. Exact #915 reproducer: two maps export to same `dst`, then `first[0]` is read.
+  for ordered in (False, True):
+    dst = ir.Var("dst", BufType(Float64))
+    first, second = ssa.Val("first", ty), ssa.Val("second", ty)
+    alloc = ssa.LiteralTensor(ssa.Val("storage", ty), backing_buf=dst)
+    m1 = ssa.Map(
+      (n,), (ir.Var("i1", Int64),), [], (first,), (ir.Const(1.0, Float64),), ordered=ordered, parallel=not ordered
+    )
+    m2 = ssa.Map(
+      (n,), (ir.Var("i2", Int64),), [], (second,), (ir.Const(2.0, Float64),), ordered=ordered, parallel=not ordered
+    )
+    v = ssa.Val("v", Float64)
+    fn = ssa.Function(
+      "reuse_live_read",
+      [],
+      [
+        alloc,
+        m1,
+        ssa.BridgeToBuf(first, dst),
+        m2,
+        ssa.BridgeToBuf(second, dst),
+        ssa.Const(v, TensorGet(first, (ir.Const(0, Int64),))),
+      ],
+      [v],
+    )
+    verify_ssa(fn, allow_legacy=False)
+    ir_fn = verify_ir(bufferize_ssa_to_ir(fn))
+    assert _compile_and_run_scalar_ir_fn(ir_fn) == pytest.approx(1.0)
+
+  # 2. Returned first tensor must not be clobbered by a later BridgeToBuf to the same dst.
+  dst_ret = ir.Var("dst_ret", BufType(Float64))
+  first_r, second_r = ssa.Val("first_r", ty), ssa.Val("second_r", ty)
+  fn_ret = ssa.Function(
+    "reuse_returned_first",
+    [],
+    [
+      ssa.LiteralTensor(ssa.Val("storage_r", ty), backing_buf=dst_ret),
+      ssa.Map((n,), (ir.Var("ir1", Int64),), [], (first_r,), (ir.Const(1.0, Float64),)),
+      ssa.BridgeToBuf(first_r, dst_ret),
+      ssa.Map((n,), (ir.Var("ir2", Int64),), [], (second_r,), (ir.Const(2.0, Float64),)),
+      ssa.BridgeToBuf(second_r, dst_ret),
+    ],
+    [first_r],
+  )
+  verify_ssa(fn_ret, allow_legacy=False)
+  ir_ret = verify_ir(bufferize_ssa_to_ir(fn_ret))
+  assert len([st for st in ir.walk_stmts(ir_ret.body) if isinstance(st, ir.Alloc)]) >= 2
+  # Wrap returned array to read element 0 cleanly through the C backend
+  ret_res = ir_ret.results[0]
+  assert isinstance(ret_res, ir.ArrayResult)
+  assert ret_res.buf.uid != dst_ret.uid
+
+  # 3. Surviving SliceView rooted in `first` must remain intact after `second` writes `dst`.
+  dst_sl = ir.Var("dst_sl", BufType(Float64))
+  first_s, second_s = ssa.Val("first_s", ty), ssa.Val("second_s", ty)
+  sl = ssa.Val("sl", TensorType(Float64, (ir.Const(2, Int64),)))
+  v_sl = ssa.Val("v_sl", Float64)
+  fn_sl = ssa.Function(
+    "reuse_surviving_slice",
+    [],
+    [
+      ssa.LiteralTensor(ssa.Val("storage_s", ty), backing_buf=dst_sl),
+      ssa.Map((n,), (ir.Var("is1", Int64),), [], (first_s,), (ir.Const(1.0, Float64),)),
+      ssa.BridgeToBuf(first_s, dst_sl),
+      SliceView(sl, first_s, (ir.Const(1, Int64),), (ir.Const(3, Int64),), (ops.ONE,), view_of=first_s),
+      ssa.Map((n,), (ir.Var("is2", Int64),), [], (second_s,), (ir.Const(2.0, Float64),)),
+      ssa.BridgeToBuf(second_s, dst_sl),
+      ssa.Const(v_sl, TensorGet(sl, (ir.Const(0, Int64),))),
+    ],
+    [v_sl],
+  )
+  verify_ssa(fn_sl, allow_legacy=False)
+  ir_sl = verify_ir(bufferize_ssa_to_ir(fn_sl))
+  assert _compile_and_run_scalar_ir_fn(ir_sl) == pytest.approx(1.0)
+
+  # 4. Nested block (`ssa.If` without liveness or yielding `first` via phi) keeps `first` intact.
+  dst_if = ir.Var("dst_if", BufType(Float64))
+  first_t, second_t = ssa.Val("first_t", ty), ssa.Val("second_t", ty)
+  first_e = ssa.Val("first_e", ty)
+  chosen = ssa.Val("chosen", ty)
+  v_if = ssa.Val("v_if", Float64)
+  fn_if = ssa.Function(
+    "reuse_nested_if",
+    [],
+    [
+      ssa.LiteralTensor(ssa.Val("storage_if", ty), backing_buf=dst_if),
+      ssa.If(
+        cond=ir.Const(True, Bool),
+        then=[
+          ssa.Map((n,), (ir.Var("it1", Int64),), [], (first_t,), (ir.Const(1.0, Float64),)),
+          ssa.BridgeToBuf(first_t, dst_if),
+          ssa.Map((n,), (ir.Var("it2", Int64),), [], (second_t,), (ir.Const(2.0, Float64),)),
+          ssa.BridgeToBuf(second_t, dst_if),
+        ],
+        orelse=[
+          ssa.Map((n,), (ir.Var("ie1", Int64),), [], (first_e,), (ir.Const(3.0, Float64),)),
+        ],
+        phis=(ssa.Phi(chosen, first_t, first_e),),
+      ),
+      ssa.Const(v_if, TensorGet(chosen, (ir.Const(0, Int64),))),
+    ],
+    [v_if],
+  )
+  verify_ssa(fn_if, allow_legacy=False)
+  ir_if = verify_ir(bufferize_ssa_to_ir(fn_if))
+  assert _compile_and_run_scalar_ir_fn(ir_if) == pytest.approx(1.0)
+
+  # 5. Positive single-use case: `tmp` dies at `BridgeToBuf`, so direct write emits zero extra Alloc.
+  dst_su = ir.Var("dst_su", BufType(Float64))
+  tmp_su = ssa.Val("tmp_su", ty)
+  v_su = ssa.Val("v_su", Float64)
+  fn_su = ssa.Function(
+    "single_use_direct_write",
+    [],
+    [
+      ssa.LiteralTensor(ssa.Val("storage_su", ty), backing_buf=dst_su),
+      ssa.Map((n,), (ir.Var("isu", Int64),), [], (tmp_su,), (ir.Const(7.0, Float64),)),
+      ssa.BridgeToBuf(tmp_su, dst_su),
+      ssa.Const(v_su, ir.Load(dst_su, ir.Const(0, Int64))),
+    ],
+    [v_su],
+  )
+  verify_ssa(fn_su, allow_legacy=False)
+  ir_su = verify_ir(bufferize_ssa_to_ir(fn_su))
+  allocs_su = [st for st in ir.walk_stmts(ir_su.body) if isinstance(st, ir.Alloc)]
+  assert len(allocs_su) == 1 and allocs_su[0].var.uid == dst_su.uid
+  assert _compile_and_run_scalar_ir_fn(ir_su) == pytest.approx(7.0)
+
+
+def test_index_scatter_cloning_and_legacy_bufferize_preserve_fields():
+  """Regression #907: SSA cloning (`analysis`, `autodiff`) and legacy bufferization preserve
+  `IndexScatter` field order, per-update `target` overrides, `where`, `loc`, `schedule_hint`,
+  and user-defined `Fold`+`Carry` with full mutation isolation."""
+  from parakeet.errors import SourceLocation
+  from parakeet.ssa import analysis, autodiff
+
+  n, zero = ir.Const(8, Int64), ir.Const(0, Int64)
+  i = ir.Var("i", Int64)
+  dst = ir.Var("dest", BufType(Int64))
+  dst2 = ir.Var("dest2", BufType(Int64))
+  loc = SourceLocation("scatter_test.py", 42, "scatter_fn")
+  hint = ssa.IndexTileHint(tile_shape=(n,), stages=())
+
+  # 1. Exact #907 reproducer with empty substitutions
+  s_simple = ir.IndexScatter(
+    shape=(n,),
+    index=(i,),
+    body=[],
+    dest_size=n,
+    target=i,
+    updates=[ir.ScatterUpdate(dst, i, "assign", target=zero)],
+    scope=ir.Scope("loop"),
+    parallel=False,
+    loc=None,
+    where=ir.Const(True, Bool),
+  )
+  for clone_fn in (analysis.clone_ssa_stmt, autodiff._clone_ssa_stmt):
+    cloned = clone_fn(ssa.LegacyStmt(s_simple), {}, {})
+    assert isinstance(cloned, ssa.LegacyStmt)
+    x = cloned.stmt
+    assert isinstance(x, ir.IndexScatter)
+    assert x.dest_size is n and x.target is i
+    assert x.parallel is False and x.loc is None
+    assert isinstance(x.where, ir.Const) and x.where.value is True
+    assert x.updates[0].target is zero
+
+  f_buf = ssa.Function("scatter_buf", [dst], [ssa.LegacyStmt(s_simple)], [])
+  g_buf = bufferize_ssa_to_ir(verify_ssa(f_buf))
+  assert isinstance(g_buf.body[0], ir.IndexScatter)
+  assert g_buf.body[0].updates[0].target is zero
+
+  # 2. Nonempty substitution, mixed shared + overridden targets, real loc, schedule_hint, Fold+Carry
+  n_var = ir.Var("n_var", Int64)
+  t_override = ir.Var("t_ovr", Int64)
+  w_var = ir.Var("w_var", Bool)
+  f_init = ir.Var("f_init", Float64)
+  c_init = ir.Var("c_init", Int64)
+  fa, fb = ir.Var("fa", Float64), ir.Var("fb", Float64)
+  ca, cb = ir.Var("ca", Int64), ir.Var("cb", Int64)
+  ftmp = ir.Var("ftmp", Float64)
+  fold = ir.Fold(
+    result=ir.Var("fr", Float64),
+    value=ops.prim("add", (f_init, ir.Const(1.0, Float64)), Float64),
+    a=fa,
+    b=fb,
+    combine=[ir.Assign(ftmp, ops.prim("add", (fa, fb), Float64))],
+    combined=ftmp,
+    init=f_init,
+    op="structured",
+    carries=[ir.Carry(ir.Var("cr", Int64), c_init, ca, cb, ops.prim("add", (ca, cb), Int64), init=c_init)],
+  )
+  dst_f = ir.Var("dest_f", BufType(Float64))
+  s_rich = ir.IndexScatter(
+    shape=(n_var,),
+    index=(i,),
+    body=[ir.Assign(ir.Var("tmp_b", Int64), n_var)],
+    dest_size=n_var,
+    target=i,
+    updates=[
+      ir.ScatterUpdate(dst_f, f_init, "fold", fold=fold, associative=True, commutative=True, target=None),
+      ir.ScatterUpdate(dst2, i, "add", associative=True, commutative=True, target=t_override),
+    ],
+    scope=ir.Scope("loop_rich"),
+    parallel=False,
+    loc=loc,
+    where=w_var,
+    schedule_hint=ssa.IndexTileHint(tile_shape=(n_var,), stages=()),
+  )
+  n_sub = ir.Const(16, Int64)
+  t_sub = ir.Const(3, Int64)
+  w_sub = ir.Const(False, Bool)
+  f_sub = ir.Const(2.5, Float64)
+  c_sub = ir.Const(7, Int64)
+  dst2_sub = ir.Var("dest2_sub", BufType(Int64))
+  vm = {
+    n_var.uid: n_sub,
+    t_override.uid: t_sub,
+    w_var.uid: w_sub,
+    f_init.uid: f_sub,
+    c_init.uid: c_sub,
+    dst2.uid: dst2_sub,
+  }
+  for clone_fn in (analysis.clone_ssa_stmt, autodiff._clone_ssa_stmt):
+    cloned = clone_fn(ssa.LegacyStmt(s_rich), vm, {})
+    assert isinstance(cloned, ssa.LegacyStmt)
+    x = cloned.stmt
+    assert isinstance(x, ir.IndexScatter)
+    assert x.shape == (n_sub,) and x.dest_size is n_sub and x.target is i
+    assert x.parallel is False and x.loc is loc and x.where is w_sub
+    assert isinstance(x.schedule_hint, ssa.IndexTileHint) and x.schedule_hint.tile_shape == (n_sub,)
+    assert x.updates[0].target is None and x.updates[1].target is t_sub and x.updates[1].buf is dst2_sub
+    assert x.updates[0].fold is not None and x.updates[0].fold is not fold
+    assert x.updates[0].fold.init is f_sub and x.updates[0].fold.carries[0].init is c_sub
+    # Mutating cloned lists must leave the original intact
+    x.body.clear()
+    x.updates[0].fold.combine.clear()
+    x.updates[0].fold.carries.clear()
+    x.updates.clear()
+    assert len(s_rich.body) == 1
+    assert len(s_rich.updates) == 2
+    assert len(fold.combine) == 1
+    assert len(fold.carries) == 1
+
+  # Legacy bufferization preserves per-update override, loc, and lowered schedule_hint
+  f_rich = ssa.Function(
+    "scatter_rich", [n_var, t_override, w_var, f_init, c_init, dst_f, dst2], [ssa.LegacyStmt(s_rich)], []
+  )
+  g_rich = bufferize_ssa_to_ir(verify_ssa(f_rich))
+  gx = g_rich.body[0]
+  assert isinstance(gx, ir.IndexScatter)
+  assert gx.loc is loc and gx.where is w_var and gx.parallel is False
+  assert gx.updates[0].target is None and gx.updates[1].target is t_override
+  assert isinstance(gx.schedule_hint, ssa.IndexTileHint) and gx.schedule_hint.tile_shape == (n_var,)
+  assert hint.tile_shape == (n,)
+
+
+def test_verify_ssa_carries_parallel_and_legacy_context_into_recur_regions():
+  """Regression #908: `verify_ssa` carries `in_parallel` and `allow_legacy` into `RecurInitRegion`
+  and `scan_emit`, while explicitly allowing `LegacyStmt` only inside `CustomAD.primal_body`."""
+  n, zero = ir.Const(8, Int64), ir.Const(0, Int64)
+  axis = ir.AxisBinding.THREAD_POOL
+  par_sched = ir.OpSchedule((axis,), axis)
+  ser_sched = ir.OpSchedule((ir.AxisBinding.SERIAL,), ir.AxisBinding.SERIAL)
+
+  def _make_map(body, *, sched):
+    y = ssa.Val("y", TensorType(Int64, (n,)))
+    return ssa.Map((n,), (ir.Var("j", Int64),), body, (y,), (zero,), op_schedule=sched)
+
+  # 1. Nested parallel Map inside RecurInitRegion AND step_body MUST both be rejected.
+  for place in ("init", "step"):
+    inner = _make_map([], sched=par_sched)
+    reg = ssa.RecurInitRegion((zero,), [inner] if place == "init" else [])
+    r = ssa.Recur(
+      (n,),
+      (ir.Var("i", Int64),),
+      ((-1,),),
+      (Int64,),
+      (reg,),
+      [inner] if place == "step" else [],
+      (ssa.Val("r", TensorType(Int64, (n,))),),
+      next_vals=(zero,),
+    )
+    outer = _make_map([r], sched=par_sched)
+    with pytest.raises(InternalError, match="nested parallel"):
+      verify_ssa(ssa.Function(f"nested_par_{place}", [], [outer], list(outer.results)))
+
+  # 2. Legal serial child Map inside RecurInitRegion and step_body under parallel outer Map succeeds.
+  inner_ser_init = _make_map([], sched=ser_sched)
+  inner_ser_step = _make_map([], sched=ser_sched)
+  r_ok = ssa.Recur(
+    (n,),
+    (ir.Var("i", Int64),),
+    ((-1,),),
+    (Int64,),
+    (ssa.RecurInitRegion((zero,), [inner_ser_init]),),
+    [inner_ser_step],
+    (ssa.Val("r_ok", TensorType(Int64, (n,))),),
+    next_vals=(zero,),
+  )
+  outer_ok = _make_map([r_ok], sched=par_sched)
+  verify_ssa(ssa.Function("legal_serial_child", [], [outer_ok], list(outer_ok.results)), allow_legacy=False)
+
+  # 3. Strict `allow_legacy=False` rejects LegacyStmt at root, in RecurInitRegion, and in scan_emit,
+  # while explicitly permitting opaque LegacyStmt inside CustomAD.primal_body (still enforcing parallelism).
+  legacy_comment = ssa.LegacyStmt(ir.Comment("legacy_probe"))
+  with pytest.raises(InternalError, match="disallowed ssa.LegacyStmt"):
+    verify_ssa(ssa.Function("root_legacy", [], [legacy_comment], []), allow_legacy=False)
+
+  r_init_legacy = ssa.Recur(
+    (n,),
+    (ir.Var("i", Int64),),
+    ((-1,),),
+    (Int64,),
+    (ssa.RecurInitRegion((zero,), [legacy_comment]),),
+    [],
+    (ssa.Val("r_il", TensorType(Int64, (n,))),),
+    next_vals=(zero,),
+  )
+  with pytest.raises(InternalError, match="disallowed ssa.LegacyStmt"):
+    verify_ssa(ssa.Function("init_legacy", [], [r_init_legacy], list(r_init_legacy.results)), allow_legacy=False)
+
+  fa, fb = ir.Var("fa", Int64), ir.Var("fb", Int64)
+  scan_fold = ir.Fold(ir.Var("sf", Int64), zero, fa, fb, [], ops.prim("add", (fa, fb), Int64), zero, "add")
+  r_scan_legacy = ssa.Recur(
+    (n,),
+    (ir.Var("i", Int64),),
+    ((-1,),),
+    (Int64,),
+    (),
+    [],
+    (ssa.Val("r_sl", TensorType(Int64, (n,))),),
+    scan_fold=scan_fold,
+    scan_emit=[legacy_comment],
+  )
+  with pytest.raises(InternalError, match="disallowed ssa.LegacyStmt"):
+    verify_ssa(ssa.Function("scan_emit_legacy", [], [r_scan_legacy], list(r_scan_legacy.results)), allow_legacy=False)
+
+  cad_out = ssa.Val("cad_out", Int64)
+  cad_ok = ssa.CustomAD(
+    name="opaque_rule",
+    inputs=(),
+    outputs=(cad_out,),
+    primal_body=[legacy_comment],
+    primal_yields=(zero,),
+  )
+  verify_ssa(ssa.Function("custom_ad_legacy_ok", [], [cad_ok], [cad_out]), allow_legacy=False)
+
+  cad_par_out = ssa.Val("cad_par_out", Int64)
+  cad_nested_par = ssa.CustomAD(
+    name="opaque_nested_par",
+    inputs=(),
+    outputs=(cad_par_out,),
+    primal_body=[_make_map([], sched=par_sched)],
+    primal_yields=(zero,),
+  )
+  outer_cad = _make_map([cad_nested_par], sched=par_sched)
+  with pytest.raises(InternalError, match="nested parallel"):
+    verify_ssa(ssa.Function("custom_ad_nested_par", [], [outer_cad], list(outer_cad.results)), allow_legacy=False)
+
+
 def test_bufferize_set_slice_cow_and_inplace():
   """``SetSlice`` respects COW when base is live and in-place reuse when base is dead."""
   n = ir.Const(6, Int64)

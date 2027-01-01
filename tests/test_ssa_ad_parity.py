@@ -1,8 +1,8 @@
-"""5-Op SSA Autodiff Verification & Parity Test Suite.
+"""5-Op SSA Autodiff Verification & Numerical Parity Test Suite.
 
-Exercises the unified 5-op SSA AD engine (asserting **zero fallbacks** via
-``ad_stats``) and validates against central finite differences & analytical
-references across:
+Exercises the unified 5-op SSA AD engine with ``verify=True`` and validates
+every gradient, JVP, VJP, and HVP numerically against analytical formulas or
+central finite differences across:
   * All Codex `#301` Criterion 2 required cases:
       1. Aliased & strided views (``X[::2, ::-1]``, transposed/reshaped/sliced
          views, ``grad(f, (0, 1))(X, X)``)
@@ -49,16 +49,16 @@ def _assert_tree_allclose(a, b, *, rtol=1e-5, atol=1e-6):
   np.testing.assert_allclose(a, b, rtol=rtol, atol=atol)
 
 
-def _run_ssa_vs_legacy(call_fn, *, rtol=1e-5, atol=1e-6, expect_compile=True):
-  """Run ``call_fn()`` under the unified 5-op SSA AD engine with ``verify=True``,
-  asserting zero fallbacks."""
+def _run_verified_ssa_ad(call_fn, *, expect_compile=True):
+  """Run `call_fn()` under the unified 5-op SSA AD engine with `verify=True`,
+  asserting SSA elaboration occurred when `expect_compile=True`."""
   reset_ad_stats()
   with par.options(verify=True):
     ssa_out = call_fn()
   snap = ad_stats.snapshot()
-  assert snap["fallback_calls"] == 0, f"Unexpected fallback in SSA AD: {snap}"
   if expect_compile:
     assert snap["ssa_calls"] >= 1, f"Expected SSA AD to handle call, got stats={snap}"
+    assert snap["last_engine"] == "ssa", f"Expected SSA engine, got stats={snap}"
   return ssa_out
 
 
@@ -111,23 +111,32 @@ def test_c2_strided_and_negative_stride_views():
   v = rng.normal(size=(6, 7))
 
   # Inner strided + negative stride view: grad, jvp, hvp
-  g1 = _run_ssa_vs_legacy(lambda: par.grad(_strided_view_inner_loss)(x))
+  g1 = _run_verified_ssa_ad(lambda: par.grad(_strided_view_inner_loss)(x))
   np.testing.assert_allclose(g1, _fd_grad(_strided_view_inner_loss, x), rtol=1e-4, atol=1e-5)
-  _run_ssa_vs_legacy(lambda: par.jvp(_strided_view_inner_loss, (x,), (v,)))
-  _run_ssa_vs_legacy(lambda: par.hvp(_strided_view_inner_loss, x, v))
+  p1, t1 = _run_verified_ssa_ad(lambda: par.jvp(_strided_view_inner_loss, (x,), (v,)))
+  np.testing.assert_allclose(p1, _strided_view_inner_loss(x), rtol=1e-12, atol=1e-12)
+  np.testing.assert_allclose(t1, float(np.sum(g1 * v)), rtol=1e-10, atol=1e-10)
+  h1 = _run_verified_ssa_ad(lambda: par.hvp(_strided_view_inner_loss, x, v))
+  h1_ref = np.zeros_like(x)
+  h1_ref[::2, ::-1] = (2.0 - np.sin(x[::2, ::-1])) * v[::2, ::-1]
+  np.testing.assert_allclose(h1, h1_ref, rtol=1e-10, atol=1e-10)
 
   # Reshape + transpose of strided slice
   x2 = np.arange(35.0, dtype=np.float64).reshape(5, 7) / 10.0
-  g2 = _run_ssa_vs_legacy(lambda: par.grad(_strided_reshape_transpose_loss)(x2))
+  g2 = _run_verified_ssa_ad(lambda: par.grad(_strided_reshape_transpose_loss)(x2))
   np.testing.assert_allclose(g2, _fd_grad(_strided_reshape_transpose_loss, x2), rtol=1e-4, atol=1e-5)
 
   # Non-contiguous negative-stride view passed directly as input argument!
   x_view = x[::2, ::-1]
   v_view = v[::2, ::-1]
-  gv = _run_ssa_vs_legacy(lambda: par.grad(_strided_input_loss)(x_view))
-  np.testing.assert_allclose(gv, 3.0 * x_view + np.sin(x_view), rtol=1e-5, atol=1e-6)
-  _run_ssa_vs_legacy(lambda: par.jvp(_strided_input_loss, (x_view,), (v_view,)))
-  _run_ssa_vs_legacy(lambda: par.hvp(_strided_input_loss, x_view, v_view))
+  gv = _run_verified_ssa_ad(lambda: par.grad(_strided_input_loss)(x_view))
+  expected_gv = 3.0 * x_view + np.sin(x_view)
+  np.testing.assert_allclose(gv, expected_gv, rtol=1e-5, atol=1e-6)
+  pv, tv = _run_verified_ssa_ad(lambda: par.jvp(_strided_input_loss, (x_view,), (v_view,)))
+  np.testing.assert_allclose(pv, _strided_input_loss(x_view), rtol=1e-12, atol=1e-12)
+  np.testing.assert_allclose(tv, float(np.sum(expected_gv * v_view)), rtol=1e-10, atol=1e-10)
+  hv = _run_verified_ssa_ad(lambda: par.hvp(_strided_input_loss, x_view, v_view))
+  np.testing.assert_allclose(hv, (3.0 + np.cos(x_view)) * v_view, rtol=1e-10, atol=1e-10)
 
 
 def test_c2_aliased_arguments_grad_and_hvp():
@@ -136,12 +145,16 @@ def test_c2_aliased_arguments_grad_and_hvp():
   v1 = rng.normal(size=(4, 5))
   v2 = rng.normal(size=(4, 5))
 
-  val, (g0, g1) = _run_ssa_vs_legacy(lambda: par.value_and_grad(_aliased_pair_loss, (0, 1))(x, x))
+  val, (g0, g1) = _run_verified_ssa_ad(lambda: par.value_and_grad(_aliased_pair_loss, (0, 1))(x, x))
   np.testing.assert_allclose(val, _aliased_pair_loss(x, x))
   np.testing.assert_allclose(g0, x * x + np.cos(x) * x, rtol=1e-5, atol=1e-6)
   np.testing.assert_allclose(g1, 2.0 * x * x + np.sin(x), rtol=1e-5, atol=1e-6)
 
-  _run_ssa_vs_legacy(lambda: par.hvp(_aliased_pair_loss, (x, x), (v1, v2)))
+  h0, h1 = _run_verified_ssa_ad(lambda: par.hvp(_aliased_pair_loss, (x, x), (v1, v2)))
+  h0_ref = (-np.sin(x) * x) * v1 + (2.0 * x + np.cos(x)) * v2
+  h1_ref = (2.0 * x + np.cos(x)) * v1 + (2.0 * x) * v2
+  np.testing.assert_allclose(h0, h0_ref, rtol=1e-10, atol=1e-10)
+  np.testing.assert_allclose(h1, h1_ref, rtol=1e-10, atol=1e-10)
 
 
 # ---------------------------------------------------------------------------
@@ -170,21 +183,37 @@ def test_c2_repeated_index_scatter_and_gather():
   idx = np.array([1, 3, 1, 0, 3, 1], dtype=np.int64)
   v_vals = np.array([0.3, -0.4, 0.5, 0.2, -0.1, 0.6], dtype=np.float64)
 
-  g_at = _run_ssa_vs_legacy(lambda: par.grad(_add_at_loss, 0)(vals, idx))
+  g_at = _run_verified_ssa_ad(lambda: par.grad(_add_at_loss, 0)(vals, idx))
   np.testing.assert_allclose(g_at, _fd_grad(_add_at_loss, vals, idx, argnum=0), rtol=1e-4, atol=1e-5)
-  _run_ssa_vs_legacy(lambda: par.jvp(_add_at_loss, (vals, idx), (v_vals, idx)))
+  p_at, t_at = _run_verified_ssa_ad(lambda: par.jvp(_add_at_loss, (vals, idx), (v_vals, idx)))
+  np.testing.assert_allclose(p_at, _add_at_loss(vals, idx), rtol=1e-12, atol=1e-12)
+  np.testing.assert_allclose(t_at, float(np.sum(g_at * v_vals)), rtol=1e-10, atol=1e-10)
 
   mask = np.array([True, False, True, False, True, True], dtype=np.bool_)
-  g_masked = _run_ssa_vs_legacy(lambda: par.grad(_scatter_add_masked_loss, 0)(vals, idx, mask))
+
+  def _scatter_add_masked_ref(vs, ix, msk):
+    out = np.zeros(4, dtype=np.float64)
+    np.add.at(out, ix[msk], vs[msk] * 2.5)
+    return float(np.sum(out * out))
+
+  g_masked = _run_verified_ssa_ad(lambda: par.grad(_scatter_add_masked_loss, 0)(vals, idx, mask))
   assert g_masked[1] == 0.0 and g_masked[3] == 0.0
-  _run_ssa_vs_legacy(lambda: par.jvp(_scatter_add_masked_loss, (vals, idx, mask), (v_vals, idx, mask)))
+  np.testing.assert_allclose(
+    g_masked, _fd_grad(_scatter_add_masked_ref, vals, idx, mask, argnum=0), rtol=1e-5, atol=1e-6
+  )
+  p_m, t_m = _run_verified_ssa_ad(lambda: par.jvp(_scatter_add_masked_loss, (vals, idx, mask), (v_vals, idx, mask)))
+  np.testing.assert_allclose(p_m, _scatter_add_masked_ref(vals, idx, mask), rtol=1e-12, atol=1e-12)
+  np.testing.assert_allclose(t_m, float(np.sum(g_masked * v_vals)), rtol=1e-10, atol=1e-10)
 
   table = np.array([0.5, -1.2, 2.3, 0.8], dtype=np.float64)
   v_tab = np.array([0.1, 0.2, -0.3, 0.4], dtype=np.float64)
-  g_tab = _run_ssa_vs_legacy(lambda: par.grad(_fancy_gather_loss, 0)(table, idx))
+  g_tab = _run_verified_ssa_ad(lambda: par.grad(_fancy_gather_loss, 0)(table, idx))
   np.testing.assert_allclose(g_tab, _fd_grad(_fancy_gather_loss, table, idx, argnum=0), rtol=1e-4, atol=1e-5)
-  _run_ssa_vs_legacy(lambda: par.jvp(_fancy_gather_loss, (table, idx), (v_tab, idx)))
-  _run_ssa_vs_legacy(lambda: par.hvp(_fancy_gather_loss, (table, idx), (v_tab, idx), argnum=0))
+  p_tab, t_tab = _run_verified_ssa_ad(lambda: par.jvp(_fancy_gather_loss, (table, idx), (v_tab, idx)))
+  np.testing.assert_allclose(p_tab, _fancy_gather_loss(table, idx), rtol=1e-12, atol=1e-12)
+  np.testing.assert_allclose(t_tab, float(np.sum(g_tab * v_tab)), rtol=1e-10, atol=1e-10)
+  h_tab = _run_verified_ssa_ad(lambda: par.hvp(_fancy_gather_loss, (table, idx), (v_tab, idx), argnum=0))
+  np.testing.assert_allclose(h_tab, np.bincount(idx, minlength=len(table)) * v_tab, rtol=1e-10, atol=1e-10)
 
 
 # ---------------------------------------------------------------------------
@@ -251,21 +280,23 @@ def test_c2_custom_vjp_jvp_and_decorators():
   dx = np.array([0.5, 0.25, -0.75], dtype=np.float64)
   c = 2.5
 
-  # @custom_vjp (verifying custom 3x multiplier fired, zero fallback!)
-  gx, gc = _run_ssa_vs_legacy(lambda: par.grad(_loss_custom_vjp, (0, 1))(x, c))
+  # @custom_vjp (verifying custom 3x multiplier fired)
+  gx, gc = _run_verified_ssa_ad(lambda: par.grad(_loss_custom_vjp, (0, 1))(x, c))
   np.testing.assert_allclose(gx, 3.0 * c * x)
   assert np.isclose(gc, np.sum(x * x))
 
   # @vjp_for (closure pullback, verifying 4x multiplier fired!)
-  gvf = _run_ssa_vs_legacy(lambda: par.grad(_loss_vjp_for)(x))
+  gvf = _run_verified_ssa_ad(lambda: par.grad(_loss_vjp_for)(x))
   np.testing.assert_allclose(gvf, 4.0 * x)
 
   # @custom_jvp (verifying 5x multiplier fired!)
-  p1, t1 = _run_ssa_vs_legacy(lambda: par.jvp(_fn_custom_jvp, (x,), (dx,)))
+  p1, t1 = _run_verified_ssa_ad(lambda: par.jvp(_fn_custom_jvp, (x,), (dx,)))
+  np.testing.assert_allclose(p1, float(np.sum(x**3)))
   np.testing.assert_allclose(t1, np.sum(5.0 * x * x * dx))
 
   # @jvp_for (verifying 7x multiplier fired!)
-  p2, t2 = _run_ssa_vs_legacy(lambda: par.jvp(_fn_jvp_for, (x,), (dx,)))
+  p2, t2 = _run_verified_ssa_ad(lambda: par.jvp(_fn_jvp_for, (x,), (dx,)))
+  np.testing.assert_allclose(p2, float(np.sum(np.sin(x))))
   np.testing.assert_allclose(t2, np.sum(7.0 * np.cos(x) * dx))
 
 
@@ -326,20 +357,28 @@ def _wf_legacy_2d(x, t0, l0, c0):
 def test_c2_wavefront_singular_unused_empty_negative_normal_and_legacy():
   rng = np.random.default_rng(104)
 
-  # Statically unused sqrt(0.0) field -> zero NaN, zero fallback!
+  # Statically unused sqrt(0.0) field -> finite and matches central FD!
   grid = rng.normal(size=(4, 5, 5))
-  val, (dg, db) = _run_ssa_vs_legacy(lambda: par.value_and_grad(_wf_unused_sqrt_zero, (0, 1))(grid, 0.3))
+  val, (dg, db) = _run_verified_ssa_ad(lambda: par.value_and_grad(_wf_unused_sqrt_zero, (0, 1))(grid, 0.3))
   assert np.all(np.isfinite(dg)) and np.isfinite(db)
+  wf_u_jit = par.jit(_wf_unused_sqrt_zero)
+  np.testing.assert_allclose(val, wf_u_jit(grid, 0.3), rtol=1e-12, atol=1e-12)
+  np.testing.assert_allclose(dg, _fd_grad(wf_u_jit, grid, 0.3, argnum=0), rtol=1e-4, atol=1e-5)
+  np.testing.assert_allclose(db, _fd_grad(wf_u_jit, grid, 0.3, argnum=1), rtol=1e-4, atol=1e-5)
 
-  # Runtime-zero cotangent (1.0, 0.0) via par.vjp -> zero NaN, zero fallback!
+  # Runtime-zero cotangent (1.0, 0.0) via par.vjp -> finite and matches central FD of first output!
   g2 = rng.normal(size=(5, 6))
 
   def _run_vjp_zero():
     _, pb = par.vjp(_wf_unused_sqrt_zero_pair, g2, 0.3)
     return pb((1.0, 0.0))
 
-  dx2, db2 = _run_ssa_vs_legacy(_run_vjp_zero)
+  dx2, db2 = _run_verified_ssa_ad(_run_vjp_zero)
   assert np.all(np.isfinite(dx2)) and np.isfinite(db2)
+  wf_p_jit = par.jit(_wf_unused_sqrt_zero_pair)
+  wf_p_first = lambda arr, b: float(wf_p_jit(arr, b)[0])
+  np.testing.assert_allclose(dx2, _fd_grad(wf_p_first, g2, 0.3, argnum=0), rtol=1e-4, atol=1e-5)
+  np.testing.assert_allclose(db2, _fd_grad(wf_p_first, g2, 0.3, argnum=1), rtol=1e-4, atol=1e-5)
 
   # Empty domain (3, 0, 5) -> cotangents propagate cleanly to initial!
   g_empty = rng.normal(size=(3, 0, 5))
@@ -348,16 +387,26 @@ def test_c2_wavefront_singular_unused_empty_negative_normal_and_legacy():
     _, pb = par.vjp(_wf_nonlinear_pair, g_empty, 0.3)
     return pb((0.7, -0.4))
 
-  _, db_empty = _run_ssa_vs_legacy(_run_empty_vjp)
+  _, db_empty = _run_verified_ssa_ad(_run_empty_vjp)
   assert np.isclose(db_empty, 0.7 * 1.0 - 0.4 * 2.0)
 
   # 4D negative normal
   x4 = rng.normal(size=(3, 5, 2, 3))
-  _run_ssa_vs_legacy(lambda: par.grad(_wf_reverse_axis)(x4))
+  g4 = _run_verified_ssa_ad(lambda: par.grad(_wf_reverse_axis)(x4))
+  wf_rev_jit = par.jit(_wf_reverse_axis)
+  np.testing.assert_allclose(g4, _fd_grad(wf_rev_jit, x4, argnum=0), rtol=1e-4, atol=1e-5)
 
   # Legacy banded 2D wavefront with distinct top/left/corner boundaries
   xb = rng.normal(size=(6, 6))
-  _run_ssa_vs_legacy(lambda: par.value_and_grad(_wf_legacy_2d, (0, 1, 2, 3))(xb, 0.5, -0.3, 0.7))
+  val_b, (g_xb, g_t0, g_l0, g_c0) = _run_verified_ssa_ad(
+    lambda: par.value_and_grad(_wf_legacy_2d, (0, 1, 2, 3))(xb, 0.5, -0.3, 0.7)
+  )
+  wf_leg_jit = par.jit(_wf_legacy_2d)
+  np.testing.assert_allclose(val_b, wf_leg_jit(xb, 0.5, -0.3, 0.7), rtol=1e-12, atol=1e-12)
+  np.testing.assert_allclose(g_xb, _fd_grad(wf_leg_jit, xb, 0.5, -0.3, 0.7, argnum=0), rtol=1e-4, atol=1e-5)
+  np.testing.assert_allclose(g_t0, _fd_grad(wf_leg_jit, xb, 0.5, -0.3, 0.7, argnum=1), rtol=1e-4, atol=1e-5)
+  np.testing.assert_allclose(g_l0, _fd_grad(wf_leg_jit, xb, 0.5, -0.3, 0.7, argnum=2), rtol=1e-4, atol=1e-5)
+  np.testing.assert_allclose(g_c0, _fd_grad(wf_leg_jit, xb, 0.5, -0.3, 0.7, argnum=3), rtol=1e-4, atol=1e-5)
 
 
 # ---------------------------------------------------------------------------
@@ -442,40 +491,65 @@ def test_stop_grad_checkpoint_control_flow_and_higher_order():
 
   # stop_gradient (STE + 2nd-order derivative of x * stop_gradient(x) == 0!)
   x = np.array([1.2, 2.7, -0.4], dtype=np.float64)
-  val, g = _run_ssa_vs_legacy(lambda: par.value_and_grad(_ste_loss)(x))
+  val, g = _run_verified_ssa_ad(lambda: par.value_and_grad(_ste_loss)(x))
+  np.testing.assert_allclose(val, float(np.sum(np.round(x) ** 2)))
   np.testing.assert_allclose(g, 2.0 * np.round(x))
-  d2_sg = _run_ssa_vs_legacy(lambda: par.grad(_sg_second_order_outer)(3.0))
+  d2_sg = _run_verified_ssa_ad(lambda: par.grad(_sg_second_order_outer)(3.0))
   assert np.isclose(d2_sg, 0.0)
 
   # checkpoint
   xh = rng.normal(size=(8, 4))
   w1 = rng.normal(size=(4, 4)) * 0.3
   w2 = rng.normal(size=(4, 4)) * 0.3
-  _run_ssa_vs_legacy(lambda: par.grad(_ckpt_loss, (0, 1, 2))(xh, w1, w2))
+  g_xh, g_w1, g_w2 = _run_verified_ssa_ad(lambda: par.grad(_ckpt_loss, (0, 1, 2))(xh, w1, w2))
 
-  # If branches (both arms)
+  def _ckpt_loss_ref(a_x, a_w1, a_w2):
+    h = a_x + np.tanh(a_x @ a_w1) * 0.25
+    h = h + np.tanh(h @ a_w2) * 0.25
+    return float(np.sum(h * h))
+
+  np.testing.assert_allclose(g_xh, _fd_grad(_ckpt_loss_ref, xh, w1, w2, argnum=0), rtol=1e-4, atol=1e-5)
+  np.testing.assert_allclose(g_w1, _fd_grad(_ckpt_loss_ref, xh, w1, w2, argnum=1), rtol=1e-4, atol=1e-5)
+  np.testing.assert_allclose(g_w2, _fd_grad(_ckpt_loss_ref, xh, w1, w2, argnum=2), rtol=1e-4, atol=1e-5)
+
+  # If branches (both arms, including cached second call with expect_compile=False)
   for idx_f, flag in enumerate((True, False)):
-    _run_ssa_vs_legacy(lambda: par.grad(_branch_array_loss, 0)(x, flag), expect_compile=(idx_f == 0))
-    _run_ssa_vs_legacy(
+    expected_branch_g = (4.0 * x) if flag else np.cos(x)
+    g_br = _run_verified_ssa_ad(lambda: par.grad(_branch_array_loss, 0)(x, flag), expect_compile=(idx_f == 0))
+    np.testing.assert_allclose(g_br, expected_branch_g, rtol=1e-12, atol=1e-12)
+    p_br, t_br = _run_verified_ssa_ad(
       lambda: par.jvp(_branch_array_loss, (x, flag), (np.ones_like(x), flag)), expect_compile=(idx_f == 0)
     )
+    np.testing.assert_allclose(p_br, _branch_array_loss(x, flag), rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(t_br, float(np.sum(expected_branch_g)), rtol=1e-12, atol=1e-12)
 
   # ForRange (scalar IIR + array RNN rollout)
   a = rng.uniform(0.5, 0.95, size=(40,))
   b = rng.normal(size=(40,))
-  _run_ssa_vs_legacy(lambda: par.grad(_for_iir_loss, (0, 1, 2))(a, b, 1.25))
+  ga, gb, gs0 = _run_verified_ssa_ad(lambda: par.grad(_for_iir_loss, (0, 1, 2))(a, b, 1.25))
+  np.testing.assert_allclose(ga, _fd_grad(_for_iir_loss, a, b, 1.25, argnum=0), rtol=1e-4, atol=1e-5)
+  np.testing.assert_allclose(gb, _fd_grad(_for_iir_loss, a, b, 1.25, argnum=1), rtol=1e-4, atol=1e-5)
+  np.testing.assert_allclose(gs0, _fd_grad(_for_iir_loss, a, b, 1.25, argnum=2), rtol=1e-4, atol=1e-5)
+
   h0 = rng.normal(size=(4, 3))
   W = rng.normal(size=(3, 3)) * 0.4
-  _run_ssa_vs_legacy(lambda: par.grad(_for_rollout_loss, (0, 1))(h0, W, 20))
-  _run_ssa_vs_legacy(lambda: par.jvp(_for_rollout_loss, (h0, W, 20), (np.ones_like(h0), np.ones_like(W), 20)))
+  gh0, gW = _run_verified_ssa_ad(lambda: par.grad(_for_rollout_loss, (0, 1))(h0, W, 20))
+  np.testing.assert_allclose(gh0, _fd_grad(_for_rollout_loss, h0, W, 20, argnum=0), rtol=1e-4, atol=1e-5)
+  np.testing.assert_allclose(gW, _fd_grad(_for_rollout_loss, h0, W, 20, argnum=1), rtol=1e-4, atol=1e-5)
+  p_r, t_r = _run_verified_ssa_ad(
+    lambda: par.jvp(_for_rollout_loss, (h0, W, 20), (np.ones_like(h0), np.ones_like(W), 20))
+  )
+  np.testing.assert_allclose(p_r, _for_rollout_loss(h0, W, 20), rtol=1e-10, atol=1e-10)
+  np.testing.assert_allclose(t_r, float(np.sum(gh0) + np.sum(gW)), rtol=1e-10, atol=1e-10)
 
   # While (Newton sqrt + stride-doubling limit=160)
-  v_sq, g_sq = _run_ssa_vs_legacy(lambda: par.value_and_grad(_while_newton_sqrt)(9.0))
+  v_sq, g_sq = _run_verified_ssa_ad(lambda: par.value_and_grad(_while_newton_sqrt)(9.0))
   assert np.isclose(v_sq, 3.0) and np.isclose(g_sq, 1.0 / 6.0, rtol=1e-5)
-  _run_ssa_vs_legacy(lambda: par.grad(_while_stride_doubling, 0)(x, 160))
+  g_ws = _run_verified_ssa_ad(lambda: par.grad(_while_stride_doubling, 0)(x, 160))
+  np.testing.assert_allclose(g_ws, np.full_like(x, 1.01**160), rtol=1e-9, atol=1e-9)
 
   # Higher-order grad(grad(f))
-  d2 = _run_ssa_vs_legacy(lambda: par.grad(_grad_cube_poly)(2.5))
+  d2 = _run_verified_ssa_ad(lambda: par.grad(_grad_cube_poly)(2.5))
   assert np.isclose(d2, 6.0 * 2.5 + 4.0)
 
 
@@ -516,11 +590,63 @@ def test_mlp_and_causal_attention_parity_and_zero_t2_alloc():
   b2 = rng.normal(size=(4,)) * 0.1
   target = rng.normal(size=(16, 4))
 
-  _run_ssa_vs_legacy(lambda: par.value_and_grad(_mlp_loss, (1, 2, 3, 4))(x, w1, b1, w2, b2, target))
-  dw1 = rng.normal(size=w1.shape)
-  _run_ssa_vs_legacy(lambda: par.hvp(_mlp_loss, (x, w1, b1, w2, b2, target), (x, dw1, b1, w2, b2, target), argnum=1))
+  mlp_val, (gw1, gb1, gw2, gb2) = _run_verified_ssa_ad(
+    lambda: par.value_and_grad(_mlp_loss, (1, 2, 3, 4))(x, w1, b1, w2, b2, target)
+  )
+  # Analytical MLP backprop reference
+  z1 = x @ w1 + b1
+  h_ref = np.maximum(z1, 0.0)
+  diff_ref = (h_ref @ w2 + b2) - target
+  np.testing.assert_allclose(mlp_val, float(np.mean(diff_ref * diff_ref)), rtol=1e-12, atol=1e-12)
+  d_pred = (2.0 / diff_ref.size) * diff_ref
+  gw2_ref = h_ref.T @ d_pred
+  gb2_ref = np.sum(d_pred, axis=0)
+  d_z1 = (d_pred @ w2.T) * (z1 > 0.0)
+  gw1_ref = x.T @ d_z1
+  gb1_ref = np.sum(d_z1, axis=0)
+  np.testing.assert_allclose(gw1, gw1_ref, rtol=1e-10, atol=1e-10)
+  np.testing.assert_allclose(gb1, gb1_ref, rtol=1e-10, atol=1e-10)
+  np.testing.assert_allclose(gw2, gw2_ref, rtol=1e-10, atol=1e-10)
+  np.testing.assert_allclose(gb2, gb2_ref, rtol=1e-10, atol=1e-10)
 
-  # Causal FlashAttention: VJP + JVP + HVP parity AND zero O(T^2) allocation check!
+  dw1 = rng.normal(size=w1.shape)
+  # Full directional derivative of grad(_mlp_loss, 1) along all input tangents (x, dw1, b1, w2, b2, target)
+  h_w1_all = _run_verified_ssa_ad(
+    lambda: par.hvp(_mlp_loss, (x, w1, b1, w2, b2, target), (x, dw1, b1, w2, b2, target), argnum=1)
+  )
+  eps_m = 1e-6
+  gp_all = par.grad(_mlp_loss, 1)(
+    x + eps_m * x,
+    w1 + eps_m * dw1,
+    b1 + eps_m * b1,
+    w2 + eps_m * w2,
+    b2 + eps_m * b2,
+    target + eps_m * target,
+  )
+  gm_all = par.grad(_mlp_loss, 1)(
+    x - eps_m * x,
+    w1 - eps_m * dw1,
+    b1 - eps_m * b1,
+    w2 - eps_m * w2,
+    b2 - eps_m * b2,
+    target - eps_m * target,
+  )
+  np.testing.assert_allclose(h_w1_all, (gp_all - gm_all) / (2.0 * eps_m), rtol=1e-5, atol=1e-6)
+  # Pure H_{w1, w1} @ dw1 with zero tangents on non-w1 inputs
+  h_w1_only = _run_verified_ssa_ad(
+    lambda: par.hvp(
+      _mlp_loss,
+      (x, w1, b1, w2, b2, target),
+      (np.zeros_like(x), dw1, np.zeros_like(b1), np.zeros_like(w2), np.zeros_like(b2), np.zeros_like(target)),
+      argnum=1,
+    ),
+    expect_compile=False,
+  )
+  gp_m = par.grad(_mlp_loss, 1)(x, w1 + eps_m * dw1, b1, w2, b2, target)
+  gm_m = par.grad(_mlp_loss, 1)(x, w1 - eps_m * dw1, b1, w2, b2, target)
+  np.testing.assert_allclose(h_w1_only, (gp_m - gm_m) / (2.0 * eps_m), rtol=1e-5, atol=1e-6)
+
+  # Causal FlashAttention: VJP + JVP + HVP numerical parity AND zero O(T^2) allocation check!
   T, D = 16, 8
   q = rng.normal(size=(T, D)) * 0.5
   k = rng.normal(size=(T, D)) * 0.5
@@ -529,17 +655,36 @@ def test_mlp_and_causal_attention_parity_and_zero_t2_alloc():
   dk = rng.normal(size=(T, D)) * 0.1
   dv = rng.normal(size=(T, D)) * 0.1
 
-  _run_ssa_vs_legacy(lambda: par.value_and_grad(_causal_attn_loss, (0, 1, 2))(q, k, v), rtol=1e-4, atol=1e-5)
-  _run_ssa_vs_legacy(lambda: par.jvp(_causal_attn_loss, (q, k, v), (dq, dk, dv)), rtol=1e-4, atol=1e-5)
-  # Causal FlashAttention HVP: SSA AD differentiates the exact 5-op VJP graph via ssa_jvp(ssa_vjp)
-  # (legacy AD's fused FlashAttention backward had a ~0.065 HVP inaccuracy), so verify SSA HVP
-  # directly against high-precision central finite differences of grad with zero fallback!
-  reset_ad_stats()
-  with par.options(verify=True):
-    h_ssa = par.hvp(_causal_attn_loss, (q, k, v), (dq, dk, dv))
-  snap = ad_stats.snapshot()
-  assert snap["fallback_calls"] == 0, f"Unexpected fallback in causal attn HVP: {snap}"
-  assert snap["ssa_calls"] >= 1
+  attn_val, (gq, gk, gv) = _run_verified_ssa_ad(lambda: par.value_and_grad(_causal_attn_loss, (0, 1, 2))(q, k, v))
+  # Analytical causal attention backprop reference
+  scale = 1.0 / np.sqrt(float(D))
+  scores_ref = (q @ k.T) * scale
+  mask_ref = np.arange(T)[None, :] <= np.arange(T)[:, None]
+  masked_ref = np.where(mask_ref, scores_ref, -1e30)
+  m_ref = np.max(masked_ref, axis=-1, keepdims=True)
+  e_ref = np.exp(masked_ref - m_ref)
+  p_ref = e_ref / np.sum(e_ref, axis=-1, keepdims=True)
+  o_ref = p_ref @ v
+  np.testing.assert_allclose(attn_val, float(np.sum(o_ref * o_ref)), rtol=1e-10, atol=1e-10)
+  do_ref = 2.0 * o_ref
+  gv_ref = p_ref.T @ do_ref
+  dp_ref = do_ref @ v.T
+  dscores_ref = p_ref * (dp_ref - np.sum(dp_ref * p_ref, axis=-1, keepdims=True))
+  dscores_ref = np.where(mask_ref, dscores_ref, 0.0) * scale
+  gq_ref = dscores_ref @ k
+  gk_ref = dscores_ref.T @ q
+  np.testing.assert_allclose(gq, gq_ref, rtol=1e-6, atol=1e-6)
+  np.testing.assert_allclose(gk, gk_ref, rtol=1e-6, atol=1e-6)
+  np.testing.assert_allclose(gv, gv_ref, rtol=1e-6, atol=1e-6)
+
+  p_attn, t_attn = _run_verified_ssa_ad(lambda: par.jvp(_causal_attn_loss, (q, k, v), (dq, dk, dv)))
+  np.testing.assert_allclose(p_attn, attn_val, rtol=1e-10, atol=1e-10)
+  np.testing.assert_allclose(
+    t_attn, float(np.sum(gq_ref * dq) + np.sum(gk_ref * dk) + np.sum(gv_ref * dv)), rtol=1e-6, atol=1e-6
+  )
+
+  # Causal FlashAttention HVP verified against central finite differences of grad
+  h_ssa = _run_verified_ssa_ad(lambda: par.hvp(_causal_attn_loss, (q, k, v), (dq, dk, dv)))
   eps = 1e-6
   gp = par.grad(_causal_attn_loss, (0, 1, 2))(q + eps * dq, k + eps * dk, v + eps * dv)
   gm = par.grad(_causal_attn_loss, (0, 1, 2))(q - eps * dq, k - eps * dk, v - eps * dv)
@@ -575,10 +720,37 @@ def test_pre_ad_simplify_map_into_reduce_with_carry():
   w = rng.normal(size=(4, 5))
   x = rng.normal(size=(4, 5))
   t = rng.normal(size=(4, 5))
-  g_ssa = _run_ssa_vs_legacy(lambda: par.grad(_argmax_carry_with_map_loss, 0)(w, x, t))
+  g_ssa = _run_verified_ssa_ad(lambda: par.grad(_argmax_carry_with_map_loss, 0)(w, x, t))
   p = w * x + 0.5 * w
   expected = 2.0 * p * (x + 0.5)
   np.testing.assert_allclose(g_ssa, expected, rtol=1e-5, atol=1e-6)
+
+
+def test_ssa_ad_unsupported_raises_error_and_stats_clean():
+  """Regression #910: ADStats retires stale legacy/fallback counters and unsupported
+  differentiation surfaces `UnsupportedError` directly."""
+  reset_ad_stats()
+  snap = ad_stats.snapshot()
+  assert set(snap.keys()) == {"ssa_calls", "last_engine"}
+  assert not hasattr(ad_stats, "fallback_calls")
+  assert not hasattr(ad_stats, "legacy_calls")
+
+  # Differentiating a custom_vjp backward rule that captures an outer buffer raises UnsupportedError
+  @par.custom_vjp
+  def _bad_capture(x):
+    return x * x
+
+  outer = np.ones(4, dtype=np.float64)
+  _bad_capture.defvjp(
+    lambda x: (x * x, (x,)),
+    lambda res, g: (g * 2.0 * res[0] + outer,),
+  )
+
+  def _loss_bad_capture(x):
+    return np.sum(_bad_capture(x))
+
+  with pytest.raises(par.UnsupportedError):
+    par.grad(_loss_bad_capture)(np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64))
 
 
 @par.jit
