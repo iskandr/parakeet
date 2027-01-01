@@ -2634,7 +2634,7 @@ Regenerate these charts and tables with `python -m tools.render_release_benchmar
 
 ### GPU generations {#multi-gpu-architecture-scaling-a100-h100-h200-b200}
 
-This separate [v2.1.0 comparison](https://github.com/iskandr/parakeet/releases/tag/v2.5.0)
+This separate [v2.1.0 comparison](https://github.com/iskandr/parakeet/releases/tag/v2.1.0)
 used the same Python source on four GPUs. The H100, H200 and B200 runs used
 Modal with CUDA 12.9. Faiss and PyTorch’s distance comparison failed in that
 environment. The release archive includes the raw samples.

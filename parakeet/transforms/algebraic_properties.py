@@ -2086,13 +2086,12 @@ def _sym_neg(x: Any) -> Any:
 
 def _sym_sub(a: Any, b: Any) -> Any:
   # Keep `m1 - max(m1, m2)` and `min(m1, m2) - m1` as polynomial atom differences
-  # (for online LSE, softmin, and FlashAttention exp cancellation).
+  # (for online LSE, softmin, and FlashAttention exp cancellation) while preserving
+  # tropical distributivity `max(x, y) - c = max(x - c, y - c)` for external shifts `c`.
   def core(x: Any, y: Any) -> Any:
-    if (
-      (isinstance(y, (_MaxSet, _MinSet)) or isinstance(x, (_MaxSet, _MinSet)))
-      and isinstance(x, (_Rat, _MaxSet, _MinSet))
-      and isinstance(y, (_Rat, _MaxSet, _MinSet))
-    ):
+    if isinstance(y, (_MaxSet, _MinSet)) and isinstance(x, (_Rat, _MaxSet, _MinSet)):
+      return _as_rat(x) - _as_rat(y)
+    if isinstance(x, _MinSet) and isinstance(y, _Rat) and y in x.terms:
       return _as_rat(x) - _as_rat(y)
     return _sym_add(x, _sym_neg(y))
 

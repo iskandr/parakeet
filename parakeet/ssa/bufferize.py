@@ -1476,25 +1476,59 @@ class _Bufferizer:
       else:
         self._emit_copy_tensor(src_b, slot_var, cb.offset, cb.strides, loop_scope, body)
 
+  def _buf_may_be_written_in(self, buf_uid: int, stmts: list[ssa.Stmt]) -> bool:
+    """Return True if any statement in `stmts` could mutate `buf_uid` (or an aliased param)."""
+    is_param = buf_uid in self._param_buf_uids
+    is_non_disjoint = buf_uid in self._non_disjoint_param_uids
+
+    def _may_alias_buf(other_uid: int) -> bool:
+      if other_uid == buf_uid:
+        return True
+      if is_param and other_uid in self._param_buf_uids:
+        return is_non_disjoint or other_uid in self._non_disjoint_param_uids
+      return False
+
+    for st in walk_ssa_stmts(stmts):
+      if isinstance(st, ssa.BridgeToBuf):
+        if _may_alias_buf(st.buf.uid):
+          return True
+      elif isinstance(st, (SetItem, SetSlice, ssa.Scatter, ssa.CallSub)):
+        return True
+      elif isinstance(st, ssa.LegacyStmt):
+        for lst in ir.walk_stmts([st.stmt]):
+          if isinstance(lst, ir.Store):
+            if _may_alias_buf(lst.buf.uid):
+              return True
+          elif isinstance(lst, ir.IndexScatter):
+            if any(_may_alias_buf(u.buf.uid) for u in lst.updates):
+              return True
+          elif isinstance(lst, (ir.RtCall, ir.CallSub)):
+            return True
+    return False
+
   def _try_fuse_map_bridge_to_buf(
     self,
     s: ssa.Map,
     btb: ssa.BridgeToBuf,
     stmt_idx: int | None,
     cur_last_use: dict[int, int] | None,
+    tail_stmts: list[ssa.Stmt] | None,
     scope: ir.Scope,
     out: list[ir.Stmt],
   ) -> bool:
     """Directly emit `tmp = ssa.Map(...); BridgeToBuf(tmp, dst_buf, ...)` into `dst_buf`
-    ONLY when liveness proves `tmp` (and any view aliases) has no uses past `btb`,
-    `s` does not read `dst_buf` (or any potentially aliased param), and layout matches."""
+    ONLY when:
+    1. `s` does not read `dst_buf` (or any potentially aliased param) and layout matches, AND
+    2. EITHER liveness proves `tmp` (and any view aliases) has no uses past `btb`,
+       OR `tail_stmts` is the complete remainder of the function (`top_level=True`) and
+       no statement in `tail_stmts` can ever mutate `dst_buf`."""
     if len(s.results) != 1 or s.ordered or btb.tensor is not s.results[0] or btb.define_buf:
       return False
-    # Require positive evidence that `s.results[0]` (and all views rooted in it) dies at `btb`.
-    # When block liveness is unavailable, keep the temporary buffer and let `btb` copy.
-    if cur_last_use is None or stmt_idx is None:
-      return False
-    if cur_last_use.get(s.results[0].uid, -1) > stmt_idx + 1:
+    dies_at_bridge = (
+      cur_last_use is not None and stmt_idx is not None and cur_last_use.get(s.results[0].uid, -1) <= stmt_idx + 1
+    )
+    dst_immutable_after = tail_stmts is not None and not self._buf_may_be_written_in(btb.buf.uid, tail_stmts)
+    if not dies_at_bridge and not dst_immutable_after:
       return False
     if btb.strides is not None and len(btb.strides) != len(s.shape):
       return False
@@ -1885,12 +1919,20 @@ class _Bufferizer:
           continue
 
         # Fuse `tmp = ssa.Map(...); BridgeToBuf(tmp, dst_buf, offset=..., strides=...)`
-        # directly into one IndexMap writing straight into `dst_buf` when liveness proves
-        # `tmp` (and any views) dies at `BridgeToBuf` and `s` does not read `dst_buf`.
+        # directly into one IndexMap writing straight into `dst_buf` when `s` does not read
+        # `dst_buf` and either `tmp` dies at `BridgeToBuf` or `dst_buf` is never written again.
         if (
           idx + 1 < len(block)
           and isinstance(block[idx + 1], ssa.BridgeToBuf)
-          and self._try_fuse_map_bridge_to_buf(s, block[idx + 1], stmt_idx, cur_last_use, scope, out)  # type: ignore[arg-type]
+          and self._try_fuse_map_bridge_to_buf(
+            s,
+            block[idx + 1],  # type: ignore[arg-type]
+            stmt_idx,
+            cur_last_use,
+            self.ssa_fn.body[idx + idx_offset + 2 :] if top_level else None,
+            scope,
+            out,
+          )
         ):
           skip_next = True
           continue

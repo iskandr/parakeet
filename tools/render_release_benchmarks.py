@@ -432,16 +432,30 @@ def render_hardware(bundles):
   return "\n\n".join(["\n".join(blocks), *jobs, render_failure_summary(bundles)])
 
 
+def stamp_release_references(text: str, release: str) -> str:
+  """Update only current-release prose markers and repository blob/tree source links.
+
+  Leaves historical release tag links (e.g. `releases/tag/v2.1.0`) and
+  historical comparison labels untouched.
+  """
+  text = re.sub(r"(?<=Parakeet )v\d+\.\d+\.\d+(?= was measured)", release, text)
+  text = re.sub(
+    r"(?<=https://github\.com/iskandr/parakeet/(?:blob|tree)/)v\d+\.\d+\.\d+(?=/)",
+    release,
+    text,
+  )
+  return text
+
+
 def render_guide(bundles, *, check=False):
   gpu, cpu = (b["stages"]["guide"] for b in bundles)
   page = DOCS / "performance.md"
   release = bundles[0]["release"]
   if bundles[1]["release"] != release or bundles[1]["revision"] != bundles[0]["revision"]:
     raise ValueError("Both hardware tiers must have the same release and revision")
-  text = re.sub(
-    r"v\d+\.\d+\.\d+(?= A100 and 32-core CPU results| CPU run uses|/benchmarks/(?:run|gpu_showcase)\.py)",
+  text = stamp_release_references(
+    re.sub(r"v\d+\.\d+\.\d+(?= A100 and 32-core CPU results| CPU run uses)", release, page.read_text()),
     release,
-    page.read_text(),
   )
 
   def table(marker, columns, rows):
@@ -608,14 +622,10 @@ def main(*, check=False):
     flags=re.S,
   )
   release = bundles[0]["release"]
-  rendered = re.sub(
-    r"v\d+\.\d+\.\d+(?= was measured| candidate commit|/|\"|\))",
-    release,
-    rendered,
-  )
+  rendered = stamp_release_references(rendered, release)
   _publish(page, rendered, check)
   overview = DOCS / "release-benchmarks.md"
-  _publish(overview, re.sub(r"v\d+\.\d+\.\d+(?= was measured)", release, overview.read_text()), check)
+  _publish(overview, stamp_release_references(overview.read_text(), release), check)
   readme = DOCS.parent / "README.md"
   _publish(readme, re.sub(r"v\d+\.\d+\.\d+(?= release report)", release, readme.read_text(encoding="utf-8")), check)
   render_guide(bundles, check=check)
