@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import pytest
 
 import parakeet as par
+
+
+def _cuda_usable() -> bool:
+  return os.environ.get("PARAKEET_CUDA_SIMULATE") == "1" or par.available_backends().get("cuda") == "ok"
+
+
+def _backends() -> tuple[str, ...]:
+  return ("c", "multicore", "cuda") if _cuda_usable() else ("c", "multicore")
 
 
 def test_bitpacked_array_and_slice_indexing_python_and_jit():
@@ -58,9 +68,10 @@ def test_bitpacked_array_and_slice_indexing_python_and_jit():
         np.testing.assert_array_equal(s2, ref[::-2])
         np.testing.assert_array_equal(s3, ref[2:11])
 
-      with par.options(backend="cuda"):
-        np.testing.assert_array_equal(np.asarray(gather_1d(view, idx_1d)), ref[idx_1d])
-        np.testing.assert_array_equal(np.asarray(gather_2d(view, idx_2d)), ref[idx_2d])
+      if _cuda_usable():
+        with par.options(backend="cuda"):
+          np.testing.assert_array_equal(np.asarray(gather_1d(view, idx_1d)), ref[idx_1d])
+          np.testing.assert_array_equal(np.asarray(gather_2d(view, idx_2d)), ref[idx_2d])
 
 
 def test_bitpacked_array_indexing_oob_and_parallel_lift():
@@ -98,7 +109,7 @@ def test_ufunc_at_nd_destination_and_ad():
   expected = np.zeros((n_nodes, feat), dtype=np.float32)
   np.add.at(expected, dst, (x @ w)[src])
 
-  for backend in ("c", "multicore", "cuda"):
+  for backend in _backends():
     with par.options(backend=backend, num_threads=2):
       np.testing.assert_allclose(np.asarray(msg_pass(src, dst, x, w)), expected, rtol=1e-5, atol=1e-5)
 
@@ -115,7 +126,7 @@ def test_ufunc_at_nd_destination_and_ad():
 
   ref_grid = np.zeros((6, 5), dtype=np.float64)
   np.add.at(ref_grid, (rows, cols), vals)
-  for backend in ("c", "multicore", "cuda"):
+  for backend in _backends():
     with par.options(backend=backend, num_threads=2):
       np.testing.assert_allclose(np.asarray(scatter_2d_tuple(rows, cols, vals)), ref_grid, rtol=1e-12, atol=1e-12)
 
@@ -158,7 +169,7 @@ def test_ufunc_at_nd_destination_and_ad():
   np.add.at(g_ref, e_dst, deriv)
 
   vg = par.value_and_grad(angular_plain)
-  for backend in ("c", "multicore", "cuda"):
+  for backend in _backends():
     with par.options(backend=backend, num_threads=2):
       val, grad = vg(pos, e_src, e_dst, shifts)
       np.testing.assert_allclose(float(val), e_ref, rtol=1e-10, atol=1e-10)
@@ -201,7 +212,7 @@ def test_ufunc_at_general_combiners_and_views():
   ref_big = np.zeros(8, dtype=np.float64)
   np.add.at(ref_big[2:5], idx, vals)
 
-  for backend in ("c", "multicore", "cuda"):
+  for backend in _backends():
     with par.options(backend=backend, num_threads=2):
       lse, sub, xor_o, or_o, big = general_ops(idx, vals, ivals)
       np.testing.assert_allclose(np.asarray(lse), ref_lse, rtol=1e-12, atol=1e-12)
@@ -231,7 +242,7 @@ def test_numpy_repeat_array_repeats_1d_nd_and_ad():
   ref2 = np.repeat(x2, reps_ax1, axis=1)
   ref3 = np.repeat(x1, np.array([2], dtype=np.int64))
 
-  for backend in ("c", "multicore", "cuda"):
+  for backend in _backends():
     with par.options(backend=backend, num_threads=2, device_threshold=1, device_fallback="error"):
       o0, o1, o2, o3 = rep_all(x1, x2, reps, reps_ax1)
       np.testing.assert_array_equal(np.asarray(o0), ref0)
