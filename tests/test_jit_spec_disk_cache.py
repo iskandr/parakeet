@@ -547,7 +547,7 @@ def test_bounded_lru_eviction_grace_period_core_preservation_and_lock(tmp_path):
   (new_build / "b.c").write_text("int b;")
 
   # Holding .evict.lock must make concurrent sweep skip immediately (non-blocking)
-  with spec_cache._NonBlockingFileLock(user_dir / ".evict.lock") as held:
+  with spec_cache._FileLock(user_dir / ".evict.lock") as held:
     assert held is True
     skipped = spec_cache.evict_user_cache(max_bytes=2500, min_age_s=300.0, user_dir=user_dir)
     assert skipped["acquired"] == 0
@@ -806,3 +806,89 @@ def test_cuda_direct_ptx_preserved_across_disk_cache_roundtrip(tmp_path, monkeyp
   finally:
     CudaDevice._instance = None
     par.api._backends.pop("cuda", None)
+
+
+@pytest.mark.parametrize("masked", [False, True])
+@pytest.mark.parametrize("case", ["replace", "busy", "expired"])
+def test_index_eviction_rechecks_snapshot(tmp_path, monkeypatch, masked, case):
+  import contextlib
+
+  pub = spec_cache.publish_masked_idx_candidate if masked else spec_cache.publish_idx_candidate
+  read = spec_cache.read_masked_idx_candidates if masked else spec_cache.read_idx_candidates
+
+  def publish(entry):
+    base = ((), entry, (), (), False, False, entry, "host_plan")
+    pub("abcd", ("mask", "proj") + base if masked else base)
+
+  with par.options(cache_dir=str(tmp_path)):
+    publish("old")
+    path = spec_cache.idx_path_for("abcd")
+    os.utime(path, (1, 1))
+    size = path.stat().st_size
+    original_stat = Path.stat
+
+    def replace_once(p, *args, **kwargs):
+      st = original_stat(p, *args, **kwargs)
+      if p == path:
+        monkeypatch.setattr(Path, "stat", original_stat)
+        publish("latest")
+      return st
+
+    if case == "replace":
+      monkeypatch.setattr(Path, "stat", replace_once)
+    lock = (
+      spec_cache._index_lock(path, toolchain.user_cache_dir(), timeout_s=0)
+      if case == "busy"
+      else contextlib.nullcontext(True)
+    )
+    with lock as acquired:
+      assert acquired
+      stats = spec_cache.evict_user_cache(max_bytes=1, min_age_s=60)
+    assert stats["evicted_files"] == int(case == "expired")
+    assert stats["evicted_bytes"] == (size if case == "expired" else 0)
+    ids = [c[8 if masked else 6] for c in read("abcd")]
+    assert ids == {"busy": ["old"], "expired": [], "replace": ["latest", "old"]}[case]
+
+
+def test_index_lock_metadata_is_bounded(tmp_path):
+  with par.options(cache_dir=str(tmp_path)):
+    for i in range(3 * spec_cache._INDEX_LOCK_STRIPES):
+      spec_cache.publish_idx_candidate(f"{i:08x}", ((), "key", (), (), False, False, str(i), "host_plan"))
+    result = spec_cache.evict_user_cache(max_bytes=1, min_age_s=0)
+    assert result["evicted_files"] == 3 * spec_cache._INDEX_LOCK_STRIPES
+    assert 0 < len(list(tmp_path.rglob("*.lock"))) <= spec_cache._INDEX_LOCK_STRIPES + 1
+
+
+def test_index_lock_permanent_error_and_contention(monkeypatch, tmp_path):
+  import errno
+
+  if os.name == "nt":
+    import msvcrt as mod
+
+    lock_fn = "locking"
+  else:
+    import fcntl as mod
+
+    lock_fn = "flock"
+  clock = [0.0]
+  calls = []
+
+  def fail(*args):
+    calls.append(clock[0])
+    raise OSError(error, "lock failed")
+
+  monkeypatch.setattr(mod, lock_fn, fail)
+  monkeypatch.setattr(spec_cache.time, "monotonic", lambda: clock[0])
+
+  def advance(delay):
+    clock[0] += delay
+
+  monkeypatch.setattr(spec_cache.time, "sleep", advance)
+  error = errno.EINVAL
+  with spec_cache._FileLock(tmp_path / "test.lock", timeout_s=0.01) as held:
+    assert not held
+  assert calls == [0.0]
+  error = errno.EAGAIN
+  with spec_cache._FileLock(tmp_path / "test.lock", timeout_s=0.01) as held:
+    assert not held
+  assert len(calls) > 2 and clock[0] == pytest.approx(0.01)
