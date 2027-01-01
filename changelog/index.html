@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v2.3.0</title>
+        <title>Changelog - Parakeet v2.4.0</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v2.3.0" class="md-header__button md-logo" aria-label="Parakeet v2.3.0" data-md-component="logo">
+    <a href=".." title="Parakeet v2.4.0" class="md-header__button md-logo" aria-label="Parakeet v2.4.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v2.3.0
+            Parakeet v2.4.0
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v2.3.0" class="md-nav__button md-logo" aria-label="Parakeet v2.3.0" data-md-component="logo">
+    <a href=".." title="Parakeet v2.4.0" class="md-nav__button md-logo" aria-label="Parakeet v2.4.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v2.3.0
+    Parakeet v2.4.0
   </label>
   
     <div class="md-nav__source">
@@ -1686,6 +1686,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#240" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.4.0
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#230" class="md-nav__link">
@@ -4091,6 +4102,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#240" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.4.0
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#230" class="md-nav__link">
@@ -6524,6 +6546,21 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="240">2.4.0<a class="headerlink" href="#240" title="Permanent link">&para;</a></h2>
+<ul>
+<li><strong>Compute-dominated <code>--scale suite</code> benchmark sizing (<code>benchmarks/{atomistic_inputs,torch_interop,labeled_arrays,ragged_inputs,index_networks,bio_inputs,bio_head_to_head,pandas_suite,columnar_inputs,dictionary_columns,diverse_suite,graph_sequence_gpu}.py</code>, <code>docs/release-benchmarks.md</code>):</strong> scaled up sub-millisecond <code>--scale suite</code> benchmark inputs across 10 suites so release workloads run in a compute-dominated regime on both 32-core Ice Lake CPU and NVIDIA A100 while preserving matched cross-device shapes and fast <code>--scale default</code> runs (<a href="https://github.com/iskandr/parakeet/issues/902">#902</a>):</li>
+<li><code>atomistic_inputs</code>: <code>grid=16</code> (<code>4,096</code> atoms), <code>1,024</code> SMILES for <code>ingest</code>, <code>8,192</code> molecules × <code>64</code> features for <code>messages</code> (widening float32 accumulation tolerance for <code>PARAKEET_BLAS=0</code> FMA order), and <code>65,536</code> resident fingerprints.</li>
+<li><code>torch_interop</code>: <code>projection</code> <code>8,192 × 1,024 × 1,024</code>, <code>dense_float16</code> <code>1,280³</code>, <code>dense_bfloat16</code> <code>2,048³</code>, <code>batched_float16</code> <code>64 × 128 × 256 × 128</code>, <code>batched_bfloat16</code> <code>64 × 256 × 256 × 256</code>.</li>
+<li><code>labeled_arrays</code>: <code>tendency</code> <code>192 × 512 × 512</code> and <code>datetime_blocks</code> <code>512 × 512 × 384</code> (slicing 256 timesteps).</li>
+<li><code>ragged_inputs</code>: <code>128</code> groups × <code>512 × 256</code> weights (<code>grouped_products</code>) and <code>524,288</code> rows (<code>histories</code>, <code>tokens</code>).</li>
+<li><code>bio</code>: added <code>SCALE_CONFIGS["suite"]</code> threaded symmetrically across CPU and CUDA (<code>4,000 × 256</code> edit distance, <code>800 × 128</code> Gotoh, <code>512 × 32,768</code> Tanimoto, <code>16,000 × 128</code> Kabsch, <code>8M</code> BAM pileup, <code>2,000 × 256</code> Ramachandran, <code>8,192</code>-atom contact map with density-preserving box).</li>
+<li><code>pandas</code>: <code>200M</code> bp <code>gc_content</code>, <code>20M</code> rows <code>record_portfolio</code> and <code>indicator_columns</code>, <code>4M</code> vs. <code>6M</code> <code>range_alignment</code>.</li>
+<li><code>columnar_inputs</code>, <code>dictionary_columns</code>, <code>index_networks</code>, and <code>diverse</code>: <code>131,072 × 65,536</code> CSR (<code>width=48</code>, <code>features=64</code>), <code>262,144</code> alignment records × <code>524,288</code> positions, <code>64M</code>-row dictionary scans, <code>4,096</code>-width chain / <code>2,048 × 1,024 × 1,536</code> path / <code>32,768 × 512</code> projections / <code>256 × 512 × 512</code> moments, and <code>8,000 × 128 × 16</code> batched HMM Viterbi.</li>
+<li>Matched release benchmarks (<code>v2.3.0 → v2.4.0</code>, measured commits <code>1da9595dbd23</code> + <code>df7d23a907fb</code>; strict audit <strong><code>0</code> failures, <code>0</code> row failures, <code>0</code> cross-backend parity gaps</strong> across all 22 suites in both default and <code>PARAKEET_BLAS=0</code>):</li>
+<li><strong>32-core Ice Lake CPU (<code>n2-standard-64 --threads-per-core=1</code>, <code>us-east1-b</code>, standard):</strong> sub-0.5 ms workloads dropped from 25+ to 6 of 75 (<code>atomistic_inputs.neighbors</code> <code>0.78 → 6.93 ms</code>, <code>atomistic_inputs.messages</code> <code>0.22 → 4.89 ms</code>, <code>bio.tanimoto</code> <code>0.50 → 3.55 ms</code>, <code>bio.kabsch_rmsd</code> <code>0.29 → 2.03 ms</code>, <code>columnar_inputs.sparse</code> <code>0.55 → 4.16 ms</code>, <code>dictionary_columns.packed</code> <code>0.10 → 1.17 ms</code>, <code>diverse.viterbi</code> <code>0.46 → 1.91 ms</code>, <code>labeled_arrays.datetime_blocks</code> <code>0.03 → 1.63 ms</code>, <code>pandas.gc_content</code> <code>0.34 → 3.31 ms</code>, <code>ragged_inputs.histories</code> <code>0.19 → 2.41 ms</code>, <code>torch_interop.dense_bfloat16</code> <code>2.19 → 8.28 ms</code>). Across 43 matched unchanged Parakeet arms, warm geomean was <code>0.9595×</code> (<code>-4.05%</code>, median <code>-1.91%</code>; External <code>1.0044×</code>, median <code>+0.15%</code>), unchanged compile <code>18.54 → 18.64 s</code> (<code>+0.50%</code>), full-suite first-call <code>76.69 → 76.88 s</code> (<code>+0.25%</code>), and <code>PARAKEET_BLAS=0</code> first-call <code>77.42 s</code>.</li>
+<li><strong>NVIDIA A100 (<code>a2-highgpu-1g</code>, <code>us-central1-a</code>, Flex-start):</strong> scaled workloads shifted cleanly out of launch-overhead regimes (<code>bio.tanimoto</code> <code>0.22 → 0.87 ms</code>, <code>bio.kabsch_rmsd</code> <code>0.63 → 2.10 ms</code>, <code>bio.bam_pileup</code> <code>0.45 → 1.18 ms</code>, <code>columnar_inputs.sparse</code> <code>0.47 → 2.69 ms</code>, <code>columnar_inputs.coverage</code> <code>0.54 → 1.96 ms</code>, <code>diverse.viterbi</code> <code>1.20 → 4.02 ms</code>, <code>ragged_inputs.grouped_products</code> <code>0.25 → 0.83 ms</code>, <code>torch_interop.projection</code> <code>0.51 → 2.22 ms</code>). Across 49 matched unchanged Parakeet arms, warm geomean was <code>0.9809×</code> (<code>-1.91%</code>, median <code>-0.40%</code>; External <code>0.9870×</code>, median <code>-0.33%</code>), unchanged compile <code>69.41 → 67.73 s</code> (<code>-2.41%</code>), full-suite first-call <code>175.50 → 173.48 s</code> (<code>-1.15%</code>), and <code>PARAKEET_BLAS=0</code> first-call <code>141.17 s</code>.</li>
+<li><strong>Estimated GCP benchmark cost (not a measured billing export; pricing source: GCP Compute Engine list rates in <code>tools/gcp_release_bench.py</code>, <code>n2-standard-64</code> standard <code>$3.10784/hr</code> in <code>us-east1-b</code> + <code>100 GiB</code> balanced PD, <code>a2-highgpu-1g</code> Flex-start <code>$2.40/hr</code> in <code>us-central1-a</code> + <code>200 GiB</code> balanced PD <code>$0.10/GiB-mo</code>):</strong> initial CPU32 3-shard run (<code>1da9595d</code>, <code>2,471.90</code> VM-s total) <strong><code>$2.1434</code></strong> (<code>$1.4619</code> default + <code>$0.6814</code> <code>BLAS=0</code> incl. <code>$0.0094</code> disk + shared provisioning/teardown) + A100 run (<code>1da9595d</code>, <code>2,625.02</code> VM-s total) <strong><code>$1.7700</code></strong> (<code>$0.1207</code> <code>verify_pytest</code> + <code>$1.0825</code> default + <code>$0.5668</code> <code>BLAS=0</code> incl. <code>$0.0200</code> disk + shared provisioning/teardown) + single-VM CPU32 <code>atomistic_inputs</code> retry (<code>df7d23a9</code>, <code>253.97</code> VM-s) <strong><code>$0.2202</code></strong> (<code>$0.1210</code> default + <code>$0.0993</code> <code>BLAS=0</code> incl. <code>$0.0010</code> disk + shared provisioning/teardown) = <strong><code>$4.13</code></strong> estimated combined total. Verified <code>0</code> temporary <code>parakeet-bench-*</code> VMs and <code>0</code> temporary disks remaining via <code>gcloud</code>.</li>
+</ul>
 <h2 id="230">2.3.0<a class="headerlink" href="#230" title="Permanent link">&para;</a></h2>
 <ul>
 <li><strong>Frontend <code>@par.jit</code> specialization disk cache with bounded LRU &amp; portable cache isolation (<code>parakeet/backends/spec_cache.py</code>, <code>parakeet/api.py</code>, <code>parakeet/backends/c.py</code>, <code>parakeet/backends/cuda.py</code>, <code>parakeet/backends/metal.py</code>, <code>parakeet/backends/toolchain.py</code>, <code>parakeet/compilation.py</code>):</strong> added persistent on-disk specialization caching (<code>512 MiB</code> bounded LRU under <code>PARAKEET_CACHE_DIR/user/spec_cache/</code>) with embedded C metadata and <code>BackendArtifactCodec</code> roundtripping for CPU, CUDA (including direct-PTX bodies and lazy <code>defer_cublas</code> plans), and Metal, reporting <code>spec_disk_cache_hits</code>, <code>spec_disk_cache_misses</code>, and <code>spec_disk_cache_load_ms</code> via <a href="https://rubinsteyn.com/parakeet/api/#parakeet.measure_compilation"><code>par.measure_compilation</code></a>, and fixed portable compilation reusing native <code>-march=native</code> specializations (<a href="https://github.com/iskandr/parakeet/issues/870">#870</a>, <a href="https://github.com/iskandr/parakeet/issues/885">#885</a>, <a href="https://github.com/iskandr/parakeet/pull/891">#891</a>).</li>
