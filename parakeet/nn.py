@@ -52,8 +52,21 @@ def log_softmax(x, axis: int = -1):
   return shifted - np.log(np.sum(np.exp(shifted), axis=axis, keepdims=True))
 
 
+def _norm_parameter(x, parameter, axis):
+  if np.ndim(parameter) != 1 or isinstance(axis, tuple):
+    return parameter
+  if parameter.shape[0] != x.shape[axis]:
+    raise ValueError("normalization vector length must match the selected axis")
+  if axis == -1 or axis == x.ndim - 1:
+    return parameter
+  vector = parameter.reshape((1,) * (x.ndim - 1) + (parameter.shape[0],))
+  return np.swapaxes(vector, -1, axis)
+
+
 def layer_norm(x, gain, bias, eps=1e-5, axis: int = -1):
-  """Layer normalization along `axis` with affine `gain` and `bias`."""
+  """Normalize along `axis`. Vector gain and bias index that axis, including non-final axes."""
+  gain = _norm_parameter(x, gain, axis)
+  bias = _norm_parameter(x, bias, axis)
   mu = np.mean(x, axis=axis, keepdims=True)
   diff = x - mu
   var = np.mean(diff * diff, axis=axis, keepdims=True)
@@ -62,7 +75,8 @@ def layer_norm(x, gain, bias, eps=1e-5, axis: int = -1):
 
 
 def rms_norm(x, gain, eps=1e-5, axis: int = -1):
-  """Root-mean-square normalization along `axis` with scale `gain`."""
+  """Normalize by the root mean square along `axis`. Vector gain indexes that axis."""
+  gain = _norm_parameter(x, gain, axis)
   ms = np.mean(x * x, axis=axis, keepdims=True)
   eps_v = np.float32(eps) if x.dtype == np.float32 else eps
   return x / np.sqrt(ms + eps_v) * gain
@@ -70,21 +84,42 @@ def rms_norm(x, gain, eps=1e-5, axis: int = -1):
 
 def causal_mask(seq_len: int):
   """Lower-triangular boolean mask of shape `(seq_len, seq_len)`."""
-  idx = np.arange(seq_len)
-  return idx[:, None] >= idx[None, :]
+  return _causal_mask(seq_len, seq_len)
+
+
+def _causal_mask(queries, keys):
+  return np.arange(queries)[:, None] >= np.arange(keys)[None, :]
+
+
+def _masked_softmax(scores):
+  # A fully masked row has peak -inf and zero mass. Avoid both -inf - -inf and 0/0.
+  peak = np.max(scores, axis=-1, keepdims=True)
+  weights = np.exp(scores - np.where(peak == -np.inf, 0, peak))
+  total = np.sum(weights, axis=-1, keepdims=True)
+  return weights / np.where(total == 0, 1, total)
 
 
 def scaled_dot_product_attention(q, k, v, *, causal: bool = False, mask=None):
-  """Scaled dot-product attention over `(..., T_q, D)`, `(..., T_kv, D)`, `(..., T_kv, D_v)`."""
+  """Attend to keys allowed by a boolean mask, returning zeros for fully masked rows.
+
+  Causality is upper-left aligned. Query i can attend only to keys j <= i,
+  even for unequal lengths or when an additional mask is supplied.
+  """
+  if k.shape[-2] == 0:
+    return np.zeros(q.shape[:-1] + (v.shape[-1],), dtype=q.dtype)
   head_dim = q.shape[-1]
   scale = np.float32(1.0 / np.sqrt(np.float32(head_dim))) if q.dtype == np.float32 else (1.0 / np.sqrt(head_dim))
   scores = np.matmul(q, np.swapaxes(k, -1, -2)) * scale
-  neg_large = np.float32(-1e9) if q.dtype == np.float32 else -1e9
-  if mask is not None:
-    scores = np.where(mask, scores, neg_large)
-  elif causal:
-    scores = np.where(causal_mask(q.shape[-2]), scores, neg_large)
-  return np.matmul(softmax(scores, axis=-1), v)
+  if causal:
+    allowed = _causal_mask(q.shape[-2], k.shape[-2])
+    if mask is not None:
+      allowed = allowed & mask
+    scores = np.where(allowed, scores, -np.inf)
+  elif mask is not None:
+    scores = np.where(mask, scores, -np.inf)
+  else:
+    return np.matmul(softmax(scores, axis=-1), v)
+  return np.matmul(_masked_softmax(scores), v)
 
 
 def cross_entropy(logits, targets):
@@ -233,14 +268,14 @@ class CausalSelfAttention(Module):
       q = self.wq(x).reshape((b, t, self.heads, d)).transpose((0, 2, 1, 3))
       k = self.wk(x).reshape((b, t, self.heads, d)).transpose((0, 2, 1, 3))
       v = self.wv(x).reshape((b, t, self.heads, d)).transpose((0, 2, 1, 3))
-      out = scaled_dot_product_attention(q, k, v, causal=(mask is None), mask=mask)
+      out = scaled_dot_product_attention(q, k, v, causal=True, mask=mask)
       return self.wo(out.transpose((0, 2, 1, 3)).reshape((b, t, c)))
     t, c = x.shape
     d = c // self.heads
     q = self.wq(x).reshape((t, self.heads, d)).transpose((1, 0, 2))
     k = self.wk(x).reshape((t, self.heads, d)).transpose((1, 0, 2))
     v = self.wv(x).reshape((t, self.heads, d)).transpose((1, 0, 2))
-    out = scaled_dot_product_attention(q, k, v, causal=(mask is None), mask=mask)
+    out = scaled_dot_product_attention(q, k, v, causal=True, mask=mask)
     return self.wo(out.transpose((1, 0, 2)).reshape((t, c)))
 
 
