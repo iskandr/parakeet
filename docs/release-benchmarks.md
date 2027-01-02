@@ -2,7 +2,7 @@
 
 <a id="overview"></a>
 
-Parakeet v2.6.0 was measured on an NVIDIA A100 and a 32-core CPU.
+Parakeet v2.7.0 was measured on an NVIDIA A100 and a 32-core CPU.
 Bars show median warm times. Each dot is one call. Lower is faster.
 
 [Full results](benchmark-results.md){ .md-button }
