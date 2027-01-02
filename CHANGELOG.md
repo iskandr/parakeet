@@ -1,5 +1,30 @@
 # Changelog
 
+## 2.8.0
+
+- Measure 100k reads across 32 loci on CPU. Compare projection and decoding separately from BAM tag extraction. Add reference windows, a Poisson correction and its derivative, document queries, order filtering, routing and grouped-query projections ([#904](https://github.com/iskandr/parakeet/issues/904)).
+- Reject mismatched dimensions, empty samples and missing comparator families before publishing a report. Keep diagnostic measurements in the full report and write historical charts to a separate directory ([#925](https://github.com/iskandr/parakeet/issues/925), [#929](https://github.com/iskandr/parakeet/issues/929)).
+- Use one sampling policy for biology and sequence workloads. Compute quartiles by inclusive interpolation and count CUDA launches for each recorded warm sample ([#928](https://github.com/iskandr/parakeet/issues/928)).
+
+The [release measurements](https://rubinsteyn.com/parakeet/benchmark-results/) compare `e0350770` with v2.7.0. The table sums warm medians for 193 matched CPU32 implementations and 181 A100 implementations. Compile and first-call totals cover the 193 CPU32 and 169 A100 implementations that report both. First calls include compilation. The comparison excludes new or redesigned workloads. The paired runs also compare both compilers on the new inputs.
+
+| Hardware and mode | Compile time | First calls | Warm medians |
+|---|---:|---:|---:|
+| CPU32 default | 79.770 s (-0.267 s, -0.33%) | 90.454 s (-0.394 s, -0.43%) | 3,853.63 ms (-7.90 ms, -0.20%) |
+| CPU32 BLAS disabled | 78.614 s (+0.531 s, +0.68%) | 98.973 s (-0.182 s, -0.18%) | 13,903.63 ms (-117.82 ms, -0.84%) |
+| A100 default | 171.775 s (+1.089 s, +0.64%) | 190.642 s (+1.008 s, +0.53%) | 3,620.63 ms (+3.93 ms, +0.11%) |
+| A100 BLAS disabled | 133.854 s (-6.768 s, -4.81%) | 150.656 s (-6.683 s, -4.25%) | 3,649.20 ms (+13.24 ms, +0.36%) |
+
+The compiler source is unchanged from v2.7.0 apart from the version number. On CPU32, projecting and decoding 100k reads across 32 loci took 2.154 s on the first call, including 1.977 s compiling six specializations. Warm calls took 3.10 ms (IQR 0.03 ms), versus 21.34 ms for the fastest Numba variant and 1.39 s for Python. Extracting three BAM tags took 0.84 ms warm.
+
+We repeated all 217 CPU implementations, then reversed version order and requested a 400 ms sampling window. With default BLAS, the first compiler measured in each pair took longer to compile the suite. The candidate went from 7.59% faster to 11.22% slower when it ran first. Seven warm differences above 5% persisted across three comparisons. For example, the default multikey group took 8.03 vs 5.55 ms in the reversed run (IQR 0.68 vs 0.19 ms). With BLAS disabled, indicator columns took 0.60 vs 0.33 ms (IQR 0.03 vs 0.02 ms). These differences occurred even with identical compiler code.
+
+For default runs that reported nonzero compilation, the median was 236 ms on CPU32 and 435 ms on A100. Compilation took over one second for 27 of 193 CPU and 48 of 182 GPU implementations. The longest was 8.74 s for a nanoGPT training step on A100. The full suite also includes calls that reuse earlier specializations.
+
+On A100, the cross-entropy helper was the only unchanged implementation slower by over 5% across both comparisons with BLAS disabled. It took 15.96 vs 13.13 ms in the paired run (IQR 0.09 vs 0.06 ms). With default BLAS the same comparison was 12.48 vs 15.79 ms. No A100 compile-time increase above 5% repeated. All 94 implementations that recorded per-sample CUDA launches now have one count for each timed sample in each mode. The previous suite had 27 mismatches per mode.
+
+The [benchmark archive](https://github.com/iskandr/parakeet/releases/download/v2.8.0/parakeet-v2.8.0-benchmarks.tar.gz) includes per-implementation changes, sample spreads and warm calls needed to recover extra first-call latency. A new shape or specialization can incur that cost again.
+
 ## 2.7.0
 
 - Accumulate derivatives from every use of a repeated reduction result. Preserve fractional updates until each indexed store and respect runtime repeat counts and slice steps ([#921–924](https://github.com/iskandr/parakeet/pull/940)).

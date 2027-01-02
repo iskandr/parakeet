@@ -716,7 +716,15 @@ def test_direct_ssa_alloc_map_preserves_full_concat_shape_cpu_and_cuda(tmp_path)
   script = """
 from collections import defaultdict
 import numpy as np, parakeet as par
-from benchmarks.local_containers import grouped_queries
+from benchmarks.local_containers import grouped_queries as document_frequency
+
+@par.jit
+def grouped_queries(keys, values, queries):
+  postings = defaultdict(set)
+  for i in range(len(keys)):
+    postings[keys[i]].add(values[i])
+  return par.map(lambda key: np.sum(postings.get(key, ())), queries)
+
 rng = np.random.default_rng(147)
 keys = rng.integers(0, 128, size=1024, dtype=np.int64)
 values = rng.integers(0, 16, size=keys.shape, dtype=np.int64)
@@ -727,7 +735,9 @@ for k, v in zip(keys, values, strict=True):
 expected = np.array([sum(postings.get(int(q), ())) for q in queries], dtype=np.int64)
 with par.options(backend="cuda", device_threshold=1, device_fallback="error", verify=True):
   got = np.asarray(par.to_host(grouped_queries(keys, values, queries)))
+  frequencies = np.asarray(par.to_host(document_frequency(keys, values, queries)))
 np.testing.assert_array_equal(got, expected)
+np.testing.assert_array_equal(frequencies, [len(postings.get(int(q), ())) for q in queries])
 """
   proc = run_script(tmp_path, script, PARAKEET_CUDA_SIMULATE="1")
   assert proc.returncode == 0, proc.stdout + proc.stderr

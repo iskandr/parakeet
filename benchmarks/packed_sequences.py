@@ -1,4 +1,4 @@
-"""Random-access lookup over a byte-packed two-bit categorical stream."""
+"""Extract 32-base windows from an unaligned two-bit reference sequence."""
 
 from __future__ import annotations
 
@@ -40,7 +40,10 @@ def run(device, threads, repeats, *, scale: str = "default"):
   words = rng.integers(0, 256, cfg["n_words"], dtype=np.uint8)
   offset = 3
   n = words.size * 4 - offset
-  indices = rng.integers(0, n, size=cfg["n_indices"], dtype=np.int32)
+  window = 32
+  starts = rng.integers(0, n - window + 1, size=cfg["n_indices"] // window, dtype=np.int32)
+  # Flatten the windows in read order for all implementations.
+  indices = (starts[:, None] + np.arange(window, dtype=np.int32)).reshape(-1)
   pos = indices.astype(np.int64) + offset
   expected = ((words[pos >> 2] >> ((3 - (pos & 3)) * 2).astype(np.uint8)) & np.uint8(3)).astype(np.uint8)
   packed = par.BitPackedArray(words, n, 2, order="msb", item_offset=offset)
@@ -139,7 +142,7 @@ def run(device, threads, repeats, *, scale: str = "default"):
   return {
     "workloads": {
       "gather2": {
-        "label": f"2-bit gather ({cfg['n_indices']:,} indices from {(words.size * 4) // 1_000_000}M symbols)",
+        "label": f"Extract {starts.size:,} 32-base windows from a two-bit reference",
         "arms": arms,
       }
     }

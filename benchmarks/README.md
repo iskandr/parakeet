@@ -10,6 +10,36 @@ timing/provenance harness (`benchmarks/harness.py`), and unified CLI
 python -m benchmarks --list
 ```
 
+## Alignment processing on CPU
+
+Run `python -m benchmarks --device cpu --benchmarks cigar_walk --scale suite`
+to project 100k alignments onto 32 loci, decode the overlapping bases, and
+extract three BAM tags. The two timings separate projection from tag extraction.
+The default input uses 2k reads and eight loci. The runner compares both
+Parakeet backends with Numba and Python and verifies every output field.
+
+## Workloads and compiler comparisons
+
+- The Poisson benchmark computes a Gauss-Seidel correction on a 3D grid and checks its sensitivity against an independent float64 calculation.
+- The sequence benchmark reads 32-base windows from a two-bit reference. Document-frequency queries count distinct documents containing a term, including queries without matches.
+- Matrix and graph workloads propagate rewards through four Markov transitions, find two-hop routes, and project grouped-query attention inputs. The activation and key projections use different widths.
+- The dictionary benchmark finds orders that shipped or await pickup. Null status matches neither condition.
+
+The full report keeps tiling and shape-reuse measurements in the appendix. The highlights page links to the corresponding workloads in the full report.
+
+## Sampling and variability
+
+The shared timer validates the first result before collecting warm samples.
+It keeps samples in acquisition order and sorts a copy to compute the median
+and interquartile range. Quartiles use inclusive linear interpolation, the
+same convention as NumPy's default percentile method. A single sample has
+zero spread. Set `--min-window-s` to collect additional samples for short
+calls. The sampler caps long calls to bound the time spent on slow baselines.
+When a CUDA workload records launches, each count matches one timed sample.
+The mean excludes compilation, verification and warmup calls. A call that
+issues no kernel fails verification. Archived measurements retain the
+statistics recorded at the time.
+
 ## Running locally
 
 ```bash

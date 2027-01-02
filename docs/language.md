@@ -47,7 +47,7 @@ for backend and autodiff boundaries).
 A tuple of types passed to `isinstance` can contain a union. For example,
 `isinstance(x, (str, int | float))` accepts a string, integer or float
 when the input type is known during specialization.
-[Type matching](https://github.com/iskandr/parakeet/blob/v2.7.0/parakeet/lib/builtins_lib.py#L806)
+[Type matching](https://github.com/iskandr/parakeet/blob/v2.8.0/parakeet/lib/builtins_lib.py#L806)
 checks nested alternatives from left to right.
 
 Parakeet separates **static type/layout structure** (which enters the
@@ -127,11 +127,11 @@ away during elaboration rather than allocating copies.
 A single repeat count applies to every element along the requested axis,
 even if the count comes from a runtime slice of length one. For example,
 `np.repeat(np.array([4, 7]), np.array([2]))` gives `[4, 4, 7, 7]`. A longer vector must match
-the axis length. [Repeat count handling](https://github.com/iskandr/parakeet/blob/v2.7.0/parakeet/lib/numpy_lib.py#L881).
+the axis length. [Repeat count handling](https://github.com/iskandr/parakeet/blob/v2.8.0/parakeet/lib/numpy_lib.py#L881).
 
 Repeated indices in a NumPy ufunc update can change the result after every
 store. Starting with integer `10`, multiplying by `1.5` then `0.5` at the
-same position stores `15` then `7`. The [typed update](https://github.com/iskandr/parakeet/blob/v2.7.0/parakeet/lib/numpy_lib.py#L1961)
+same position stores `15` then `7`. The [typed update](https://github.com/iskandr/parakeet/blob/v2.8.0/parakeet/lib/numpy_lib.py#L1961)
 preserves the fractional inputs until each multiplication finishes.
 
 ### Comprehension lowering

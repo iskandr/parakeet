@@ -27,11 +27,11 @@ def median_iqr(samples_ms: list[float]) -> tuple[float, float]:
   """Return ``(median_ms, iqr_ms)`` from a non-empty list of latency samples."""
   s = sorted(float(x) for x in samples_ms)
   med = float(statistics.median(s))
-  if len(s) >= 4:
-    q = statistics.quantiles(s, n=4)
+  if len(s) >= 2:
+    q = statistics.quantiles(s, n=4, method="inclusive")
     iqr = float(q[2] - q[0])
   else:
-    iqr = float(s[-1] - s[0]) if len(s) > 1 else 0.0
+    iqr = 0.0
   return med, iqr
 
 
@@ -120,6 +120,7 @@ def time_callable(
   check: Callable[[Any], None] | None = None,
   min_window_s: float = 0.0,
   max_repeats: int = 100,
+  cuda_device=None,
 ) -> dict[str, Any]:
   """Measure first-call (compile + run) time, verify accuracy, and record warmed replicates.
 
@@ -129,14 +130,32 @@ def time_callable(
   baselines do not stall the suite. When ``min_window_s > 0``, sub-millisecond
   workloads automatically collect additional samples up to ``max_repeats``.
   """
+
+  # Measure device launches outside the timed interval. Compilation, output
+  # validation and warmups can launch a different number of kernels.
+  def launch_delta(before):
+    count = cuda_device.launches - before
+    if count <= 0:
+      raise AssertionError("explicit CUDA call issued no kernel")
+    return count
+
+  launches = []
+  if cuda_device is not None:
+    before = cuda_device.launches
   out, first_call_s, compilation = time_first_call(fn, (lambda _: sync()) if sync is not None else None)
+  if cuda_device is not None:
+    launch_delta(before)
   if check is not None:
     check(out)
   if first_call_s <= 2.0:
     for _ in range(max(0, warmup - 1)):
+      if cuda_device is not None:
+        before = cuda_device.launches
       fn()
       if sync is not None:
         sync()
+      if cuda_device is not None:
+        launch_delta(before)
   samples_ms: list[float] = []
   elapsed_s = 0.0
   eff_window_s = float(min_window_s)
@@ -150,11 +169,15 @@ def time_callable(
   eff_repeats = max(1, int(repeats))
   limit = max(eff_repeats, max_repeats) if eff_window_s > 0.0 else eff_repeats
   while len(samples_ms) < eff_repeats or (eff_window_s > 0.0 and elapsed_s < eff_window_s and len(samples_ms) < limit):
+    if cuda_device is not None:
+      before = cuda_device.launches
     t1 = time.perf_counter()
     fn()
     if sync is not None:
       sync()
     dt = time.perf_counter() - t1
+    if cuda_device is not None:
+      launches.append(launch_delta(before))
     elapsed_s += dt
     samples_ms.append(round(dt * 1e3, 4))
     if len(samples_ms) == 1:
@@ -165,13 +188,16 @@ def time_callable(
         eff_repeats = min(eff_repeats, 2)
         eff_window_s = 0.0
   med, iqr = median_iqr(samples_ms)
-  return {
+  result = {
     "first_call_s": round(first_call_s, 4),
     "first_call_compilation": compilation,
     "median_ms": round(med, 4),
     "iqr_ms": round(iqr, 4),
     "samples_ms": samples_ms,
   }
+  if cuda_device is not None:
+    result.update(launches_per_sample=launches, launches_per_call=statistics.mean(launches))
+  return result
 
 
 def system_provenance(device: str = "cpu") -> dict[str, Any]:

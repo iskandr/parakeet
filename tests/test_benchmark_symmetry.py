@@ -89,6 +89,16 @@ def test_array_diverse_graph_baseline_coverage():
     assert token in gs_src, f"graph_sequence_gpu missing {token}"
 
 
+def _measured_bio(tier):
+  data = json.loads((ROOT / "docs" / "assets" / f"suite-{tier}.json").read_text(encoding="utf-8"))
+  return {
+    key.removesuffix("_gpu"): {
+      name for name, row in case["arms"].items() if row.get("samples_ms") and not row.get("error")
+    }
+    for key, case in data["stages"]["bio"]["workloads"].items()
+  }
+
+
 def test_bio_trees_isovar_baseline_coverage():
   """bio_head_to_head, bio_gpu_kernels, tree_models, and isovar_bench wire symmetric comparators."""
   from benchmarks import bio_gpu_kernels, bio_head_to_head, isovar_bench, tree_models
@@ -103,8 +113,7 @@ def test_bio_trees_isovar_baseline_coverage():
   ):
     assert callable(getattr(bio_gpu_kernels, fn_name)), f"missing {fn_name}"
 
-  cpu_bio = inspect.getsource(bio_head_to_head.run_all)
-  gpu_bio = inspect.getsource(bio_head_to_head.run_gpu)
+  cpu_bio, gpu_bio = _measured_bio("cpu32"), _measured_bio("a100")
   for shared_bio in (
     "_bio_torch_tanimoto",
     "_bio_jax_tanimoto",
@@ -118,25 +127,21 @@ def test_bio_trees_isovar_baseline_coverage():
     "_bio_jax_contact_mask",
   ):
     assert callable(getattr(bio_head_to_head, shared_bio)), f"bio_head_to_head missing {shared_bio}"
-    assert shared_bio in cpu_bio and shared_bio in gpu_bio, f"{shared_bio} not shared by CPU & GPU bio runners"
-  for token in (
-    "JAX (jit float32)",
-    "JAX (jit batched SVD)",
-    "JAX (jit scatter)",
-    "JAX (jit)",
-    "JAX (jit pairwise + nonzero)",
-    "PyTorch (torch.compile float32)",
-    "PyTorch (torch.compile)",
-    "PyTorch (cdist + nonzero)",
-  ):
-    assert token in cpu_bio, f"bio run_all missing {token}"
-    assert token in gpu_bio, f"bio run_gpu missing {token}"
+
+  for key, comparators in {
+    "tanimoto_256x8192": ("JAX (jit float32)", "PyTorch (torch.compile float32)"),
+    "kabsch_rmsd_2000x128": ("JAX (jit batched SVD)", "PyTorch (batched SVD)"),
+    "bam_pileup_2m": ("JAX (jit scatter)", "PyTorch (scatter_add)"),
+    "ramachandran_500x256": ("JAX (jit)", "PyTorch (torch.compile)"),
+    "contact_map_4096": ("JAX (jit pairwise + nonzero)", "PyTorch (cdist + nonzero)"),
+  }.items():
+    assert set(comparators) <= cpu_bio[key] & gpu_bio[key], key
 
   from benchmarks import gpu_showcase, run as bench_run
 
   assert callable(bench_run._torch_micro_fn) and callable(bench_run._jax_micro_fn)
   assert callable(gpu_showcase._torch_showcase_run) and callable(gpu_showcase._build_jax_showcase_fn)
-  assert "Numba (parallel)" in cpu_bio and "_nb_kabsch" in cpu_bio
+  assert "Numba (parallel)" in cpu_bio["kabsch_rmsd_2000x128"]
   for token in (
     "CuPy RawKernel (Myers 64-bit)",
     "CuPy RawKernel (Gotoh affine DP)",
@@ -144,7 +149,7 @@ def test_bio_trees_isovar_baseline_coverage():
     "CuPy RawKernel (unitig scoring)",
     "CuPy RawKernel (rolling EC + EM)",
   ):
-    assert token in gpu_bio, f"bio run_gpu missing {token}"
+    assert any(token in labels for labels in gpu_bio.values()), f"bio run_gpu missing {token}"
 
   tree_src = inspect.getsource(tree_models.run_benchmark)
   assert "CatBoost (CUDA, 1 tree)" in tree_src and "CatBoost (CPU, 1 tree)" in tree_src
@@ -256,7 +261,7 @@ def test_diverse_suite_shared_parakeet_variants():
 
 def test_cross_device_parakeet_variants_intuitive_and_symmetric():
   """CPU and GPU benchmarks run identical Parakeet variants with intuitive (non-jargon) labels."""
-  from benchmarks import bio_head_to_head, isovar_bench, scientific_suite, tree_models
+  from benchmarks import isovar_bench, scientific_suite, tree_models
 
   forbidden_labels = (
     "Parakeet (NumPy precomputed C)",
@@ -287,27 +292,24 @@ def test_cross_device_parakeet_variants_intuitive_and_symmetric():
       assert bad not in text, f"Found unintuitive/legacy arm label {bad!r} in {path.name}"
 
   # Bio CPU and GPU run identical algorithmic variants (including naive DP, full traceback, cell list, etc.)
-  cpu_bio = inspect.getsource(bio_head_to_head.run_all)
-  gpu_bio = inspect.getsource(bio_head_to_head.run_gpu)
-  for shared_label in (
-    "Parakeet (Myers 64-bit)",
-    "Parakeet (naive DP)",
-    "score-only",
-    "full traceback",
-    "Parakeet (tiled)",
-    "Parakeet (per-structure map)",
-    "Parakeet (parallel pileup)",
-    "Parakeet (per-chain loop)",
-    "Parakeet (array expressions)",
-    "Parakeet (cell list)",
-    "Parakeet (pair filter)",
-    "rolling hash",
-    "read comprehension",
-    "rolling EC + EM",
-    "k-mer + EM",
-  ):
-    assert shared_label in cpu_bio, f"bio run_all missing {shared_label!r}"
-    assert shared_label in gpu_bio, f"bio run_gpu missing {shared_label!r}"
+  cpu_bio, gpu_bio = _measured_bio("cpu32"), _measured_bio("a100")
+  assert cpu_bio.keys() == gpu_bio.keys()
+  required = {
+    "edit_distance_1000x256": ("Myers 64-bit", "naive DP"),
+    "gotoh_align_200x128": ("score-only", "full traceback"),
+    "tanimoto_256x8192": ("tiled", "NumPy bitwise_count"),
+    "kabsch_rmsd_2000x128": ("per-structure map", "comprehension"),
+    "bam_pileup_2m": ("parallel pileup", "NumPy np.add.at"),
+    "ramachandran_500x256": ("per-chain loop", "array expressions"),
+    "contact_map_4096": ("cell list", "pair filter"),
+    "fastq_kmers_10k": ("rolling hash", "read comprehension"),
+    "rnaseq_quant_100k": ("rolling EC + EM", "k-mer + EM"),
+    "patro_longread_rna": ("packed input to result", "list[str] to result"),
+  }
+  for task, expected in required.items():
+    cpu_impl = {label for label in cpu_bio[task] if label.startswith("Parakeet")}
+    gpu_impl = {label for label in gpu_bio[task] if label.startswith("Parakeet")}
+    assert {f"Parakeet ({name})" for name in expected} <= cpu_impl == gpu_impl, task
 
   # Isovar runs both staged and joint pipelines on CPU and GPU.
   iso_src = inspect.getsource(isovar_bench)

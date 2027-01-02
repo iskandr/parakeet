@@ -573,10 +573,12 @@ def test_gcp_release_bench_dry_run_and_stamp():
 
   shards_gpu = gcp_release_bench.partition_suites("all", 3, tier="gpu", release_extras=True)
   assert len(shards_gpu) == 3
-  assert sum(len(s) for s in shards_gpu) == len(gcp_release_bench._expand_requested("all"))
+  assert sum(len(s) for s in shards_gpu) == len(gcp_release_bench._expand_requested("all", tier="gpu"))
+  assert not any("cigar_walk" in s for s in shards_gpu)
   assert all("cuda_compilers" not in s for s in shards_gpu)
   shards_cpu = gcp_release_bench.partition_suites("all", 3, tier="cpu", release_extras=True)
   assert len(shards_cpu) == 3
+  assert sum("cigar_walk" in s for s in shards_cpu) == 1
   assert all("cuda_compilers" not in s for s in shards_cpu)
 
   b0 = gcp_release_bench.stamp_release_bundle(
@@ -715,3 +717,116 @@ def test_benchmark_fairness_and_jax_showcase_precision():
   assert "out_host = par.to_host(out)" in pandas_src
   showcase_src = Path("benchmarks/gpu_showcase.py").read_text(encoding="utf-8")
   assert "jax.lax.Precision.HIGHEST" in showcase_src
+
+
+def test_common_sampling_window_and_quartiles(monkeypatch):
+  from types import SimpleNamespace
+  from benchmarks import bio_head_to_head, diverse_suite, harness
+
+  monkeypatch.setenv("PARAKEET_BENCH_MIN_WINDOW_S", "0.0075")
+  for wrapper in (harness.time_callable, bio_head_to_head._bench, bio_head_to_head._bench_gpu, diverse_suite._time_fn):
+    for repeats, expected in ((1, [5, 1, 2]), (5, [5, 1, 2, 4, 3])):
+      clock = iter([0, 0.005, 0.01, 0.011, 0.020, 0.022, 0.030, 0.034, 0.040, 0.043])
+      monkeypatch.setattr(harness, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
+      monkeypatch.setattr(harness, "time_first_call", lambda fn, sync=None: ("first", 0, {}))
+      syncs = []
+      options = {"sync": lambda: syncs.append(1)} if wrapper == bio_head_to_head._bench_gpu else {}
+      result = wrapper(lambda: "later", repeats=repeats, **options)
+      assert result["samples_ms"] == expected
+      assert result["iqr_ms"] == 2
+      if options:
+        assert len(syncs) == 1 + len(expected)
+      if wrapper == diverse_suite._time_fn:
+        assert result["_out"] == "first"
+
+
+def test_alignment_benchmark_schema_and_parity(monkeypatch, tmp_path, capsys):
+  from benchmarks import cigar_walk
+  from tools.render_release_benchmarks import collect, DEVICES
+
+  monkeypatch.setenv("PARAKEET_BENCH_ONLY_PARAKEET", "1")
+  path = tmp_path / "cigar.json"
+  cigar_walk.main(
+    ["--scale", "suite", "--reads", "300", "--loci", "4", "--threads", "2", "--repeats", "1", "--json", str(path)]
+  )
+  stage = json.loads(path.read_text())
+  assert stage["scale"] == "suite" and cigar_walk.SCALES["suite"] == (100_000, 32)
+  assert set(stage["workloads"]) == {"projection", "tags"}
+  empty = {"array": {"rows": []}}
+  groups = collect([{"stages": empty}, {"stages": {**empty, "cigar_walk": stage}}])
+  for workload in groups["cigar_walk"].values():
+    assert not workload.arms[DEVICES[0]]
+    assert len(workload.arms[DEVICES[1]]) == 2
+    assert all(arm["samples_ms"] for arm in workload.arms[DEVICES[1]].values())
+
+
+def test_poisson_sweep_and_residual_sensitivity():
+  import numpy as np
+  import parakeet as par
+  from benchmarks import wavefront_stencils as w
+
+  rng = np.random.default_rng(323)
+  with par.options(backend="multicore", num_threads=2):
+    for shape in ((1, 1, 1), (3, 5, 2), (4, 5, 7)):
+      x = rng.standard_normal(shape).astype("f")
+      dx = rng.standard_normal(shape).astype("f")
+      for fn in (w.sweep, w.sweep_loop):
+        np.testing.assert_allclose(fn(x), w.reference(x), atol=1e-6)
+      for fn in (w.sweep_jvp, w.sweep_loop_jvp):
+        np.testing.assert_allclose(fn(x, dx), (w.reference(x), w.reference(dx)), atol=1e-6)
+
+
+def test_document_frequency_counts_distinct_documents_and_absent_terms():
+  import numpy as np
+  from benchmarks.local_containers import grouped_queries, vectorized
+
+  args = (np.array([1, 1, 2, 1]), np.array([3, 3, 7, 6]), np.array([0, 1, 2, 1]))
+  expected = [0, 2, 1, 2]
+  np.testing.assert_array_equal(grouped_queries(*args), expected)
+  np.testing.assert_array_equal(vectorized(np, *args, 8, 3), expected)
+
+
+@pytest.mark.parametrize(
+  "duration, repeats, expected",
+  [(0.004, 1, [3, 4, 5]), (3.0, 5, [2, 3]), (12.0, 5, [2])],
+)
+def test_launch_counts_match_actual_samples(monkeypatch, duration, repeats, expected):
+  from types import SimpleNamespace
+
+  from benchmarks import harness
+
+  device = SimpleNamespace(launches=0)
+  calls = []
+  monkeypatch.setattr(harness, "time", SimpleNamespace(perf_counter=lambda: len(calls) * duration))
+
+  def run():
+    calls.append(1)
+    device.launches += len(calls)
+    return len(calls)
+
+  def check(first):
+    assert first == 1
+    device.launches += 100  # validation work is excluded
+
+  result = harness.time_callable(run, repeats=repeats, min_window_s=0.011, cuda_device=device, check=check)
+  assert result["launches_per_sample"] == expected
+  assert len(result["samples_ms"]) == len(expected)
+  assert result["launches_per_call"] == sum(expected) / len(expected)
+
+
+@pytest.mark.parametrize("missing", [1, 2, 3])
+def test_cuda_sampling_does_not_hide_fallback(missing):
+  from types import SimpleNamespace
+
+  from benchmarks import harness
+
+  device = SimpleNamespace(launches=0)
+  calls = []
+
+  def run():
+    calls.append(1)
+    if len(calls) != missing:
+      device.launches += 10
+
+  with pytest.raises(AssertionError, match="issued no kernel"):
+    harness.time_callable(run, repeats=2, cuda_device=device)

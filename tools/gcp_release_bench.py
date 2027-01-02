@@ -119,6 +119,7 @@ SUITE_WEIGHTS: dict[str, dict[str, float]] = {
     "diverse": 3.0,
     "nanogpt": 3.0,
     "bio": 2.5,
+    "cigar_walk": 1.0,
     "scientific": 2.0,
     "pandas": 1.5,
     "trees": 1.0,
@@ -226,7 +227,7 @@ def partition_suites(benchmarks: str, shards: int, *, tier: str, release_extras:
   Shard 0 is pre-weighted with ``release_extras`` when enabled so wall-clock
   runtime stays balanced across workers.
   """
-  selected = _expand_requested(benchmarks)
+  selected = _expand_requested(benchmarks, tier=tier)
   if tier == "cpu":
     selected = [s for s in selected if s != "cuda_compilers"]
   if shards <= 1 or len(selected) <= 1:

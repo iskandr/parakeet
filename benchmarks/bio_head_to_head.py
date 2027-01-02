@@ -19,13 +19,12 @@ import json
 import os
 import pathlib
 import platform
-import time
 
 import numpy as np
 
 import parakeet as par
 from benchmarks import bio_inputs as inputs
-from benchmarks.harness import parakeet_only_mode, time_first_call
+from benchmarks.harness import parakeet_only_mode, time_callable
 from examples.bio_algorithms import (
   batched_kabsch_rmsd,
   batched_kabsch_rmsd_comp,
@@ -357,33 +356,7 @@ def _bio_jax_contact_mask(jnp_mod, pts, cutoff):
 
 
 def _bench(fn, repeats: int = 5, warmup: int = 2, *, check=None) -> dict:
-  first_out, first_call_s, compilation = time_first_call(fn)
-  if check is not None:
-    check(first_out)
-  if first_call_s <= 2.0:
-    for _ in range(max(0, warmup - 1)):
-      fn()
-  eff_repeats = max(1, int(repeats))
-  samples = []
-  while len(samples) < eff_repeats:
-    t0 = time.perf_counter()
-    fn()
-    dt = time.perf_counter() - t0
-    samples.append(dt * 1e3)
-    if len(samples) == 1:
-      if dt > 10.0:
-        eff_repeats = 1
-      elif dt > 2.0:
-        eff_repeats = min(eff_repeats, 2)
-  arr = np.asarray(samples, dtype=np.float64)
-  q25, med, q75 = np.percentile(arr, [25, 50, 75])
-  return {
-    "first_call_compilation": compilation,
-    "first_call_s": round(float(first_call_s), 4),
-    "median_ms": round(float(med), 4),
-    "iqr_ms": round(float(q75 - q25), 4),
-    "samples_ms": [round(float(x), 4) for x in samples],
-  }
+  return time_callable(fn, repeats=repeats, warmup=warmup, check=check)
 
 
 def longread_dataset(fasta_path):
@@ -1811,38 +1784,8 @@ def write_svg(report: dict, svg_path: pathlib.Path) -> None:
   svg_path.write_text("\n".join(lines) + "\n")
 
 
-def _bench_gpu(fn, repeats: int = 5, warmup: int = 2, *, sync, check=None) -> dict:
-  """Measure GPU first-call (compile + run) time, verify accuracy, and record warmed replicates."""
-  out, first_s, compilation = time_first_call(fn, lambda _: sync())
-  if check is not None:
-    check(out)
-  if first_s <= 2.0:
-    for _ in range(max(0, warmup - 1)):
-      fn()
-      sync()
-  eff_repeats = max(1, int(repeats))
-  samples = []
-  while len(samples) < eff_repeats:
-    t1 = time.perf_counter()
-    fn()
-    sync()
-    dt = time.perf_counter() - t1
-    samples.append(dt * 1e3)
-    if len(samples) == 1:
-      if dt > 10.0:
-        eff_repeats = 1
-      elif dt > 2.0:
-        eff_repeats = min(eff_repeats, 2)
-  samples.sort()
-  med = float(np.median(samples))
-  q25, q75 = float(np.percentile(samples, 25)), float(np.percentile(samples, 75))
-  return {
-    "first_call_compilation": compilation,
-    "first_call_s": round(first_s, 4),
-    "median_ms": round(med, 4),
-    "iqr_ms": round(q75 - q25, 4),
-    "samples_ms": [round(x, 4) for x in samples],
-  }
+def _bench_gpu(fn, repeats: int = 5, warmup: int = 2, *, sync, check=None, cuda_device=None) -> dict:
+  return time_callable(fn, repeats=repeats, warmup=warmup, check=check, sync=sync, cuda_device=cuda_device)
 
 
 def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dict:
@@ -1864,21 +1807,9 @@ def run_gpu(repeats: int = 5, fasta_path=None, *, scale: str = "default") -> dic
         from parakeet.backends.cuda import CudaDevice
 
         device = CudaDevice.get()
-        launches = []
-
-        def measured():
-          before = device.launches
-          result = fn()
-          delta = device.launches - before
-          if delta <= 0:
-            raise RuntimeError("the explicit CUDA arm issued no CUDA kernel")
-          launches.append(delta)
-          return result
-
-        arms[name] = _bench_gpu(measured, repeats, sync=sync, check=check)
-        arms[name]["launches_per_sample"] = launches[-repeats:]
       else:
-        arms[name] = _bench_gpu(fn, repeats, sync=sync, check=check)
+        device = None
+      arms[name] = _bench_gpu(fn, repeats, sync=sync, check=check, cuda_device=device)
     except Exception as exc:  # noqa: BLE001
       arms[name] = {"error": f"{type(exc).__name__}: {exc}"}
       print(f"  [skip {name}: {type(exc).__name__}: {exc}]", flush=True)

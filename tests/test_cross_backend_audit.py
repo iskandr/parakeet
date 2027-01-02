@@ -150,3 +150,26 @@ def test_cross_backend_audit_ignores_single_tier_stages_and_diagnostic_arms():
   }
   audit2 = cross_backend_audit({"A100": gpu, "32-core CPU": cpu})
   assert any(g["workload"] == "only_cpu" and g["failed_or_missing_on"] == "A100" for g in audit2["cross_backend_gaps"])
+
+
+def test_single_tier_audit_requires_measurements_and_valid_comparator_samples():
+  good = {"samples_ms": [0.1], "median_ms": 0.1}
+  for arms, reason in [
+    ({}, "missing timed"),
+    ({"Numba": good}, "missing timed"),
+    ({"Parakeet": good, "Numba": {"samples_ms": []}}, "samples_ms"),
+    ({"Parakeet": good, "Numba": {"samples_ms": [float("inf")]}}, "samples_ms"),
+  ]:
+    stages = {"cigar_walk": {"workloads": {"projection": {"arms": arms}}}}
+    (failure,) = cross_backend_audit({"cpu": {"stages": stages}})["arm_failures"]
+    assert failure["path"][:2] == ["cigar_walk", "projection"]
+    assert failure["device"] == "cpu" and reason in failure["error"]
+
+
+def test_strict_audit_rejects_failed_or_empty_stages():
+  for bundle in (
+    {"stages": {}},
+    {"stages": {"trees": {"datasets": {}}}},
+    {"stages": {"guide": {}}, "failures": {"bio": "worker failed"}},
+  ):
+    assert cross_backend_audit({"cpu": bundle})["arm_failures"]

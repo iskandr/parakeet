@@ -60,35 +60,39 @@ def cases(scale: str = "default"):
   cfg = make_scale_config(scale, SCALE_CONFIGS)
   rng = np.random.default_rng(173)
   cw = cfg["chain_w"]
-  matrices = tuple(rng.normal(0, 1 / np.sqrt(cw), size=(cw, cw)).astype("f") for _ in range(4))
+  # Propagate a terminal reward through four consecutive Markov transitions.
+  matrices = tuple(rng.random((cw, cw), dtype=np.float32) for _ in range(4))
+  for matrix in matrices:
+    matrix /= matrix.sum(axis=1, keepdims=True)
   v = rng.standard_normal(cw).astype("f")
   expected = v.astype("d")
   for a in reversed(matrices):
     expected = a.astype("d") @ expected
-  yield chain, f"Four matrix factors and one vector (width {cw:,})", (*matrices, v), expected
+  yield chain, f"Four-step expected reward ({cw:,} states)", (*matrices, v), expected
   dims = cfg["path_d0"], cfg["path_d1"], cfg["path_d2"]
-  a, b, z = (rng.random(s) < 0.005 for s in (dims[:2], dims[1:], dims[2]))
+  a, b = (rng.random(s) < 0.005 for s in (dims[:2], dims[1:]))
+  z = rng.random(dims[2]) < 0.04
   yield (
     reachable,
-    f"Boolean reachability ({dims[0]:,} × {dims[1]:,} × {dims[2]:,})",
+    f"Two-hop paths to active destinations ({dims[0]:,} × {dims[1]:,} × {dims[2]:,})",
     (a, b, z),
     np.any(a & np.any(b & z, axis=1), axis=1),
   )
-  a, b, z = (rng.integers(-1024, 1024, size=s, dtype="i") for s in (dims[:2], dims[1:], dims[2]))
+  a, b, z = (rng.integers(1, 1025, size=s, dtype="i") for s in (dims[:2], dims[1:], dims[2]))
   yield (
     bottleneck,
-    f"Minimum bottleneck cost ({dims[0]:,} × {dims[1]:,} × {dims[2]:,})",
+    f"Routes with the lowest peak delay ({dims[0]:,} × {dims[1]:,} × {dims[2]:,})",
     (a, b, z),
     np.minimum.reduce(np.maximum(a, np.minimum.reduce(np.maximum(b, z), axis=1)), axis=1),
   )
   p_in = cfg["proj_in"]
   p_rows = cfg["proj_rows"]
-  widths = (p_in, (p_in * 3) // 4 + 1, p_in // 2)
+  widths = (p_in, p_in // 2, p_in // 2)
   weights = tuple(rng.normal(0, 1 / np.sqrt(p_in), size=(p_in, n)).astype("f") for n in widths)
   x = rng.normal(size=(p_rows, p_in)).astype("f")
   yield (
     projections,
-    f"Shared input projections ({p_rows:,} rows, widths {widths[0]} / {widths[1]} / {widths[2]})",
+    f"Grouped-query Q/K/V ({p_rows:,} tokens, widths {widths[0]}/{widths[1]}/{widths[2]})",
     (x, *weights),
     tuple(x @ w for w in weights),
   )
@@ -134,7 +138,6 @@ def measure_projected_moments(device, threads, repeats, *, scale: str = "default
   inputs = tuple(par.to_device(x, backend="cuda") for x in host) if cuda else host
   arms = {}
   for mode in ("ptx", "nvrtc") if cuda else ("cpu",):
-    launches = []
     with par.options(
       backend="cuda" if cuda else "multicore",
       num_threads=threads,
@@ -142,19 +145,11 @@ def measure_projected_moments(device, threads, repeats, *, scale: str = "default
       device_fallback="error",
       cuda_compiler=mode if cuda else "nvrtc",
     ):
-
-      def compute():
-        before = gpu.launches if cuda else 0
-        out = projected_moments(*inputs)
-        if cuda:
-          launches.append(gpu.launches - before)
-          if launches[-1] <= 0:
-            raise AssertionError("projected moment kernel did not launch on CUDA")
-        return out
-
       if cuda:
         previous = gpu.driver.ptx_compiled_count, gpu.driver.nvrtc_compiled_count
-      stats = time_callable(compute, repeats=repeats, sync=sync, check=check)
+      stats = time_callable(
+        lambda: projected_moments(*inputs), repeats=repeats, sync=sync, check=check, cuda_device=gpu if cuda else None
+      )
       if mode == "ptx":
         spec = projected_moments.specialize(*inputs)
         assert any(k.loop.column_reduce for k in spec.module.kernels)
@@ -167,8 +162,6 @@ def measure_projected_moments(device, threads, repeats, *, scale: str = "default
         if native <= 0 or gpu.driver.ptx_compiled_count != previous[0]:
           raise AssertionError("expected fresh NVRTC compilation for the projected reduction")
         stats["nvrtc_kernels"] = native
-      if cuda:
-        stats["launches_per_sample"] = launches[-repeats:]
       label = "Parakeet" if mode in ("ptx", "cpu") else "Parakeet (" + mode.upper() + ")"
       arms[label] = stats
   target = jax.devices("gpu" if cuda else "cpu")[0]
@@ -218,7 +211,7 @@ def measure_projected_moments(device, threads, repeats, *, scale: str = "default
       arms["Numba (parallel)"] = time_callable(lambda: _nb_pm(*host), repeats=repeats, check=check)
     except ImportError:
       pass
-  return {"label": f"Two projected moments ({shape[0]} × {shape[1]} × {shape[2]})", "arms": arms}
+  return {"label": f"Least-squares cross-products per feature ({shape[0]} × {shape[1]} × {shape[2]})", "arms": arms}
 
 
 def run(device, threads, repeats, *, scale: str = "default"):
@@ -281,13 +274,13 @@ def run(device, threads, repeats, *, scale: str = "default"):
           if planned
           else ("index network planning", "contraction reassociation", "shared-factor tiling"),
         ):
-          before = CudaDevice.get().launches if cuda else 0
-          result = time_callable(lambda f=fn, inp=inputs: f(*inp), repeats=repeats, sync=sync, check=check)
-          if cuda:
-            count = CudaDevice.get().launches - before
-            if count == 0:
-              raise AssertionError("expected a CUDA kernel launch")
-            result["launches_per_call"] = count / (repeats + 2)
+          result = time_callable(
+            lambda f=fn, inp=inputs: f(*inp),
+            repeats=repeats,
+            sync=sync,
+            check=check,
+            cuda_device=CudaDevice.get() if cuda else None,
+          )
           arms[label] = result
       except Exception as exc:
         arms[label] = {"error": f"{type(exc).__name__}: {exc}"}

@@ -390,15 +390,6 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
       reference = (ref_fn or fn)()
       if check is not None:
         check(reference)
-    launches = []
-
-    def run():
-      before = gpu.launches
-      out = fn()
-      launches.append(gpu.launches - before)
-      if launches[-1] == 0:
-        raise RuntimeError("explicit CUDA variant issued no CUDA kernel")
-      return out
 
     def verify(out):
       out_host = par.to_host(out)
@@ -413,9 +404,7 @@ def run_all(threads: int | None = None, repeats: int = 11, *, device="cpu", scal
         check(out_host)
 
     try:
-      stats = time_callable(run, repeats=repeats, sync=cp.cuda.Stream.null.synchronize, check=verify)
-      stats["launches_per_sample"] = launches[-repeats:]
-      return stats
+      return time_callable(fn, repeats=repeats, sync=cp.cuda.Stream.null.synchronize, check=verify, cuda_device=gpu)
     except Exception as exc:
       import traceback
 
