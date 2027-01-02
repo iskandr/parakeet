@@ -1208,10 +1208,10 @@ def try_call_modular(
     if not has_arr and not buf_results_list:
       raise _ModularBailout("pure_scalar")
 
-    # A conditional consumer can leave a deferred gather only partly
-    # evaluated. Keep the branch in its caller so bounds checks and the
-    # consuming loop can fuse before repeated blocks are outlined.
-    if any(isinstance(st, ir.If) for st in sub_block) and any(
+    # Keep alternative consumers in the caller while gather checks
+    # depend on its iteration domain. Both branches can then fuse before
+    # outlining. A one-sided validation guard has no alternative consumer.
+    if any(isinstance(st, ir.If) and st.then and st.orelse for st in sub_block) and any(
       (not check.satisfied or check.guard_dims) and id(el.block) not in check.satisfied_blocks
       for check in caller_checks
     ):
