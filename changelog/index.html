@@ -25,7 +25,7 @@
     
     
       
-        <title>Changelog - Parakeet v2.6.0</title>
+        <title>Changelog - Parakeet v2.7.0</title>
       
     
     
@@ -96,7 +96,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v2.6.0" class="md-header__button md-logo" aria-label="Parakeet v2.6.0" data-md-component="logo">
+    <a href=".." title="Parakeet v2.7.0" class="md-header__button md-logo" aria-label="Parakeet v2.7.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -110,7 +110,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v2.6.0
+            Parakeet v2.7.0
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -404,13 +404,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v2.6.0" class="md-nav__button md-logo" aria-label="Parakeet v2.6.0" data-md-component="logo">
+    <a href=".." title="Parakeet v2.7.0" class="md-nav__button md-logo" aria-label="Parakeet v2.7.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v2.6.0
+    Parakeet v2.7.0
   </label>
   
     <div class="md-nav__source">
@@ -1714,6 +1714,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#270" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.7.0
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#260" class="md-nav__link">
@@ -4152,6 +4163,17 @@
       Table of contents
     </label>
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
+      
+        <li class="md-nav__item">
+  <a href="#270" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        2.7.0
+      
+    </span>
+  </a>
+  
+</li>
       
         <li class="md-nav__item">
   <a href="#260" class="md-nav__link">
@@ -6618,6 +6640,57 @@
 
 
 <h1 id="changelog">Changelog<a class="headerlink" href="#changelog" title="Permanent link">&para;</a></h1>
+<h2 id="270">2.7.0<a class="headerlink" href="#270" title="Permanent link">&para;</a></h2>
+<ul>
+<li>Accumulate derivatives from every use of a repeated reduction result. Preserve fractional updates until each indexed store and respect runtime repeat counts and slice steps (<a href="https://github.com/iskandr/parakeet/pull/940">#921–924</a>).</li>
+<li>Preserve block scope and conditional assignments in direct PTX. Keep explicit reads and local index dependencies intact during scatter fusion. Protect live values and strided views during buffer export (<a href="https://github.com/iskandr/parakeet/issues/927">#927</a>, <a href="https://github.com/iskandr/parakeet/pull/940">#931–933</a>).</li>
+<li>Preserve nested results under memory limits. Intersect rectangular causal attention with the supplied mask and return zero for fully masked rows. Apply normalization vectors along the selected axis (<a href="https://github.com/iskandr/parakeet/pull/940">#934–936</a>).</li>
+<li>Recheck cache entries before eviction, bound lock-file growth and reuse identity probes within each search (<a href="https://github.com/iskandr/parakeet/pull/940">#937–939</a>).</li>
+<li>Reuse the loaded LLVM OpenMP runtime on macOS to prevent a process abort when Torch and Parakeet share a Python process.</li>
+<li>Keep conditional consumers with pending bounds checks available for fusion. Borrow read-only inputs in custom derivatives after checking for later writes. The causal attention examples now handle rectangular inputs, empty keys and extreme scores.</li>
+<li>Avoid a redundant copy before sorting and looking up rows when the sort uses private buffers and the lookup only reads its inputs.</li>
+</ul>
+<p>The <a href="https://rubinsteyn.com/parakeet/benchmark-results/">release measurements</a> compare <code>03d70bda</code> with v2.6.0. The table sums warm medians for 213 matched CPU32 implementations and 202 A100 implementations. Compile and first-call totals cover the 213 CPU32 and 190 A100 implementations that report both. First calls include compilation.</p>
+<table>
+<thead>
+<tr>
+<th>Hardware and mode</th>
+<th style="text-align: right;">Compile time</th>
+<th style="text-align: right;">First calls</th>
+<th style="text-align: right;">Warm medians</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>CPU32 default</td>
+<td style="text-align: right;">86.289 s (+0.673 s, +0.79%)</td>
+<td style="text-align: right;">97.929 s (+0.890 s, +0.92%)</td>
+<td style="text-align: right;">4,000.17 ms (-5.12 ms, -0.13%)</td>
+</tr>
+<tr>
+<td>CPU32 BLAS disabled</td>
+<td style="text-align: right;">84.650 s (+3.252 s, +3.99%)</td>
+<td style="text-align: right;">106.528 s (+4.086 s, +3.99%)</td>
+<td style="text-align: right;">14,196.86 ms (+77.32 ms, +0.55%)</td>
+</tr>
+<tr>
+<td>A100 default</td>
+<td style="text-align: right;">182.435 s (+2.413 s, +1.34%)</td>
+<td style="text-align: right;">206.588 s (+2.571 s, +1.26%)</td>
+<td style="text-align: right;">3,814.66 ms (-16.58 ms, -0.43%)</td>
+</tr>
+<tr>
+<td>A100 BLAS disabled</td>
+<td style="text-align: right;">152.019 s (+13.071 s, +9.41%)</td>
+<td style="text-align: right;">173.779 s (+12.785 s, +7.94%)</td>
+<td style="text-align: right;">3,846.49 ms (-30.87 ms, -0.80%)</td>
+</tr>
+</tbody>
+</table>
+<p>The CPU32 attention helper saved 5.95 ms per call by the main default measurement. The extra 6 ms on the first call pays back in two warm calls. The small module-based training step compiled 132 ms slower (+6.4%) and ran 4.56 ms faster (−33.1%), recovering its 143 ms first-call increase in 32 calls. With BLAS disabled, its extra 291 ms of compilation (+13.5%) had no observed payback. The module now handles fully masked rows and checks normalization dimensions.</p>
+<p>We repeated all 213 CPU implementations on the same workers, then swapped version order and requested a 400 ms sampling window. In that last run, the default join took 2.51 vs 2.48 ms (IQR 0.35 ms for each). Native nanoGPT took 9.46 vs 9.75 ms. Default parallel split search was slower at 2.80 vs 2.25 ms, as was BLAS-disabled Viterbi at 2.29 vs 1.90 ms. These differences persisted across three runs. Local generated sources for those two kernels matched byte for byte. The archive includes the individual timings and source comparisons.</p>
+<p>No default A100 warm slowdown above 5% repeated on the paired run. With BLAS disabled, both bilateral filters and the nested wavefront derivative stayed slower across two comparisons. The paired pixel loop took 5.18 vs 4.41 ms (IQR 0.02 vs 0.04 ms). The derivative took 7.57 vs 6.58 ms (IQR 0.06 vs 0.04 ms). The small TF32 training module added 656 ms of compilation (+11.8%) and 664 ms on the first call by default, with no observed payback. The large module recovered 36 ms in 24 calls in the main run, but the paired run showed no payback. With BLAS disabled, paired compilation costs rose 0.90 s and 1.61 s (+23% and +35%) for the two modules, with no observed payback. These are costs to consider when using the corrected attention and normalization paths.</p>
+<p>The <a href="https://github.com/iskandr/parakeet/releases/download/v2.7.0/parakeet-v2.7.0-benchmarks.tar.gz">benchmark archive</a> includes per-implementation changes, sample spreads and warm calls needed to recover extra first-call latency. A new shape or specialization can incur that cost again.</p>
 <h2 id="260">2.6.0<a class="headerlink" href="#260" title="Permanent link">&para;</a></h2>
 <ul>
 <li>Preserve live array values when writing a computed result directly into an existing buffer. Keep per-update destination indices and scheduling hints when cloning indexed accumulations. Nested verification now checks the enclosing parallel context (<a href="https://github.com/iskandr/parakeet/issues/915">#915</a>, <a href="https://github.com/iskandr/parakeet/issues/907">#907</a>, <a href="https://github.com/iskandr/parakeet/issues/908">#908</a>).</li>
