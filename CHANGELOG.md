@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.7.0
+
+- Accumulate derivatives from every use of a repeated reduction result. Preserve fractional updates until each indexed store and respect runtime repeat counts and slice steps ([#921–924](https://github.com/iskandr/parakeet/pull/940)).
+- Preserve block scope and conditional assignments in direct PTX. Keep explicit reads and local index dependencies intact during scatter fusion. Protect live values and strided views during buffer export ([#927](https://github.com/iskandr/parakeet/issues/927), [#931–933](https://github.com/iskandr/parakeet/pull/940)).
+- Preserve nested results under memory limits. Intersect rectangular causal attention with the supplied mask and return zero for fully masked rows. Apply normalization vectors along the selected axis ([#934–936](https://github.com/iskandr/parakeet/pull/940)).
+- Recheck cache entries before eviction, bound lock-file growth and reuse identity probes within each search ([#937–939](https://github.com/iskandr/parakeet/pull/940)).
+- Reuse the loaded LLVM OpenMP runtime on macOS to prevent a process abort when Torch and Parakeet share a Python process.
+- Keep conditional consumers with pending bounds checks available for fusion. Borrow read-only inputs in custom derivatives after checking for later writes. The causal attention examples now handle rectangular inputs, empty keys and extreme scores.
+- Avoid a redundant copy before sorting and looking up rows when the sort uses private buffers and the lookup only reads its inputs.
+
+The [release measurements](https://rubinsteyn.com/parakeet/benchmark-results/) compare `03d70bda` with v2.6.0. The table sums warm medians for 213 matched CPU32 implementations and 202 A100 implementations. Compile and first-call totals cover the 213 CPU32 and 190 A100 implementations that report both. First calls include compilation.
+
+| Hardware and mode | Compile time | First calls | Warm medians |
+|---|---:|---:|---:|
+| CPU32 default | 86.289 s (+0.673 s, +0.79%) | 97.929 s (+0.890 s, +0.92%) | 4,000.17 ms (-5.12 ms, -0.13%) |
+| CPU32 BLAS disabled | 84.650 s (+3.252 s, +3.99%) | 106.528 s (+4.086 s, +3.99%) | 14,196.86 ms (+77.32 ms, +0.55%) |
+| A100 default | 182.435 s (+2.413 s, +1.34%) | 206.588 s (+2.571 s, +1.26%) | 3,814.66 ms (-16.58 ms, -0.43%) |
+| A100 BLAS disabled | 152.019 s (+13.071 s, +9.41%) | 173.779 s (+12.785 s, +7.94%) | 3,846.49 ms (-30.87 ms, -0.80%) |
+
+The CPU32 attention helper saved 5.95 ms per call by the main default measurement. The extra 6 ms on the first call pays back in two warm calls. The small module-based training step compiled 132 ms slower (+6.4%) and ran 4.56 ms faster (−33.1%), recovering its 143 ms first-call increase in 32 calls. With BLAS disabled, its extra 291 ms of compilation (+13.5%) had no observed payback. The module now handles fully masked rows and checks normalization dimensions.
+
+We repeated all 213 CPU implementations on the same workers, then swapped version order and requested a 400 ms sampling window. In that last run, the default join took 2.51 vs 2.48 ms (IQR 0.35 ms for each). Native nanoGPT took 9.46 vs 9.75 ms. Default parallel split search was slower at 2.80 vs 2.25 ms, as was BLAS-disabled Viterbi at 2.29 vs 1.90 ms. These differences persisted across three runs. Local generated sources for those two kernels matched byte for byte. The archive includes the individual timings and source comparisons.
+
+No default A100 warm slowdown above 5% repeated on the paired run. With BLAS disabled, both bilateral filters and the nested wavefront derivative stayed slower across two comparisons. The paired pixel loop took 5.18 vs 4.41 ms (IQR 0.02 vs 0.04 ms). The derivative took 7.57 vs 6.58 ms (IQR 0.06 vs 0.04 ms). The small TF32 training module added 656 ms of compilation (+11.8%) and 664 ms on the first call by default, with no observed payback. The large module recovered 36 ms in 24 calls in the main run, but the paired run showed no payback. With BLAS disabled, paired compilation costs rose 0.90 s and 1.61 s (+23% and +35%) for the two modules, with no observed payback. These are costs to consider when using the corrected attention and normalization paths.
+
+The [benchmark archive](https://github.com/iskandr/parakeet/releases/download/v2.7.0/parakeet-v2.7.0-benchmarks.tar.gz) includes per-implementation changes, sample spreads and warm calls needed to recover extra first-call latency. A new shape or specialization can incur that cost again.
+
 ## 2.6.0
 
 - Preserve live array values when writing a computed result directly into an existing buffer. Keep per-update destination indices and scheduling hints when cloning indexed accumulations. Nested verification now checks the enclosing parallel context ([#915](https://github.com/iskandr/parakeet/issues/915), [#907](https://github.com/iskandr/parakeet/issues/907), [#908](https://github.com/iskandr/parakeet/issues/908)).

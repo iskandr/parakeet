@@ -443,7 +443,12 @@ def build_remote_script(
     """
 uv pip install --python "$PY" pytest ml_dtypes
 T0=$(date +%s.%N)
-"$PY" -m pytest tests/test_cuda_hardware_agnostic.py -q --tb=short
+unset PARAKEET_CUDA_SIMULATE
+"$PY" -c 'import cupy as cp, parakeet as par; assert cp.cuda.runtime.getDeviceCount() > 0 and par.available_backends().get("cuda") == "ok"'
+"$PY" -m pytest -q -rs --tb=short tests/test_cuda_hardware_agnostic.py \
+  tests/test_kernel_semantics_invariants.py::test_lexical_bindings_ptx_match_host_cpp \
+  tests/test_packed_and_nd_ufunc_at.py::test_ufunc_at_converts_after_each_update \
+  tests/test_packed_and_nd_ufunc_at.py::test_packed_runtime_steps
 T1=$(date +%s.%N)
 "$PY" -c "import json, pathlib; p = pathlib.Path('$WORK/timings.json'); d = json.loads(p.read_text()) if p.exists() else {}; d['verify_pytest'] = round(float('$T1') - float('$T0'), 3); p.write_text(json.dumps(d, indent=2))"
 """
@@ -472,27 +477,26 @@ T1=$(date +%s.%N)
   run_blocks: list[str] = []
   for mode_name, blas_val in modes:
     mode_dir = f'"$WORK/out_{mode_name}"'
-    parakeet_only_env = "PARAKEET_BENCH_ONLY_PARAKEET=1 " if (blas_mode == "both" and mode_name == "compiled") else ""
-    guide_baselines = "" if (blas_mode == "both" and mode_name == "compiled") else '", "--baselines'
-    showcase_baselines = "" if (blas_mode == "both" and mode_name == "compiled") else "--baselines "
+    # Both modes are publication inputs. Each must pass the same external
+    # comparator checks in an independent process with a clean cache.
     extras_block = ""
     if release_extras:
       if tier == "gpu":
         extras_block = f"""
-  {parakeet_only_env}PARAKEET_BLAS={blas_val} PARAKEET_CACHE_DIR={mode_dir}/_cache_pairwise "$PY" -m benchmarks.gpu_pairwise_fold --output {mode_dir}/pairwise_cuda.json
-  {parakeet_only_env}PARAKEET_BLAS={blas_val} PARAKEET_CACHE_DIR={mode_dir}/_cache_showcase "$PY" -m benchmarks.gpu_showcase {showcase_baselines}--json {mode_dir}/showcase_cuda.json
+  PARAKEET_BLAS={blas_val} PARAKEET_CACHE_DIR={mode_dir}/_cache_pairwise "$PY" -m benchmarks.gpu_pairwise_fold --output {mode_dir}/pairwise_cuda.json
+  PARAKEET_BLAS={blas_val} PARAKEET_CACHE_DIR={mode_dir}/_cache_showcase "$PY" -m benchmarks.gpu_showcase --baselines --json {mode_dir}/showcase_cuda.json
 """
       else:
         extras_block = f"""
-  {parakeet_only_env}PARAKEET_BLAS={blas_val} PARAKEET_NUM_THREADS={threads} OMP_NUM_THREADS={threads} PARAKEET_CACHE_DIR={mode_dir}/_cache_shape_reuse \\
+  PARAKEET_BLAS={blas_val} PARAKEET_NUM_THREADS={threads} OMP_NUM_THREADS={threads} PARAKEET_CACHE_DIR={mode_dir}/_cache_shape_reuse \\
     "$PY" -m benchmarks.release_comparison cpu {mode_dir}/shape_reuse_cpu.json --scale release --threads {threads} --all-tasks
-  {parakeet_only_env}PARAKEET_BLAS={blas_val} PARAKEET_NUM_THREADS={threads} OMP_NUM_THREADS={threads} PARAKEET_CACHE_DIR={mode_dir}/_cache_guide \\
+  PARAKEET_BLAS={blas_val} PARAKEET_NUM_THREADS={threads} OMP_NUM_THREADS={threads} PARAKEET_CACHE_DIR={mode_dir}/_cache_guide \\
     "$PY" -c '
 import json, pathlib, sys, time, numpy as np, parakeet as par
 from benchmarks import gpu_showcase, run as bench_run
 from benchmarks.suite import matmult
-micro = bench_run.main(["--repeat", "5{guide_baselines}"])
-show = gpu_showcase.main(["--repeat", "2{guide_baselines}"])
+micro = bench_run.main(["--repeat", "5", "--baselines"])
+show = gpu_showcase.main(["--repeat", "2", "--baselines"])
 rng = np.random.default_rng(0)
 a = rng.standard_normal((1024, 1024))
 b = rng.standard_normal((1024, 1024))
@@ -515,7 +519,7 @@ pathlib.Path(sys.argv[1]).write_text(json.dumps({{"microbenchmarks": micro, "til
       f"""
 mkdir -p {mode_dir}
 T0=$(date +%s.%N)
-{parakeet_only_env}PARAKEET_BLAS={blas_val} "$PY" -m benchmarks \\
+PARAKEET_BLAS={blas_val} "$PY" -m benchmarks \\
   --benchmarks "{benchmarks}" \\
   --device {device} \\
   --scale {scale} \\

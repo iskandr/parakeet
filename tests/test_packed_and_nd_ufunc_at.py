@@ -335,3 +335,133 @@ def test_nested_sequential_reduce_vjp_propagates_later_reduce_cotangent():
       with par.options(backend=backend, num_threads=2):
         actual = par.grad(fn)(x, offs)
         np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+
+
+@pytest.mark.parametrize("backend", ["c", "multicore"])
+def test_repeated_reduction_yields_accumulate_all_gradients(backend):
+  def loss(vals, ptr, left, right):
+    def one(i):
+      m = np.sum(vals[ptr[i] : ptr[i + 1]])
+      return m, m
+
+    a, b = [one(i) for i in range(len(ptr) - 1)]
+    return np.sum(left * a + right * b)
+
+  def dependent(vals, ptr, left, right):
+    def one(i):
+      c = vals[ptr[i] : ptr[i + 1]]
+      m = np.max(c)
+      s = np.sum(c * m)
+      return m, m, s
+
+    a, b, d = [one(i) for i in range(len(ptr) - 1)]
+    return np.sum(left * a + right * b + d)
+
+  x = np.array([1.0, 3.0, 2.0, 0.5, 4.0, -1.0])
+  ptr = np.array([0, 3, 6])
+  with par.options(backend=backend, disk_cache=False, num_threads=2):
+    for fn in (loss, dependent):
+      vg = par.value_and_grad(fn)
+      for a, b in ((1.0, 2.0), (2.0, 1.0), (0.0, 3.0), (1.0, 1.0)):
+        value, grad = vg(x, ptr, a, b)
+        expected = np.full_like(x, a + b)
+        if fn is dependent:
+          expected[:3] = 3
+          expected[3:] = 4
+          expected[[1, 4]] += np.array([6.0, 3.5]) + a + b
+
+        def reference(y):
+          total = 0.0
+          for c in np.split(y, 2):
+            m = np.max(c) if fn is dependent else np.sum(c)
+            total += (a + b) * m + (np.sum(c * m) if fn is dependent else 0.0)
+          return total
+
+        numerical = np.array([(reference(x + v) - reference(x - v)) / 2e-5 for v in np.eye(x.size) * 1e-5])
+        np.testing.assert_allclose(value, reference(x))
+        np.testing.assert_allclose(grad, expected)
+        np.testing.assert_allclose(grad, numerical, atol=1e-8)
+
+
+@pytest.mark.parametrize("backend", ["c", "multicore"])
+def test_sliced_repeat_counts(backend):
+  @par.jit
+  def flat(x, counts, k):
+    return np.repeat(x, counts[:k])
+
+  @par.jit
+  def named(x, counts, k):
+    return np.repeat(x, counts[:k], axis=1)
+
+  def loss(x, counts, k):
+    return np.sum(np.repeat(x, counts[:k], axis=1))
+
+  x = np.arange(6.0).reshape(2, 3)
+  counts = np.array([2, 1, 0, 1, 2, 0])
+  with par.options(backend=backend):
+    for k in (1, 6):
+      np.testing.assert_array_equal(flat(x, counts, k), np.repeat(x, counts[:k]))
+    for k in (1, 3):
+      np.testing.assert_array_equal(named(x, counts, k), np.repeat(x, counts[:k], axis=1))
+      np.testing.assert_allclose(par.grad(loss)(x, counts, k), np.broadcast_to(counts[:k], x.shape))
+    for k in (0, 1):
+      assert named(x[:, :0], counts, k).shape == (2, 0)
+    with pytest.raises(ValueError):
+      flat(x, counts, 2)
+    with pytest.raises(ValueError):
+      named(x, -counts, 1)
+    assert flat(x, counts[2:], 1).size == 0
+
+
+@pytest.mark.parametrize("order", ["msb", "lsb"])
+def test_packed_runtime_steps(order):
+  v = par.BitPackedArray(np.arange(8, dtype=np.uint8), 20, 2, item_offset=2, order=order)
+  ref = v.unpack()
+  assert np.shares_memory(v[1:6].words, v.words)
+  with pytest.raises(TypeError):
+    v[1.5:6]
+  with pytest.raises(TypeError):
+    v.window(1.5, 6)
+
+  @par.jit
+  def dynamic(x, step):
+    return x[::step], x[:-1:step], x[18:2:step]
+
+  for backend in _backends():
+    with par.options(backend=backend):
+      for step in (-2, -1, 1, 3):
+        for arr, expected in zip(dynamic(v, step), (ref[::step], ref[:-1:step], ref[18:2:step]), strict=True):
+          np.testing.assert_array_equal(np.asarray(arr), expected)
+      with pytest.raises(ValueError):
+        dynamic(v, 0)
+
+
+def test_ufunc_at_converts_after_each_update():
+  def arithmetic(a, i, b):
+    m, s = a.copy(), a.copy()
+    np.multiply.at(m, i, b)
+    np.subtract.at(s, i, b)
+    return m, s
+
+  def logical(a, i, b):
+    x, y = a.copy(), a.copy()
+    np.logical_or.at(x, i, b)
+    np.bitwise_or.at(y, i, b)
+    return x, y
+
+  arr = np.array([10, 20, 30])
+  indices = np.array([0, 0, 2])
+  values = np.array([1.5, 0.5, 2.25])
+  for backend in _backends():
+    with par.options(backend=backend, disk_cache=False, num_threads=2, device_threshold=1, device_fallback="error"):
+      for fn, x, b in [
+        (arithmetic, arr, values),
+        (arithmetic, arr, 1.5),
+        (arithmetic, arr, values[:1]),
+        (logical, arr, indices),
+        (logical, arr < 20, indices > 0),
+      ]:
+        expected = fn(x, indices, b)
+        got = par.jit(fn)(x, indices, b)
+        for result, ref in zip(got, expected, strict=True):
+          np.testing.assert_array_equal(np.asarray(result), ref, strict=True)

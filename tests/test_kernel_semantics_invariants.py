@@ -856,3 +856,75 @@ def test_page_counter_scope_inconsistency_cluster_capabilities_and_ptx_check_844
     )
     errs = ptx_check(bad_ptx)
     assert len(errs) >= 3, errs
+
+
+@_SKIP_NON_POSIX
+@pytest.mark.parametrize("hardware", [False, True])
+def test_lexical_bindings_ptx_match_host_cpp(tmp_path, hardware):
+  from parakeet.backends.kernel_ir import BlockScope
+
+  if hardware:
+    if os.environ.get("PARAKEET_CUDA_SIMULATE") == "1":
+      pytest.skip("requires a physical NVIDIA GPU")
+    cp = pytest.importorskip("cupy")
+    try:
+      devices = cp.cuda.runtime.getDeviceCount()
+    except cp.cuda.runtime.CUDARuntimeError:
+      devices = 0
+    if not devices or int(cp.cuda.Device().compute_capability) < 80:
+      pytest.skip("requires SM80 or newer")
+
+  cxx = shutil.which("clang++") or shutil.which("g++")
+  if not cxx:
+    pytest.skip("host C++ compiler unavailable")
+
+  def decl(name, value, dtype=Int64):
+    return ScalarDecl(name, raw_c_init=str(value), scalar_type=dtype)
+
+  cases = [
+    (BlockScope((decl("j", 2),)), 1),
+    (BlockScope((decl("n", 2),)), 1),
+    (BlockScope((decl("n", 2, Int32),)), 1),
+    (ForLoop("n", "2", "3", "1", body=(), declare_var=True), 1),
+    (BlockScope((AssignStmt("n", "2"),)), 0),
+    (IfBranch("0", (AssignStmt("n", "2"),)), 1),
+    (IfBranch("1", (AssignStmt("n", "2"),)), 0),
+    (IfBranch("0", (AssignStmt("n", "2"),), (AssignStmt("n", "1"),)), 1),
+    (IfBranch("1", (decl("n", 2),), (AssignStmt("n", "2"),)), 1),
+    (ForLoop("i", "0", "2", "1", body=(ForLoop("n", "0", "2", "1", body=(), declare_var=True),), declare_var=True), 1),
+    (BlockScope((AssignStmt("j", "n", decl_type=Int64), AssignStmt("j", "2"))), 1),
+  ]
+  source = ["#include <cstdio>\n#define __global__\n#define __launch_bounds__(x)\n"]
+  calls = []
+  for i, (middle, expected) in enumerate(cases):
+    y = ir.Var("y", BufType(Int64))
+    args = (BufferArg(y.name, Int64, var=y, written=True),)
+    store = IRStmtBlock((ir.Store(y, ir.Const(0, I), ir.Const(1, I)),))
+    body = BlockScope((decl("n", 1), middle, IfBranch("n == 1", (store,))))
+    fn = KernelFn(
+      f"scope_{i}",
+      args,
+      (body,),
+      LaunchContract.from_params(args, threads_per_block=1),
+      target=TargetProfile.for_cuda_arch((8, 0)),
+    )
+    ptx = emit_ptx_from_kernel_fn(fn, arch="sm_80")
+    verify_ptx(ptx)
+    actual = np.zeros(1, dtype=np.int64)
+    if hardware:
+      buf = cp.zeros(1, dtype=cp.int64)
+      module = cp.cuda.Module()
+      module.load(ptx.encode() + b"\0")
+      module.get_function(fn.name)((1,), (1,), (buf,))
+      actual = cp.asnumpy(buf)
+    else:
+      _run_ptx_cta_collectives(ptx, [actual], block=1)
+    assert actual[0] == expected, middle
+    source.append(emit_cuda_kernel(fn, cuda_mod.CudaEmitter(), ""))
+    calls.append(f'{{long long y = 0; scope_{i}(&y); std::printf("%lld\\n", y);}}')
+  src = tmp_path / "scope.cpp"
+  exe = tmp_path / "scope"
+  src.write_text("\n".join([*source, "int main() {", *calls, "}"]), encoding="utf8")
+  subprocess.run([cxx, "-std=c++17", str(src), "-o", str(exe)], check=True)
+  out = subprocess.check_output([str(exe)], text=True)
+  assert list(map(int, out.split())) == [expected for _, expected in cases]

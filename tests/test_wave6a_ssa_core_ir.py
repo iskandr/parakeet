@@ -129,7 +129,7 @@ def _make_add_fold(val_expr: ir.Expr, dtype=Float64, init_val: float = 0.0) -> i
   )
 
 
-def _compile_and_run_scalar_ir_fn(ir_fn: ir.Function) -> float:
+def _compile_and_run_scalar_ir_fn(ir_fn: ir.Function, *, fusion=True) -> float:
   """Compile a 0-arg scalar-returning ``ir.Function`` via the C backend and return its float64 result."""
   import ctypes
 
@@ -138,7 +138,7 @@ def _compile_and_run_scalar_ir_fn(ir_fn: ir.Function) -> float:
   from parakeet.target import TargetProfile
 
   backend = get_backend("c")
-  opts = Options(parallel=False, fusion=True, tiling=False, target=TargetProfile(kind="cpu"))
+  opts = Options(parallel=False, fusion=fusion, tiling=False, target=TargetProfile(kind="cpu"))
   pipeline.run(ir_fn, opts)
   mod = backend.build(ir_fn, opts.target)
   ia = backend.header()
@@ -1806,3 +1806,177 @@ def test_stage2a_zero_legacy_core_workloads():
     for op_name, min_cnt in min_ops.items():
       assert stats["lifted_ops"][op_name] >= min_cnt, f"{label}: expected {op_name} >= {min_cnt}, got {stats}"
     _assert_dual_parity(fn, *args, backends=("c",), rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("ordered", [True, False])
+@pytest.mark.parametrize("case", ["transpose", "rewrite", "readonly", "offset", "padded"])
+def test_defining_export_preserves_layout_and_live_source(ordered, case):
+  n = ir.Const(2, Int64)
+  ty = TensorType(Float64, (n, n))
+  dst = ir.Var("dst", BufType(Float64))
+  a, b = ssa.Val("a", ty), ssa.Val("b", ty)
+  i, j = ir.Var("i", Int64), ir.Var("j", Int64)
+  strides = {"transpose": (ops.ONE, n), "padded": (ir.Const(4, Int64), ops.ONE)}.get(case)
+  offset = ops.ONE if case == "offset" else ops.ZERO
+  body = [
+    ssa.Map((n, n), (i, j), [], (a,), (ir.Cast(i, Float64),), ordered=ordered, parallel=not ordered),
+    ssa.BridgeToBuf(a, dst, offset=offset, strides=strides, define_buf=True),
+  ]
+  if case == "rewrite":
+    body.extend(
+      [
+        ssa.Map(
+          (n, n),
+          (ir.Var("k", Int64), ir.Var("l", Int64)),
+          [],
+          (b,),
+          (ir.Const(2.0, Float64),),
+          ordered=ordered,
+          parallel=not ordered,
+        ),
+        ssa.BridgeToBuf(b, dst),
+      ]
+    )
+    value = TensorGet(a, (ops.ONE, ops.ZERO))
+  else:
+    index = {"transpose": 1, "readonly": 2, "offset": 3, "padded": 4}[case]
+    value = ir.Load(dst, ir.Const(index, Int64))
+  result = ssa.Val("result", Float64)
+  body.append(ssa.Const(result, value))
+  fn = ssa.Function("defining_export", [], body, [result])
+  verify_ssa(fn, allow_legacy=False)
+  lowered = verify_ir(bufferize_ssa_to_ir(fn))
+  aliases = [s for s in lowered.body if isinstance(s, ir.Assign) and s.var is dst]
+  assert bool(aliases) == (case == "readonly")
+  assert _compile_and_run_scalar_ir_fn(lowered) == 1.0
+
+
+@pytest.mark.parametrize(
+  "case, expected", [("cross", 4), ("self", 8), ("independent", 4), ("suffix", 3), ("prefix", 3), ("override", 3)]
+)
+@pytest.mark.parametrize("fusion", [True, False])
+def test_sibling_scatter_dependencies_and_targets(case, expected, fusion):
+  root = ir.Scope("fn")
+  dst = ir.Var("dst", BufType(Float64))
+  root.owned.append(dst)
+  n = ir.Const(2, Int64)
+  one = ir.Const(1.0, Float64)
+
+  def scatter(name, second):
+    i, k, t = (ir.Var(f"{v}_{name}", Int64) for v in ("i", "k", "t"))
+    body = []
+    base = i
+    if case == "prefix":
+      body.append(ir.Assign(k, ops.isub(ops.ONE, i)))
+      base = k
+    target, override, value = ops.ZERO, None, one
+    if second:
+      if case in ("cross", "self"):
+        value = ir.Load(dst, ops.ZERO)
+        if case == "cross":
+          target = ops.ONE
+      elif case in ("suffix", "prefix", "override"):
+        body.append(ir.Assign(t, ops.isub(ops.ONE, base)))
+        if case == "override":
+          override = t
+        else:
+          target = t
+    update = ir.ScatterUpdate(dst, value, "add", target=override)
+    return ir.IndexScatter((n,), (i,), body, n, target, [update], ir.Scope("scatter", root), parallel=False)
+
+  fn = ir.Function(
+    "siblings",
+    [],
+    [ir.Alloc(dst, n, zero=True), scatter("a", False), scatter("b", True)],
+    [ir.Load(dst, ops.ONE if case == "cross" else ops.ZERO)],
+    root,
+  )
+  verify_ir(fn)
+  assert _compile_and_run_scalar_ir_fn(fn, fusion=fusion) == expected
+
+
+def test_defining_export_owns_original_storage_after_rebinding():
+  n = ir.Const(2, Int64)
+  ty = TensorType(Float64, (n,))
+  dst = ir.Var("dst", BufType(Float64))
+  a = ssa.Val("a", ty)
+  b = ssa.Val("b", ty)
+  other = ir.Var("other", BufType(Float64))
+  value = ssa.Val("value", Float64)
+  body = [
+    ssa.Map((n,), (ir.Var("i", Int64),), [], (a,), (ir.Const(1.0, Float64),)),
+    ssa.BridgeToBuf(a, dst, define_buf=True),
+    ssa.Map((n,), (ir.Var("j", Int64),), [], (b,), (ir.Const(2.0, Float64),)),
+    ssa.BridgeToBuf(b, other, define_buf=True),
+    ssa.LegacyStmt(ir.Assign(dst, other)),
+    ssa.Const(value, ops.prim("add", (TensorGet(a, (ops.ZERO,)), ir.Load(dst, ops.ZERO)), Float64)),
+  ]
+  fn = ssa.Function("rebind_export", [], body, [value])
+  lowered = verify_ir(bufferize_ssa_to_ir(fn))
+  assert dst not in lowered.scope.owned
+  assert _compile_and_run_scalar_ir_fn(lowered) == 3.0
+
+
+@pytest.mark.parametrize("rewrite", [True, False])
+def test_checkpoint_export_accounts_for_writes_after_the_region(rewrite):
+  n = ir.Const(2, Int64)
+  ty = TensorType(Float64, (n,))
+  src, dst = ir.Var("src", BufType(Float64)), ir.Var("dst", BufType(Float64))
+  a, x, y, saved = (ssa.Val(name, ty) for name in ("a", "x", "y", "saved"))
+  body = [
+    ssa.LiteralTensor(ssa.Val("storage", ty), backing_buf=src),
+    ssa.Map((n,), (ir.Var("i", Int64),), [], (a,), (ir.Const(1.0, Float64),)),
+    ssa.BridgeToBuf(a, src),
+    ssa.BridgeFromBuf(x, src),
+    ssa.Checkpoint([ssa.BridgeToBuf(x, dst, define_buf=True), ssa.BridgeFromBuf(y, dst)], (saved,), (y,)),
+  ]
+  if rewrite:
+    b = ssa.Val("b", ty)
+    body.extend(
+      [
+        ssa.Map((n,), (ir.Var("j", Int64),), [], (b,), (ir.Const(2.0, Float64),)),
+        ssa.BridgeToBuf(b, src),
+      ]
+    )
+  result = ssa.Val("result", Float64)
+  body.append(ssa.Const(result, TensorGet(saved, (ops.ZERO,))))
+  fn = ssa.Function("checkpoint_export", [], body, [result])
+  verify_ssa(fn, allow_legacy=False)
+  lowered = verify_ir(bufferize_ssa_to_ir(fn))
+  assert any(isinstance(s, ir.Assign) and s.var is dst for s in lowered.body) == (not rewrite)
+  assert _compile_and_run_scalar_ir_fn(lowered) == 1.0
+
+
+def test_export_call_effects_distinguish_reads_writes_and_pointer_escapes():
+  from parakeet.ssa.bufferize import _Bufferizer
+
+  arg, out, buf = (ir.Var(name, BufType(Float64)) for name in ("arg", "out", "buf"))
+  read = ir.Load(arg, ops.ZERO)
+  call = ssa.LegacyStmt(ir.CallSub(0, (buf,), (out,)))
+  for extra, result, unsafe in [
+    ([], out, False),
+    ([ir.Store(arg, ops.ZERO, read)], out, True),
+    ([], arg, True),
+    ([ir.Assign(ir.Var("alias", arg.type), arg)], out, True),
+  ]:
+    lower = _Bufferizer(ssa.Function("caller", [], [], []))
+    body = [ir.Alloc(out, ops.ONE), ir.Store(out, ops.ZERO, read), *extra]
+    lower._bufferized_subs.append(ir.Function("callee", [arg], body, [result], ir.Scope("fn")))
+    assert lower._buf_may_be_written_in(buf.uid, [call]) == unsafe
+
+
+def test_export_runtime_call_needs_local_allocations_on_every_path():
+  from parakeet.ssa.bufferize import _Bufferizer
+
+  buf, tmp = (ir.Var(name, BufType(Float64)) for name in ("buf", "tmp"))
+  lower = _Bufferizer(ssa.Function("caller", [], [], []))
+  use = ir.Assign(ir.Var("status", Int64), ir.RtCall("update", (tmp,), Int64, pure=False))
+  alloc = ir.Alloc(tmp, ops.ONE)
+  for prefix, unsafe in [
+    ([alloc], False),
+    ([], True),
+    ([ir.If(ops.TRUE, [alloc], [])], True),
+    ([alloc, ir.Assign(tmp, buf)], True),
+  ]:
+    region = ssa.LegacyStmt(ir.If(ops.TRUE, [*prefix, use], []))
+    assert lower._buf_may_be_written_in(buf.uid, [region]) == unsafe

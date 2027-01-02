@@ -22,6 +22,8 @@ C++ parsing overhead across all three roadmap stages:
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+
 from ..ndtypes import BufType, Int64
 from ..syntax import ir
 from ..target import default_ptx_version_for_arch
@@ -809,6 +811,260 @@ class _KernelPtxLowering:
       self.em.emit(f"mov.u64 {r}, {sym};", defs=(r,))
       self.em.buf_regs[bvar.uid] = r
 
+  @contextmanager
+  def _lexical_scope(self):
+    """Restore bindings on exit. Writes to outer registers survive the scope."""
+    names, types, variables = self.named_regs, self.named_c_types, self.em.var_regs
+    self.named_regs = names.copy()
+    self.named_c_types = types.copy()
+    self.em.var_regs = variables.copy()
+    try:
+      yield
+    finally:
+      self.named_regs, self.named_c_types, self.em.var_regs = names, types, variables
+
+  def _emit_scoped(self, body) -> None:
+    with self._lexical_scope():
+      for sub in body:
+        self._emit_stmt(sub)
+
+  def _assignment_value(self, st: AssignStmt):
+    rhs = st.rhs
+    decl_c_ty: str | None = None
+    if st.decl_type is not None:
+      if isinstance(st.decl_type, str):
+        decl_c_ty = _DECL_STR_TO_C_TYPE.get(st.decl_type.strip())
+      else:
+        decl_c_ty = _SCALAR_TO_C_TYPE.get(st.decl_type.name)
+    if isinstance(rhs, str):
+      rs = rhs.strip()
+      if rs == "(long long)blockIdx.x * blockDim.x + threadIdx.x" or rs == (
+        "(long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x"
+      ):
+        reg = self._emit_tid0_i64()
+        return reg, ".b64", "int64"
+      if rs == "(long long)parakeet_n_ctas * (long long)blockDim.x":
+        reg = self._emit_gstride_i64()
+        return reg, ".b64", "int64"
+      clamp_k = extract_cta_clamp_bound(rs)
+      if clamp_k is not None:
+        r_gd = self.em.new_b32()
+        r_cap = self.em.new_b32()
+        r_out = self.em.new_b32()
+        self.em.emit(f"mov.u32 {r_gd}, %nctaid.x;", defs=(r_gd,))
+        self.em.emit(f"mov.u32 {r_cap}, {clamp_k & 0xFFFFFFFF};", defs=(r_cap,))
+        self.em.emit(f"min.u32 {r_out}, {r_gd}, {r_cap};", defs=(r_out,), uses=(r_gd, r_cap))
+        return r_out, ".b32", "uint32"
+      if rs.startswith("min(") and rs.endswith(", parakeet_total)"):
+        inner = rs[4 : -len(", parakeet_total)")].strip()
+        if inner.endswith(" + parakeet_csize"):
+          base_n = inner[: -len(" + parakeet_csize")].strip()
+          ra = self._eval_i64_expr(base_n)
+          rb = self._eval_i64_expr("parakeet_csize")
+          rt = self._eval_i64_expr("parakeet_total")
+          rs_add = self.em.new_b64()
+          ro = self.em.new_b64()
+          self.em.emit(f"add.s64 {rs_add}, {ra}, {rb};", defs=(rs_add,), uses=(ra, rb))
+          self.em.emit(f"min.s64 {ro}, {rs_add}, {rt};", defs=(ro,), uses=(rs_add, rt))
+          return ro, ".b64", "int64"
+      if rs in self.named_regs:
+        reg, ptx_ty = self.named_regs[rs]
+        source_type = self.named_c_types.get(rs)
+        if decl_c_ty and decl_c_ty != source_type:
+          integers = ("int32", "uint32", "int64", "uint64")
+          if source_type not in integers or decl_c_ty not in integers:
+            raise PtxUnsupported(f"conversion from {source_type} to {decl_c_ty} in declaration")
+          reg = self._coerce_cexpr_reg(reg, source_type, decl_c_ty)
+          ptx_ty = self.em.reg_types[reg]
+        return reg, ptx_ty, decl_c_ty or source_type
+      node = _parse_c_expr_ptx(rs)
+      if decl_c_ty == "bool":
+        p = self._eval_pred_cexpr(node, rs)
+        return p, ".pred", "bool"
+      r_val, val_ty = self._eval_cexpr(node, rs)
+      out_ty: CType = decl_c_ty if decl_c_ty in ("int32", "uint32", "int64", "uint64") else val_ty  # type: ignore[assignment]
+      r_out = self._coerce_cexpr_reg(r_val, val_ty, out_ty)
+      ptx_ty = ".b64" if out_ty in ("int64", "uint64") else ".b32"
+      return r_out, ptx_ty, out_ty
+    val_r = self.em.expr(rhs)
+    return val_r, self.em.reg_types.get(val_r, ".b64"), decl_c_ty
+
+  def _emit_assignment(self, st: AssignStmt) -> None:
+    src, src_ty, c_ty = self._assignment_value(st)
+    int_types = ("int32", "uint32", "int64", "uint64")
+    if st.decl_type is None:
+      # Assignment changes the value in the declared register, including on
+      # just one edge of a conditional. Never redirect the name at compile time.
+      if st.lhs not in self.named_regs:
+        raise PtxUnsupported(f"assignment to unbound variable {st.lhs!r}")
+      dst, dst_ty = self.named_regs[st.lhs]
+      dst_c_ty = self.named_c_types.get(st.lhs)
+      if c_ty in int_types and dst_c_ty in int_types:
+        src = self._coerce_cexpr_reg(src, c_ty, dst_c_ty)
+        src_ty = self.em.reg_types[src]
+      if src_ty != dst_ty:
+        raise PtxUnsupported(f"assignment conversion {src_ty} to {dst_ty} for {st.lhs!r}")
+    else:
+      # A declaration initialized from another variable owns its value.
+      if st.const and not any(reg == src for reg, _ in self.named_regs.values()):
+        self._bind_named(st.lhs, src, src_ty, c_ty=c_ty)
+        return
+      factory = {
+        ".b32": self.em.new_b32,
+        ".b64": self.em.new_b64,
+        ".pred": self.em.new_pred,
+        ".f32": self.em.new_f32,
+        ".f64": self.em.new_f64,
+        ".b16": self.em.new_b16,
+      }.get(src_ty)
+      if factory is None:
+        raise PtxUnsupported(f"unsupported register type {src_ty} for {st.lhs!r}")
+      dst_ty = src_ty
+      dst = factory()
+      self._bind_named(st.lhs, dst, dst_ty, c_ty=c_ty)
+    if dst != src:
+      self.em.emit(f"mov{dst_ty} {dst}, {src};", defs=(dst,), uses=(src,))
+
+  def _emit_for_loop(self, st: ForLoop) -> None:
+    name = st.var.name if isinstance(st.var, ir.Var) else st.var
+    if not st.declare_var and name in self.named_regs:
+      # The overflow-safe latch can exit before updating the final induction
+      # variable. Use the C++ path if that value is observable after the loop.
+      raise PtxUnsupported(f"externally bound loop variable {name!r}")
+    loop_plan = analyze_for_loop(st)
+    if loop_plan.step_kind in ("compound_div", "compound_shr", "compound_shl", "invalid_compound"):
+      raise PtxUnsupported(f"compound ForLoop step `{st.step}` unsupported in direct PTX")
+    if loop_plan.step_kind == "const_zero":
+      raise PtxUnsupported(f"zero-step ForLoop `{st.var}` is illegal in direct PTX")
+
+    r_start = self._eval_i64_expr(st.start)
+    r_stop = self._eval_i64_expr(st.stop)
+    r_step = self._eval_i64_expr(st.step)
+    r_iv = self.em.new_b64()
+    self.em.emit(f"mov.s64 {r_iv}, {r_start};", defs=(r_iv,), uses=(r_start,))
+    iv_is_32 = isinstance(st.var, ir.Var) and st.var.type.bits == 32
+    r_iv32: str | None = None
+    if isinstance(st.var, ir.Var):
+      if iv_is_32:
+        r_iv32 = self.em.new_b32()
+        self.em.var_regs[st.var.uid] = r_iv32
+        self._bind_named(st.var.name, r_iv32, ".b32", c_ty=_SCALAR_TO_C_TYPE.get(st.var.type.name, "int32"))
+      else:
+        self.em.var_regs[st.var.uid] = r_iv
+        self._bind_named(st.var.name, r_iv, ".b64", c_ty=_SCALAR_TO_C_TYPE.get(st.var.type.name, "int64"))
+    else:
+      self._bind_named(st.var, r_iv, ".b64", c_ty="int64")
+    for lv in st.local_decls:
+      lreg = self.em.new_reg(lv.type)
+      self.em.var_regs[lv.uid] = lreg
+      self.em.emit_zero_reg(lreg, lv.type)
+
+    lbl_hdr = self.em.new_label("L_for_hdr")
+    lbl_end = self.em.new_label("L_for_end")
+    latch_cmp = "lt" if loop_plan.inclusive else "le"
+
+    if loop_plan.step_kind in ("const_pos", "known_pos_dynamic"):
+      self.em.emit_label(lbl_hdr)
+      p_done = self.em.new_pred()
+      hdr_cmp = "gt" if loop_plan.inclusive else "ge"
+      self.em.emit(f"setp.{hdr_cmp}.s64 {p_done}, {r_iv}, {r_stop};", defs=(p_done,), uses=(r_iv, r_stop))
+      self.em.emit(f"@{p_done} bra {lbl_end};", uses=(p_done,), side_effect=True)
+      if r_iv32 is not None:
+        self.em.emit(f"cvt.u32.u64 {r_iv32}, {r_iv};", defs=(r_iv32,), uses=(r_iv,))
+      for sub in st.body:
+        self._emit_stmt(sub)
+      r_rem = self.em.new_b64()
+      p_last = self.em.new_pred()
+      self.em.emit(f"sub.s64 {r_rem}, {r_stop}, {r_iv};", defs=(r_rem,), uses=(r_stop, r_iv))
+      self.em.emit(f"setp.{latch_cmp}.u64 {p_last}, {r_rem}, {r_step};", defs=(p_last,), uses=(r_rem, r_step))
+      self.em.emit(f"@{p_last} bra {lbl_end};", uses=(p_last,), side_effect=True)
+      self.em.emit(f"add.s64 {r_iv}, {r_iv}, {r_step};", defs=(r_iv,), uses=(r_iv, r_step))
+      self.em.emit(f"bra {lbl_hdr};", side_effect=True)
+      self.em.emit_label(lbl_end)
+      return
+
+    if loop_plan.step_kind == "const_neg":
+      r_zero = self.em.new_b64()
+      r_neg_step = self.em.new_b64()
+      self.em.emit(f"mov.s64 {r_zero}, 0;", defs=(r_zero,))
+      self.em.emit(f"sub.s64 {r_neg_step}, {r_zero}, {r_step};", defs=(r_neg_step,), uses=(r_zero, r_step))
+      self.em.emit_label(lbl_hdr)
+      p_done = self.em.new_pred()
+      hdr_cmp = "lt" if loop_plan.inclusive else "le"
+      self.em.emit(f"setp.{hdr_cmp}.s64 {p_done}, {r_iv}, {r_stop};", defs=(p_done,), uses=(r_iv, r_stop))
+      self.em.emit(f"@{p_done} bra {lbl_end};", uses=(p_done,), side_effect=True)
+      if r_iv32 is not None:
+        self.em.emit(f"cvt.u32.u64 {r_iv32}, {r_iv};", defs=(r_iv32,), uses=(r_iv,))
+      for sub in st.body:
+        self._emit_stmt(sub)
+      r_rem = self.em.new_b64()
+      p_last = self.em.new_pred()
+      self.em.emit(f"sub.s64 {r_rem}, {r_iv}, {r_stop};", defs=(r_rem,), uses=(r_iv, r_stop))
+      self.em.emit(f"setp.{latch_cmp}.u64 {p_last}, {r_rem}, {r_neg_step};", defs=(p_last,), uses=(r_rem, r_neg_step))
+      self.em.emit(f"@{p_last} bra {lbl_end};", uses=(p_last,), side_effect=True)
+      self.em.emit(f"add.s64 {r_iv}, {r_iv}, {r_step};", defs=(r_iv,), uses=(r_iv, r_step))
+      self.em.emit(f"bra {lbl_hdr};", side_effect=True)
+      self.em.emit_label(lbl_end)
+      return
+
+    # Dynamic runtime step: guard step == 0 before entry and dispatch direction by sign.
+    r_zero = self.em.new_b64()
+    r_neg_step = self.em.new_b64()
+    p_pos = self.em.new_pred()
+    p_neg = self.em.new_pred()
+    p_nz = self.em.new_pred()
+    self.em.emit(f"mov.s64 {r_zero}, 0;", defs=(r_zero,))
+    self.em.emit(f"setp.gt.s64 {p_pos}, {r_step}, {r_zero};", defs=(p_pos,), uses=(r_step, r_zero))
+    self.em.emit(f"setp.lt.s64 {p_neg}, {r_step}, {r_zero};", defs=(p_neg,), uses=(r_step, r_zero))
+    self.em.emit(f"or.pred {p_nz}, {p_pos}, {p_neg};", defs=(p_nz,), uses=(p_pos, p_neg))
+    self.em.emit(f"@!{p_nz} bra {lbl_end};", uses=(p_nz,), side_effect=True)
+    self.em.emit(f"sub.s64 {r_neg_step}, {r_zero}, {r_step};", defs=(r_neg_step,), uses=(r_zero, r_step))
+
+    self.em.emit_label(lbl_hdr)
+    p_asc_ok = self.em.new_pred()
+    p_desc_ok = self.em.new_pred()
+    p_run_asc = self.em.new_pred()
+    p_run_desc = self.em.new_pred()
+    p_run = self.em.new_pred()
+    asc_cmp = "le" if loop_plan.inclusive else "lt"
+    desc_cmp = "ge" if loop_plan.inclusive else "gt"
+    self.em.emit(f"setp.{asc_cmp}.s64 {p_asc_ok}, {r_iv}, {r_stop};", defs=(p_asc_ok,), uses=(r_iv, r_stop))
+    self.em.emit(f"setp.{desc_cmp}.s64 {p_desc_ok}, {r_iv}, {r_stop};", defs=(p_desc_ok,), uses=(r_iv, r_stop))
+    self.em.emit(f"and.pred {p_run_asc}, {p_pos}, {p_asc_ok};", defs=(p_run_asc,), uses=(p_pos, p_asc_ok))
+    self.em.emit(f"and.pred {p_run_desc}, {p_neg}, {p_desc_ok};", defs=(p_run_desc,), uses=(p_neg, p_desc_ok))
+    self.em.emit(f"or.pred {p_run}, {p_run_asc}, {p_run_desc};", defs=(p_run,), uses=(p_run_asc, p_run_desc))
+    self.em.emit(f"@!{p_run} bra {lbl_end};", uses=(p_run,), side_effect=True)
+    if r_iv32 is not None:
+      self.em.emit(f"cvt.u32.u64 {r_iv32}, {r_iv};", defs=(r_iv32,), uses=(r_iv,))
+    for sub in st.body:
+      self._emit_stmt(sub)
+    lbl_latch_desc = self.em.new_label("L_for_latch_desc")
+    lbl_inc = self.em.new_label("L_for_inc")
+    self.em.emit(f"@!{p_pos} bra {lbl_latch_desc};", uses=(p_pos,), side_effect=True)
+    r_rem_pos = self.em.new_b64()
+    p_last_pos = self.em.new_pred()
+    self.em.emit(f"sub.s64 {r_rem_pos}, {r_stop}, {r_iv};", defs=(r_rem_pos,), uses=(r_stop, r_iv))
+    self.em.emit(
+      f"setp.{latch_cmp}.u64 {p_last_pos}, {r_rem_pos}, {r_step};", defs=(p_last_pos,), uses=(r_rem_pos, r_step)
+    )
+    self.em.emit(f"@{p_last_pos} bra {lbl_end};", uses=(p_last_pos,), side_effect=True)
+    self.em.emit(f"bra {lbl_inc};", side_effect=True)
+    self.em.emit_label(lbl_latch_desc)
+    r_rem_neg = self.em.new_b64()
+    p_last_neg = self.em.new_pred()
+    self.em.emit(f"sub.s64 {r_rem_neg}, {r_iv}, {r_stop};", defs=(r_rem_neg,), uses=(r_iv, r_stop))
+    self.em.emit(
+      f"setp.{latch_cmp}.u64 {p_last_neg}, {r_rem_neg}, {r_neg_step};",
+      defs=(p_last_neg,),
+      uses=(r_rem_neg, r_neg_step),
+    )
+    self.em.emit(f"@{p_last_neg} bra {lbl_end};", uses=(p_last_neg,), side_effect=True)
+    self.em.emit_label(lbl_inc)
+    self.em.emit(f"add.s64 {r_iv}, {r_iv}, {r_step};", defs=(r_iv,), uses=(r_iv, r_step))
+    self.em.emit(f"bra {lbl_hdr};", side_effect=True)
+    self.em.emit_label(lbl_end)
+    return
+
   def _emit_stmt(self, st: KernelStmt) -> None:
     if isinstance(st, IRStmtBlock):
       self.em.block(list(st.stmts))
@@ -885,65 +1141,7 @@ class _KernelPtxLowering:
       return
 
     if isinstance(st, AssignStmt):
-      rhs = st.rhs
-      decl_c_ty: str | None = None
-      if st.decl_type is not None:
-        if isinstance(st.decl_type, str):
-          decl_c_ty = _DECL_STR_TO_C_TYPE.get(st.decl_type.strip())
-        else:
-          decl_c_ty = _SCALAR_TO_C_TYPE.get(st.decl_type.name)
-      if isinstance(rhs, str):
-        rs = rhs.strip()
-        if rs == "(long long)blockIdx.x * blockDim.x + threadIdx.x" or rs == (
-          "(long long)blockIdx.x * (long long)blockDim.x + (long long)threadIdx.x"
-        ):
-          reg = self._emit_tid0_i64()
-          self._bind_named(st.lhs, reg, ".b64", c_ty="int64")
-          return
-        if rs == "(long long)parakeet_n_ctas * (long long)blockDim.x":
-          reg = self._emit_gstride_i64()
-          self._bind_named(st.lhs, reg, ".b64", c_ty="int64")
-          return
-        clamp_k = extract_cta_clamp_bound(rs)
-        if clamp_k is not None:
-          r_gd = self.em.new_b32()
-          r_cap = self.em.new_b32()
-          r_out = self.em.new_b32()
-          self.em.emit(f"mov.u32 {r_gd}, %nctaid.x;", defs=(r_gd,))
-          self.em.emit(f"mov.u32 {r_cap}, {clamp_k & 0xFFFFFFFF};", defs=(r_cap,))
-          self.em.emit(f"min.u32 {r_out}, {r_gd}, {r_cap};", defs=(r_out,), uses=(r_gd, r_cap))
-          self._bind_named(st.lhs, r_out, ".b32", c_ty="uint32")
-          return
-        if rs.startswith("min(") and rs.endswith(", parakeet_total)"):
-          inner = rs[4 : -len(", parakeet_total)")].strip()
-          if inner.endswith(" + parakeet_csize"):
-            base_n = inner[: -len(" + parakeet_csize")].strip()
-            ra = self._eval_i64_expr(base_n)
-            rb = self._eval_i64_expr("parakeet_csize")
-            rt = self._eval_i64_expr("parakeet_total")
-            rs_add = self.em.new_b64()
-            ro = self.em.new_b64()
-            self.em.emit(f"add.s64 {rs_add}, {ra}, {rb};", defs=(rs_add,), uses=(ra, rb))
-            self.em.emit(f"min.s64 {ro}, {rs_add}, {rt};", defs=(ro,), uses=(rs_add, rt))
-            self._bind_named(st.lhs, ro, ".b64", c_ty="int64")
-            return
-        if rs in self.named_regs:
-          reg, ptx_ty = self.named_regs[rs]
-          self._bind_named(st.lhs, reg, ptx_ty, c_ty=decl_c_ty or self.named_c_types.get(rs))
-          return
-        node = _parse_c_expr_ptx(rs)
-        if decl_c_ty == "bool":
-          p = self._eval_pred_cexpr(node, rs)
-          self._bind_named(st.lhs, p, ".pred", c_ty="bool")
-          return
-        r_val, val_ty = self._eval_cexpr(node, rs)
-        out_ty: CType = decl_c_ty if decl_c_ty in ("int32", "uint32", "int64", "uint64") else val_ty  # type: ignore[assignment]
-        r_out = self._coerce_cexpr_reg(r_val, val_ty, out_ty)
-        ptx_ty = ".b64" if out_ty in ("int64", "uint64") else ".b32"
-        self._bind_named(st.lhs, r_out, ptx_ty, c_ty=out_ty)
-        return
-      val_r = self.em.expr(rhs)
-      self._bind_named(st.lhs, val_r, self.em.reg_types.get(val_r, ".b64"), c_ty=decl_c_ty)
+      self._emit_assignment(st)
       return
 
     if isinstance(st, ReturnGuard):
@@ -988,14 +1186,12 @@ class _KernelPtxLowering:
         self.em.emit(f"setp.eq.u32 {p_run}, {r_tid}, {sg_plan.lane_id};", defs=(p_run,), uses=(r_tid,))
       lbl_skip = self.em.new_label("L_scope_skip")
       self.em.emit(f"@!{p_run} bra {lbl_skip};", uses=(p_run,), side_effect=True)
-      for sub in st.body:
-        self._emit_stmt(sub)
+      self._emit_scoped(st.body)
       self.em.emit_label(lbl_skip)
       return
 
     if isinstance(st, BlockScope):
-      for sub in st.body:
-        self._emit_stmt(sub)
+      self._emit_scoped(st.body)
       return
 
     if isinstance(st, IfBranch):
@@ -1003,149 +1199,17 @@ class _KernelPtxLowering:
       lbl_else = self.em.new_label("L_else")
       lbl_end = self.em.new_label("L_endif")
       self.em.emit(f"@!{p} bra {lbl_else if st.else_body else lbl_end};", uses=(p,), side_effect=True)
-      for sub in st.then_body:
-        self._emit_stmt(sub)
+      self._emit_scoped(st.then_body)
       if st.else_body:
         self.em.emit(f"bra {lbl_end};", side_effect=True)
         self.em.emit_label(lbl_else)
-        for sub in st.else_body:
-          self._emit_stmt(sub)
+        self._emit_scoped(st.else_body)
       self.em.emit_label(lbl_end)
       return
 
     if isinstance(st, ForLoop):
-      loop_plan = analyze_for_loop(st)
-      if loop_plan.step_kind in ("compound_div", "compound_shr", "compound_shl", "invalid_compound"):
-        raise PtxUnsupported(f"compound ForLoop step `{st.step}` unsupported in direct PTX")
-      if loop_plan.step_kind == "const_zero":
-        raise PtxUnsupported(f"zero-step ForLoop `{st.var}` is illegal in direct PTX")
-
-      r_start = self._eval_i64_expr(st.start)
-      r_stop = self._eval_i64_expr(st.stop)
-      r_step = self._eval_i64_expr(st.step)
-      r_iv = self.em.new_b64()
-      self.em.emit(f"mov.s64 {r_iv}, {r_start};", defs=(r_iv,), uses=(r_start,))
-      iv_is_32 = isinstance(st.var, ir.Var) and st.var.type.bits == 32
-      r_iv32: str | None = None
-      if isinstance(st.var, ir.Var):
-        if iv_is_32:
-          r_iv32 = self.em.new_b32()
-          self.em.var_regs[st.var.uid] = r_iv32
-          self._bind_named(st.var.name, r_iv32, ".b32", c_ty=_SCALAR_TO_C_TYPE.get(st.var.type.name, "int32"))
-        else:
-          self.em.var_regs[st.var.uid] = r_iv
-          self._bind_named(st.var.name, r_iv, ".b64", c_ty=_SCALAR_TO_C_TYPE.get(st.var.type.name, "int64"))
-      else:
-        self._bind_named(st.var, r_iv, ".b64", c_ty="int64")
-      for lv in st.local_decls:
-        lreg = self.em.new_reg(lv.type)
-        self.em.var_regs[lv.uid] = lreg
-        self.em.emit_zero_reg(lreg, lv.type)
-
-      lbl_hdr = self.em.new_label("L_for_hdr")
-      lbl_end = self.em.new_label("L_for_end")
-      latch_cmp = "lt" if loop_plan.inclusive else "le"
-
-      if loop_plan.step_kind in ("const_pos", "known_pos_dynamic"):
-        self.em.emit_label(lbl_hdr)
-        p_done = self.em.new_pred()
-        hdr_cmp = "gt" if loop_plan.inclusive else "ge"
-        self.em.emit(f"setp.{hdr_cmp}.s64 {p_done}, {r_iv}, {r_stop};", defs=(p_done,), uses=(r_iv, r_stop))
-        self.em.emit(f"@{p_done} bra {lbl_end};", uses=(p_done,), side_effect=True)
-        if r_iv32 is not None:
-          self.em.emit(f"cvt.u32.u64 {r_iv32}, {r_iv};", defs=(r_iv32,), uses=(r_iv,))
-        for sub in st.body:
-          self._emit_stmt(sub)
-        r_rem = self.em.new_b64()
-        p_last = self.em.new_pred()
-        self.em.emit(f"sub.s64 {r_rem}, {r_stop}, {r_iv};", defs=(r_rem,), uses=(r_stop, r_iv))
-        self.em.emit(f"setp.{latch_cmp}.u64 {p_last}, {r_rem}, {r_step};", defs=(p_last,), uses=(r_rem, r_step))
-        self.em.emit(f"@{p_last} bra {lbl_end};", uses=(p_last,), side_effect=True)
-        self.em.emit(f"add.s64 {r_iv}, {r_iv}, {r_step};", defs=(r_iv,), uses=(r_iv, r_step))
-        self.em.emit(f"bra {lbl_hdr};", side_effect=True)
-        self.em.emit_label(lbl_end)
-        return
-
-      if loop_plan.step_kind == "const_neg":
-        r_zero = self.em.new_b64()
-        r_neg_step = self.em.new_b64()
-        self.em.emit(f"mov.s64 {r_zero}, 0;", defs=(r_zero,))
-        self.em.emit(f"sub.s64 {r_neg_step}, {r_zero}, {r_step};", defs=(r_neg_step,), uses=(r_zero, r_step))
-        self.em.emit_label(lbl_hdr)
-        p_done = self.em.new_pred()
-        hdr_cmp = "lt" if loop_plan.inclusive else "le"
-        self.em.emit(f"setp.{hdr_cmp}.s64 {p_done}, {r_iv}, {r_stop};", defs=(p_done,), uses=(r_iv, r_stop))
-        self.em.emit(f"@{p_done} bra {lbl_end};", uses=(p_done,), side_effect=True)
-        if r_iv32 is not None:
-          self.em.emit(f"cvt.u32.u64 {r_iv32}, {r_iv};", defs=(r_iv32,), uses=(r_iv,))
-        for sub in st.body:
-          self._emit_stmt(sub)
-        r_rem = self.em.new_b64()
-        p_last = self.em.new_pred()
-        self.em.emit(f"sub.s64 {r_rem}, {r_iv}, {r_stop};", defs=(r_rem,), uses=(r_iv, r_stop))
-        self.em.emit(f"setp.{latch_cmp}.u64 {p_last}, {r_rem}, {r_neg_step};", defs=(p_last,), uses=(r_rem, r_neg_step))
-        self.em.emit(f"@{p_last} bra {lbl_end};", uses=(p_last,), side_effect=True)
-        self.em.emit(f"add.s64 {r_iv}, {r_iv}, {r_step};", defs=(r_iv,), uses=(r_iv, r_step))
-        self.em.emit(f"bra {lbl_hdr};", side_effect=True)
-        self.em.emit_label(lbl_end)
-        return
-
-      # Dynamic runtime step: guard step == 0 before entry and dispatch direction by sign.
-      r_zero = self.em.new_b64()
-      r_neg_step = self.em.new_b64()
-      p_pos = self.em.new_pred()
-      p_neg = self.em.new_pred()
-      p_nz = self.em.new_pred()
-      self.em.emit(f"mov.s64 {r_zero}, 0;", defs=(r_zero,))
-      self.em.emit(f"setp.gt.s64 {p_pos}, {r_step}, {r_zero};", defs=(p_pos,), uses=(r_step, r_zero))
-      self.em.emit(f"setp.lt.s64 {p_neg}, {r_step}, {r_zero};", defs=(p_neg,), uses=(r_step, r_zero))
-      self.em.emit(f"or.pred {p_nz}, {p_pos}, {p_neg};", defs=(p_nz,), uses=(p_pos, p_neg))
-      self.em.emit(f"@!{p_nz} bra {lbl_end};", uses=(p_nz,), side_effect=True)
-      self.em.emit(f"sub.s64 {r_neg_step}, {r_zero}, {r_step};", defs=(r_neg_step,), uses=(r_zero, r_step))
-
-      self.em.emit_label(lbl_hdr)
-      p_asc_ok = self.em.new_pred()
-      p_desc_ok = self.em.new_pred()
-      p_run_asc = self.em.new_pred()
-      p_run_desc = self.em.new_pred()
-      p_run = self.em.new_pred()
-      asc_cmp = "le" if loop_plan.inclusive else "lt"
-      desc_cmp = "ge" if loop_plan.inclusive else "gt"
-      self.em.emit(f"setp.{asc_cmp}.s64 {p_asc_ok}, {r_iv}, {r_stop};", defs=(p_asc_ok,), uses=(r_iv, r_stop))
-      self.em.emit(f"setp.{desc_cmp}.s64 {p_desc_ok}, {r_iv}, {r_stop};", defs=(p_desc_ok,), uses=(r_iv, r_stop))
-      self.em.emit(f"and.pred {p_run_asc}, {p_pos}, {p_asc_ok};", defs=(p_run_asc,), uses=(p_pos, p_asc_ok))
-      self.em.emit(f"and.pred {p_run_desc}, {p_neg}, {p_desc_ok};", defs=(p_run_desc,), uses=(p_neg, p_desc_ok))
-      self.em.emit(f"or.pred {p_run}, {p_run_asc}, {p_run_desc};", defs=(p_run,), uses=(p_run_asc, p_run_desc))
-      self.em.emit(f"@!{p_run} bra {lbl_end};", uses=(p_run,), side_effect=True)
-      if r_iv32 is not None:
-        self.em.emit(f"cvt.u32.u64 {r_iv32}, {r_iv};", defs=(r_iv32,), uses=(r_iv,))
-      for sub in st.body:
-        self._emit_stmt(sub)
-      lbl_latch_desc = self.em.new_label("L_for_latch_desc")
-      lbl_inc = self.em.new_label("L_for_inc")
-      self.em.emit(f"@!{p_pos} bra {lbl_latch_desc};", uses=(p_pos,), side_effect=True)
-      r_rem_pos = self.em.new_b64()
-      p_last_pos = self.em.new_pred()
-      self.em.emit(f"sub.s64 {r_rem_pos}, {r_stop}, {r_iv};", defs=(r_rem_pos,), uses=(r_stop, r_iv))
-      self.em.emit(
-        f"setp.{latch_cmp}.u64 {p_last_pos}, {r_rem_pos}, {r_step};", defs=(p_last_pos,), uses=(r_rem_pos, r_step)
-      )
-      self.em.emit(f"@{p_last_pos} bra {lbl_end};", uses=(p_last_pos,), side_effect=True)
-      self.em.emit(f"bra {lbl_inc};", side_effect=True)
-      self.em.emit_label(lbl_latch_desc)
-      r_rem_neg = self.em.new_b64()
-      p_last_neg = self.em.new_pred()
-      self.em.emit(f"sub.s64 {r_rem_neg}, {r_iv}, {r_stop};", defs=(r_rem_neg,), uses=(r_iv, r_stop))
-      self.em.emit(
-        f"setp.{latch_cmp}.u64 {p_last_neg}, {r_rem_neg}, {r_neg_step};",
-        defs=(p_last_neg,),
-        uses=(r_rem_neg, r_neg_step),
-      )
-      self.em.emit(f"@{p_last_neg} bra {lbl_end};", uses=(p_last_neg,), side_effect=True)
-      self.em.emit_label(lbl_inc)
-      self.em.emit(f"add.s64 {r_iv}, {r_iv}, {r_step};", defs=(r_iv,), uses=(r_iv, r_step))
-      self.em.emit(f"bra {lbl_hdr};", side_effect=True)
-      self.em.emit_label(lbl_end)
+      with self._lexical_scope():
+        self._emit_for_loop(st)
       return
 
     if isinstance(st, GridStrideLoop):

@@ -1052,6 +1052,10 @@ def try_call_modular(
     from .elab import _MISSING, Frame
 
     path = parent_path + ((id(node) if node is not None else 0, id(fnode), sig),)
+    # Early returns and checks inside a subfunction must not flush deferred
+    # gathers that belong to the caller and refer to its private bindings.
+    caller_checks = el._pending_gather_checks
+    el._pending_gather_checks = []
     try:
       with el.in_block(sub_block, sub_scope):
         frame = Frame(
@@ -1179,6 +1183,7 @@ def try_call_modular(
 
         raw_tpl = _pack_out(raw_out)
     finally:
+      el._pending_gather_checks = caller_checks
       for lex_env, nm, orig_val in reversed(saved_lex_overrides):
         lex_env[nm] = orig_val
 
@@ -1202,6 +1207,15 @@ def try_call_modular(
 
     if not has_arr and not buf_results_list:
       raise _ModularBailout("pure_scalar")
+
+    # Keep alternative consumers in the caller while gather checks
+    # depend on its iteration domain. Both branches can then fuse before
+    # outlining. A one-sided validation guard has no alternative consumer.
+    if any(isinstance(st, ir.If) and st.then and st.orelse for st in sub_block) and any(
+      (not check.satisfied or check.guard_dims) and id(el.block) not in check.satisfied_blocks
+      for check in caller_checks
+    ):
+      raise _ModularBailout("conditional_gather")
 
     sub_param_uids = {p.uid for p in sub_params}
     if not _check_sub_soundness_and_cost(

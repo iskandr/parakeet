@@ -1479,30 +1479,18 @@ def scaled_dot_product_attention(
     sc = scale
   scaled = np.matmul(q_acc, np.swapaxes(k_acc, -1, -2)) * sc
   if is_causal:
-    allowed = np.arange(k.shape[-2])[None, :] <= np.arange(q.shape[-2])[:, None]
+    allowed = _nn._causal_mask(q.shape[-2], k.shape[-2])
     scaled = np.where(allowed, scaled, -np.inf)
-    peak = np.max(scaled, axis=-1, keepdims=True)
-    e = np.exp(scaled - peak)
-    out = np.matmul(e / np.sum(e, axis=-1, keepdims=True), v_acc)
-    return Tensor(out.astype(out_dt) if out.dtype != out_dt else out)
+  elif attn_mask is not None:
+    m = attn_mask.values
+    if m.dtype == np.bool_:
+      scaled = np.where(m, scaled, -np.inf)
+    else:
+      scaled = scaled + _acc_array(m)
   if attn_mask is None:
-    peak = np.max(scaled, axis=-1, keepdims=True)
-    e = np.exp(scaled - peak)
-    out = np.matmul(e / np.sum(e, axis=-1, keepdims=True), v_acc)
-    return Tensor(out.astype(out_dt) if out.dtype != out_dt else out)
-  m = attn_mask.values
-  if m.dtype == np.bool_:
-    scaled = np.where(m, scaled, -np.inf)
-    peak = np.max(scaled, axis=-1, keepdims=True)
-    e = np.exp(scaled - np.where(peak == -np.inf, 0, peak))
-    total = np.sum(e, axis=-1, keepdims=True)
-    out = np.matmul(e / np.where(total == 0, 1, total), v_acc)
-    return Tensor(out.astype(out_dt) if out.dtype != out_dt else out)
-  scaled = scaled + _acc_array(m)
-  peak = np.max(scaled, axis=-1, keepdims=True)
-  e = np.exp(scaled - np.where(peak == -np.inf, 0, peak))
-  total = np.sum(e, axis=-1, keepdims=True)
-  out = np.matmul(e / np.where(total == 0, 1, total), v_acc)
+    out = np.matmul(_nn.softmax(scaled, axis=-1), v_acc)
+  else:
+    out = np.matmul(_nn._masked_softmax(scaled), v_acc)
   return Tensor(out.astype(out_dt) if out.dtype != out_dt else out)
 
 
