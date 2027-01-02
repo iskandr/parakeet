@@ -2,7 +2,7 @@
 
 <a id="overview"></a>
 
-Parakeet v2.7.0 was measured on an NVIDIA A100 and a 32-core CPU.
+Parakeet v2.8.0 was measured on an NVIDIA A100 and a 32-core CPU.
 Bars show median warm times. Each dot is one call. Lower is faster.
 
 [Full results](benchmark-results.md){ .md-button }
@@ -55,13 +55,13 @@ Bars show median warm times. Each dot is one call. Lower is faster.
 
     ![Sparse PageRank](assets/release/pagerank-pagerank_100k.svg)
 
-=== "3D stencil"
+=== "Poisson sweep"
 
-    Compute a value and its directional derivative on a grid where each
-    cell depends on three earlier neighbors.
+    Run one Gauss-Seidel sweep on a 3D grid. Measure how a residual
+    perturbation changes the far corner.
     [With and without derivatives](benchmark-results.md#19-n-dimensional-causal-wavefronts)
 
-    ![3D stencil with a directional derivative](assets/release/wavefront_stencils-jvp_3d.svg)
+    ![3D Poisson sweep with a directional derivative](assets/release/wavefront_stencils-jvp_3d.svg)
 
 ## Data processing
 

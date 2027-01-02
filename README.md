@@ -203,7 +203,7 @@ CPU with a warning, use `with par.options(device_fallback="warn"): ...`.
 Benchmarks
 ==========
 
-The [v2.7.0 release report](https://rubinsteyn.com/parakeet/release-benchmarks/)
+The [v2.8.0 release report](https://rubinsteyn.com/parakeet/release-benchmarks/)
 compares 12 workloads on an NVIDIA A100 and a 32-core CPU.
 For exact nearest-neighbor search, storing every pairwise feature difference
 would take 77 GB. Parakeet keeps only the closest match for each query.
