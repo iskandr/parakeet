@@ -1529,7 +1529,7 @@ class _Bufferizer:
       _row_major_strides(src.shape) if export.strides is None else tuple(self._lower_expr(st) for st in export.strides)
     )
     same_layout = (
-      _expr_eq(src.offset, offset)
+      (_expr_eq(src.offset, offset) or (_is_const(src.offset, 0) and _is_const(offset, 0)))
       and len(strides) == len(src.strides)
       and all(_expr_eq(a, b) for a, b in zip(src.strides, strides))
     )
@@ -1665,7 +1665,17 @@ class _Bufferizer:
     block_last_use: dict[int, int] | None = None,
     block_exit_live: set[int] | None = None,
     idx_offset: int = 0,
+    continuation: list[ssa.Stmt] | None = None,
   ) -> list[ir.Stmt]:
+    def remaining(start: int) -> list[ssa.Stmt] | None:
+      # Single-execution regions share the caller's continuation. A loop
+      # may revisit earlier writes, so its local suffix is insufficient.
+      if top_level:
+        return self.ssa_fn.body[idx_offset + start :]
+      if continuation is not None:
+        return block[start:] + continuation
+      return None
+
     out: list[ir.Stmt] = []
     cur_last_use = self.last_use if top_level else block_last_use
     cur_exit_live = self.exit_live if top_level else block_exit_live
@@ -1690,7 +1700,7 @@ class _Bufferizer:
         )
 
       elif isinstance(s, ssa.BridgeToBuf):
-        self._export_tensor(s, block[idx + 1 :] if top_level else None, scope, out)
+        self._export_tensor(s, remaining(idx + 1), scope, out)
 
       elif isinstance(s, ssa.LiteralTensor):
         assert isinstance(s.result.ty, TensorType)
@@ -2427,7 +2437,7 @@ class _Bufferizer:
             out.append(ir.Assign(sv, val_e))
 
       elif isinstance(s, ssa.Checkpoint):
-        out.extend(self._lower_block(s.body, scope, top_level=False))
+        out.extend(self._lower_block(s.body, scope, continuation=remaining(idx + 1)))
         for r, y in zip(s.results, s.yields):
           if r.is_tensor:
             assert isinstance(y, ssa.Val)
@@ -2437,7 +2447,7 @@ class _Bufferizer:
             out.append(ir.Assign(sv, _cast_if_needed(self._lower_expr(y), r.dtype)))
 
       elif isinstance(s, ssa.CustomAD):
-        out.extend(self._lower_block(s.primal_body, scope, top_level=False))
+        out.extend(self._lower_block(s.primal_body, scope, continuation=remaining(idx + 1)))
         pairs_cad = list(zip((*s.outputs, *s.residuals), (*s.primal_yields, *s.residual_yields)))
         for r, y in pairs_cad:
           if not r.is_tensor:

@@ -1915,3 +1915,33 @@ def test_defining_export_owns_original_storage_after_rebinding():
   lowered = verify_ir(bufferize_ssa_to_ir(fn))
   assert dst not in lowered.scope.owned
   assert _compile_and_run_scalar_ir_fn(lowered) == 3.0
+
+
+@pytest.mark.parametrize("rewrite", [True, False])
+def test_checkpoint_export_accounts_for_writes_after_the_region(rewrite):
+  n = ir.Const(2, Int64)
+  ty = TensorType(Float64, (n,))
+  src, dst = ir.Var("src", BufType(Float64)), ir.Var("dst", BufType(Float64))
+  a, x, y, saved = (ssa.Val(name, ty) for name in ("a", "x", "y", "saved"))
+  body = [
+    ssa.LiteralTensor(ssa.Val("storage", ty), backing_buf=src),
+    ssa.Map((n,), (ir.Var("i", Int64),), [], (a,), (ir.Const(1.0, Float64),)),
+    ssa.BridgeToBuf(a, src),
+    ssa.BridgeFromBuf(x, src),
+    ssa.Checkpoint([ssa.BridgeToBuf(x, dst, define_buf=True), ssa.BridgeFromBuf(y, dst)], (saved,), (y,)),
+  ]
+  if rewrite:
+    b = ssa.Val("b", ty)
+    body.extend(
+      [
+        ssa.Map((n,), (ir.Var("j", Int64),), [], (b,), (ir.Const(2.0, Float64),)),
+        ssa.BridgeToBuf(b, src),
+      ]
+    )
+  result = ssa.Val("result", Float64)
+  body.append(ssa.Const(result, TensorGet(saved, (ops.ZERO,))))
+  fn = ssa.Function("checkpoint_export", [], body, [result])
+  verify_ssa(fn, allow_legacy=False)
+  lowered = verify_ir(bufferize_ssa_to_ir(fn))
+  assert any(isinstance(s, ir.Assign) and s.var is dst for s in lowered.body) == (not rewrite)
+  assert _compile_and_run_scalar_ir_fn(lowered) == 1.0

@@ -1208,6 +1208,15 @@ def try_call_modular(
     if not has_arr and not buf_results_list:
       raise _ModularBailout("pure_scalar")
 
+    # A conditional consumer can leave a deferred gather only partly
+    # evaluated. Keep the branch in its caller so bounds checks and the
+    # consuming loop can fuse before repeated blocks are outlined.
+    if any(isinstance(st, ir.If) for st in sub_block) and any(
+      (not check.satisfied or check.guard_dims) and id(el.block) not in check.satisfied_blocks
+      for check in caller_checks
+    ):
+      raise _ModularBailout("conditional_gather")
+
     sub_param_uids = {p.uid for p in sub_params}
     if not _check_sub_soundness_and_cost(
       sub_block,

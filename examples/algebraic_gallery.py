@@ -481,11 +481,11 @@ def mamba2_ssd(q, k, v, a):
 # --8<-- [start:causal_attention_numpy]
 @par.jit
 def causal_attention_numpy(q, k, v):
-  T = q.shape[-2]
-  idx = np.arange(T)
-  mask = idx[:, None] >= idx[None, :]
+  if k.shape[-2] == 0:
+    return np.zeros(q.shape[:-1] + (v.shape[-1],), dtype=q.dtype)
+  mask = np.arange(q.shape[-2])[:, None] >= np.arange(k.shape[-2])[None, :]
   scale = np.float32(1.0 / np.sqrt(np.float32(q.shape[-1])))
-  s = np.where(mask, np.matmul(q, np.swapaxes(k, -1, -2)) * scale, np.float32(-1e9))
+  s = np.where(mask, np.matmul(q, np.swapaxes(k, -1, -2)) * scale, -np.inf)
   e = np.exp(s - np.max(s, axis=-1, keepdims=True))
   return np.matmul(e / np.sum(e, axis=-1, keepdims=True), v)
 
@@ -505,13 +505,13 @@ def causal_attention_helpers(q, k, v):
 # --8<-- [start:causal_attention_comp]
 @par.jit
 def causal_attention_comp(q, k, v):
-  T = q.shape[-2]
-  idx = np.arange(T)
-  mask = idx[:, None] >= idx[None, :]
+  if k.shape[-2] == 0:
+    return np.zeros(q.shape[:-1] + (v.shape[-1],), dtype=q.dtype)
+  mask = np.arange(q.shape[-2])[:, None] >= np.arange(k.shape[-2])[None, :]
   scale = np.float32(1.0 / np.sqrt(np.float32(q.shape[-1])))
 
   def one_head(qh, kh, vh):
-    s = np.where(mask, (qh @ kh.T) * scale, np.float32(-1e9))
+    s = np.where(mask, (qh @ kh.T) * scale, -np.inf)
     e = np.exp(s - np.max(s, axis=-1, keepdims=True))
     return (e / np.sum(e, axis=-1, keepdims=True)) @ vh
 
@@ -531,16 +531,17 @@ def causal_attention_loop(q, k, v):
     for h in range(H):
       for i in range(T):
         m = -np.inf
-        for j in range(i + 1):
+        for j in range(min(i + 1, k.shape[-2])):
           score = np.sum(q[b, h, i] * k[b, h, j]) * scale
           if score > m:
             m = score
         denom = 0.0
-        for j in range(i + 1):
+        for j in range(min(i + 1, k.shape[-2])):
           w = np.exp(np.sum(q[b, h, i] * k[b, h, j]) * scale - m)
           denom += w
           out[b, h, i] += w * v[b, h, j]
-        out[b, h, i] /= denom
+        if denom > 0:
+          out[b, h, i] /= denom
   return out
 
 
@@ -550,13 +551,13 @@ def causal_attention_loop(q, k, v):
 # --8<-- [start:causal_attention_par]
 @par.jit
 def causal_attention_par(q, k, v):
-  T = q.shape[-2]
-  idx = np.arange(T)
-  mask = idx[:, None] >= idx[None, :]
+  if k.shape[-2] == 0:
+    return np.zeros(q.shape[:-1] + (v.shape[-1],), dtype=q.dtype)
+  mask = np.arange(q.shape[-2])[:, None] >= np.arange(k.shape[-2])[None, :]
   scale = np.float32(1.0 / np.sqrt(np.float32(q.shape[-1])))
 
   def one_head(qh, kh, vh):
-    s = np.where(mask, (qh @ kh.T) * scale, np.float32(-1e9))
+    s = np.where(mask, (qh @ kh.T) * scale, -np.inf)
     e = np.exp(s - np.max(s, axis=-1, keepdims=True))
     return (e / np.sum(e, axis=-1, keepdims=True)) @ vh
 
