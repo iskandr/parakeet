@@ -27,7 +27,7 @@
     
     
       
-        <title>Data-parallel optimization - Parakeet v2.7.0</title>
+        <title>Data-parallel optimization - Parakeet v2.8.0</title>
       
     
     
@@ -98,7 +98,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v2.7.0" class="md-header__button md-logo" aria-label="Parakeet v2.7.0" data-md-component="logo">
+    <a href=".." title="Parakeet v2.8.0" class="md-header__button md-logo" aria-label="Parakeet v2.8.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -112,7 +112,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v2.7.0
+            Parakeet v2.8.0
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -406,13 +406,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v2.7.0" class="md-nav__button md-logo" aria-label="Parakeet v2.7.0" data-md-component="logo">
+    <a href=".." title="Parakeet v2.8.0" class="md-nav__button md-logo" aria-label="Parakeet v2.8.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v2.7.0
+    Parakeet v2.8.0
   </label>
   
     <div class="md-nav__source">
@@ -2405,7 +2405,7 @@ elaborator:</p>
 <hr />
 <h3 id="checking-a-specialization">Checking a specialization<a class="headerlink" href="#checking-a-specialization" title="Permanent link">&para;</a></h3>
 <p>Use <a href="../api/#parakeet.inspect_algebraic_properties"><code>par.inspect_algebraic_properties</code></a>
-to see which laws the compiler inferred. Use <a href="https://github.com/iskandr/parakeet/blob/v2.7.0/parakeet/testing.py#L125"><code>check</code></a>
+to see which laws the compiler inferred. Use <a href="https://github.com/iskandr/parakeet/blob/v2.8.0/parakeet/testing.py#L125"><code>check</code></a>
 to compare a specific call with Python on each selected backend.</p>
 <div class="highlight"><pre><span></span><code><a id="__codelineno-2-1" name="__codelineno-2-1" href="#__codelineno-2-1"></a><span class="kn">import</span><span class="w"> </span><span class="nn">numpy</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">np</span>
 <a id="__codelineno-2-2" name="__codelineno-2-2" href="#__codelineno-2-2"></a><span class="kn">import</span><span class="w"> </span><span class="nn">parakeet</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">par</span>
@@ -2425,7 +2425,7 @@ to compare a specific call with Python on each selected backend.</p>
 The check compares return types, values and changes to positional array
 arguments. It executes the function several times, so avoid external side
 effects. Repeat it for the shapes, dtypes and boundary cases that matter.</p>
-<p>For indexed updates, <a href="https://github.com/iskandr/parakeet/blob/v2.7.0/parakeet/lib/numpy_lib.py#L1961">the compiler checks the stored result</a>
+<p>For indexed updates, <a href="https://github.com/iskandr/parakeet/blob/v2.8.0/parakeet/lib/numpy_lib.py#L1961">the compiler checks the stored result</a>
 including any conversion back to the destination dtype. A floating-point
 update to an integer array can lose a fraction at each store. Combining
 partial results in a different order can therefore change the answer.</p>

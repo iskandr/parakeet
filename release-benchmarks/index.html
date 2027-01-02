@@ -27,7 +27,7 @@
     
     
       
-        <title>Highlights - Parakeet v2.7.0</title>
+        <title>Highlights - Parakeet v2.8.0</title>
       
     
     
@@ -98,7 +98,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v2.7.0" class="md-header__button md-logo" aria-label="Parakeet v2.7.0" data-md-component="logo">
+    <a href=".." title="Parakeet v2.8.0" class="md-header__button md-logo" aria-label="Parakeet v2.8.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -112,7 +112,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v2.7.0
+            Parakeet v2.8.0
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -406,13 +406,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v2.7.0" class="md-nav__button md-logo" aria-label="Parakeet v2.7.0" data-md-component="logo">
+    <a href=".." title="Parakeet v2.8.0" class="md-nav__button md-logo" aria-label="Parakeet v2.8.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v2.7.0
+    Parakeet v2.8.0
   </label>
   
     <div class="md-nav__source">
@@ -1534,6 +1534,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#compiler-measurements" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Compiler measurements
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1847,6 +1858,17 @@
   
 </li>
       
+        <li class="md-nav__item">
+  <a href="#compiler-measurements" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Compiler measurements
+      
+    </span>
+  </a>
+  
+</li>
+      
     </ul>
   
 </nav>
@@ -1917,7 +1939,7 @@
 
 <h1 id="release-benchmarks">Release benchmarks<a class="headerlink" href="#release-benchmarks" title="Permanent link">&para;</a></h1>
 <p><a id="overview"></a></p>
-<p>Parakeet v2.7.0 was measured on an NVIDIA A100 and a 32-core CPU.
+<p>Parakeet v2.8.0 was measured on an NVIDIA A100 and a 32-core CPU.
 Bars show median warm times. Each dot is one call. Lower is faster.</p>
 <p><a class="md-button" href="../benchmark-results/">Full results</a>
 <a class="md-button" href="../benchmark-results/#cold-compile-times-first-call-vs-warmed-runtime">First-call costs</a>
@@ -1947,7 +1969,7 @@ Each step includes backpropagation and an Adam update.
 </div>
 </div>
 <h2 id="numerical-computing">Numerical computing<a class="headerlink" href="#numerical-computing" title="Permanent link">&para;</a></h2>
-<div class="tabbed-set tabbed-alternate" data-tabs="2:3"><input checked="checked" id="__tabbed_2_1" name="__tabbed_2" type="radio" /><input id="__tabbed_2_2" name="__tabbed_2" type="radio" /><input id="__tabbed_2_3" name="__tabbed_2" type="radio" /><div class="tabbed-labels"><label for="__tabbed_2_1">Lorenz trajectories</label><label for="__tabbed_2_2">PageRank</label><label for="__tabbed_2_3">3D stencil</label></div>
+<div class="tabbed-set tabbed-alternate" data-tabs="2:3"><input checked="checked" id="__tabbed_2_1" name="__tabbed_2" type="radio" /><input id="__tabbed_2_2" name="__tabbed_2" type="radio" /><input id="__tabbed_2_3" name="__tabbed_2" type="radio" /><div class="tabbed-labels"><label for="__tabbed_2_1">Lorenz trajectories</label><label for="__tabbed_2_2">PageRank</label><label for="__tabbed_2_3">Poisson sweep</label></div>
 <div class="tabbed-content">
 <div class="tabbed-block">
 <p>Advance 1M independent trajectories through 500 Runge–Kutta steps.
@@ -1962,10 +1984,10 @@ from its incoming neighbors.
 <p><img alt="Sparse PageRank" src="../assets/release/pagerank-pagerank_100k.svg" /></p>
 </div>
 <div class="tabbed-block">
-<p>Compute a value and its directional derivative on a grid where each
-cell depends on three earlier neighbors.
+<p>Run one Gauss-Seidel sweep on a 3D grid. Measure how a residual
+perturbation changes the far corner.
 <a href="../benchmark-results/#19-n-dimensional-causal-wavefronts">With and without derivatives</a></p>
-<p><img alt="3D stencil with a directional derivative" src="../assets/release/wavefront_stencils-jvp_3d.svg" /></p>
+<p><img alt="3D Poisson sweep with a directional derivative" src="../assets/release/wavefront_stencils-jvp_3d.svg" /></p>
 </div>
 </div>
 </div>
@@ -2014,6 +2036,12 @@ time steps and average over latitude.
 </div>
 </div>
 </div>
+<h2 id="compiler-measurements">Compiler measurements<a class="headerlink" href="#compiler-measurements" title="Permanent link">&para;</a></h2>
+<p>The <a href="../benchmark-results/#compiler-measurements">appendix</a> compares
+<a href="../benchmark-results/#17-distributive-index-network-planning">planning choices</a>,
+<a href="../benchmark-results/#20-dictionary-label-comparisons">dictionary layouts</a>,
+<a href="../benchmark-results/#scaling-exact-1-nn-with-reference-count">tiling</a> and
+<a href="../benchmark-results/#cold-compile-times-first-call-vs-warmed-runtime">shape reuse</a>.</p>
 <p><a href="../benchmark-results/">All measurements</a> · <a href="../benchmark-results/#multi-gpu-architecture-scaling-a100-h100-h200-b200">GPU generations</a> · <a href="../benchmarks-archive/">Earlier releases</a></p>
 
 

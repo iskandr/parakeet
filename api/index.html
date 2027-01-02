@@ -27,7 +27,7 @@
     
     
       
-        <title>API - Parakeet v2.7.0</title>
+        <title>API - Parakeet v2.8.0</title>
       
     
     
@@ -98,7 +98,7 @@
 
 <header class="md-header md-header--shadow md-header--lifted" data-md-component="header">
   <nav class="md-header__inner md-grid" aria-label="Header">
-    <a href=".." title="Parakeet v2.7.0" class="md-header__button md-logo" aria-label="Parakeet v2.7.0" data-md-component="logo">
+    <a href=".." title="Parakeet v2.8.0" class="md-header__button md-logo" aria-label="Parakeet v2.8.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
@@ -112,7 +112,7 @@
       <div class="md-header__ellipsis">
         <div class="md-header__topic">
           <span class="md-ellipsis">
-            Parakeet v2.7.0
+            Parakeet v2.8.0
           </span>
         </div>
         <div class="md-header__topic" data-md-component="header-topic">
@@ -406,13 +406,13 @@
 
 <nav class="md-nav md-nav--primary md-nav--lifted" aria-label="Navigation" data-md-level="0">
   <label class="md-nav__title" for="__drawer">
-    <a href=".." title="Parakeet v2.7.0" class="md-nav__button md-logo" aria-label="Parakeet v2.7.0" data-md-component="logo">
+    <a href=".." title="Parakeet v2.8.0" class="md-nav__button md-logo" aria-label="Parakeet v2.8.0" data-md-component="logo">
       
   
   <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M12 8a3 3 0 0 0 3-3 3 3 0 0 0-3-3 3 3 0 0 0-3 3 3 3 0 0 0 3 3m0 3.54C9.64 9.35 6.5 8 3 8v11c3.5 0 6.64 1.35 9 3.54 2.36-2.19 5.5-3.54 9-3.54V8c-3.5 0-6.64 1.35-9 3.54"/></svg>
 
     </a>
-    Parakeet v2.7.0
+    Parakeet v2.8.0
   </label>
   
     <div class="md-nav__source">
@@ -12518,7 +12518,7 @@ and includes the time spent waiting for the compiler's parallel workers.</p>
 
     </div>
 
-</div><p>Use this <a href="https://github.com/iskandr/parakeet/blob/v2.7.0/parakeet/compilation.py#L112">context manager</a>
+</div><p>Use this <a href="https://github.com/iskandr/parakeet/blob/v2.8.0/parakeet/compilation.py#L112">context manager</a>
 to measure how much compilation a call triggers. For a compiled function
 <code>f</code>, the first block can include specialization and device preparation.
 Calling it again with the same input types usually reuses both.</p>
@@ -12781,13 +12781,13 @@ Use <code>combined_compile_ms</code> for the total across the lifetime of that s
 For a single call or a group of calls, use
 <a href="#parakeet.measure_compilation"><code>par.measure_compilation</code></a>.</p>
 <p>Two functions with different specializations can still share some build
-work. With GCC or Clang, the CPU backend can <a href="https://github.com/iskandr/parakeet/blob/v2.7.0/parakeet/backends/toolchain.py#L706">reuse compiled <code>-O3</code> runtime support</a>
+work. With GCC or Clang, the CPU backend can <a href="https://github.com/iskandr/parakeet/blob/v2.8.0/parakeet/backends/toolchain.py#L706">reuse compiled <code>-O3</code> runtime support</a>
 (slab allocator, runtime allocation/release helpers, parallel radix <code>argsort</code>, finite checks, and incremental dense/micro
 GEMM/GEMV and outlined Jacobi SVD/eigh support compiled on demand) alongside a single unified, header-trimmed precompiled
 header while keeping each module's buffers, locks and counters separate.
 Multi-worker CPU specializations also split (when non-trivial or reusing cached workers, including loop-free dispatch entries
 <code>&gt;= 8 KiB</code>) into a cold orchestration unit plus
-<a href="https://github.com/iskandr/parakeet/blob/v2.7.0/parakeet/backends/toolchain.py#L863">alpha-canonical per-worker <code>.o</code> objects</a>
+<a href="https://github.com/iskandr/parakeet/blob/v2.8.0/parakeet/backends/toolchain.py#L863">alpha-canonical per-worker <code>.o</code> objects</a>
 compiled in parallel at full <code>-O3 -march=native</code> (batching large sets of small cache-missed workers) and reused across shapes and
 model depths that share the same compiler, flags and runtime code.
 Each call still reads its own thread settings. To measure a cold build, start a new process with an empty <code>PARAKEET_CACHE_DIR</code> before
@@ -12796,7 +12796,7 @@ importing Parakeet.</p>
 multi-array expressions on the first elaboration pass without restarts. If a
 loop still indexes several arrays formed by earlier expressions, the compiler
 can discover them together before it restarts elaboration.
-<a href="https://github.com/iskandr/parakeet/blob/v2.7.0/parakeet/frontend/arrays.py#L310">This optimization</a>
+<a href="https://github.com/iskandr/parakeet/blob/v2.8.0/parakeet/frontend/arrays.py#L310">This optimization</a>
 preserves the values the arrays held when they were created, including
 when the loop mutates an input.</p>
 <hr />
@@ -17130,7 +17130,7 @@ boolean mask can exclude more keys. A row with no allowed keys returns zeros.</p
 <p>For <a href="#parakeet.nn.layer_norm">layer normalization</a> and
 <a href="#parakeet.nn.rms_norm">RMS normalization</a>, a vector parameter indexes
 the selected axis. On a 2 × 3 input, <code>axis=0</code> takes a length-two gain,
-one scale per row. <a href="https://github.com/iskandr/parakeet/blob/v2.7.0/parakeet/nn.py#L55">Implementation</a>.</p>
+one scale per row. <a href="https://github.com/iskandr/parakeet/blob/v2.8.0/parakeet/nn.py#L55">Implementation</a>.</p>
 
 
 <div class="doc doc-object doc-module">
@@ -18618,7 +18618,7 @@ sharing a leading domain shape <code>shape</code>.</p>
 offsets. For example, <code>["AC", "", "T"]</code> yields the bytes <code>b"ACT"</code> and
 offsets <code>[0, 2, 2, 3]</code>. Lists that mix strings and bytes retain the
 original byte values. A non-ASCII string reports the position inside
-the offending row. <a href="https://github.com/iskandr/parakeet/blob/v2.7.0/parakeet/frontend/signature.py#L695">Input conversion</a>.</p>
+the offending row. <a href="https://github.com/iskandr/parakeet/blob/v2.8.0/parakeet/frontend/signature.py#L695">Input conversion</a>.</p>
 
 
 <div class="doc doc-object doc-class">
@@ -18795,7 +18795,7 @@ known at runtime always returns dense uint8 values, including for step 1.</p>
 
     </div>
 
-</div><p>A <a href="https://github.com/iskandr/parakeet/blob/v2.7.0/parakeet/packed.py">packed slice</a>
+</div><p>A <a href="https://github.com/iskandr/parakeet/blob/v2.8.0/parakeet/packed.py">packed slice</a>
 with a fixed unit step shares the original storage. A compiled slice
 whose step is supplied at runtime returns unpacked values even for step
 one. For example, <code>view[::-2]</code> reads every other item in reverse order.
