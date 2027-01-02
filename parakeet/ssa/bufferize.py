@@ -645,6 +645,47 @@ def _compute_last_use(fn: ssa.Function, ancestors: dict[int, set[int]]) -> dict[
 # ---------------------------------------------------------------------------
 
 
+def _loads_inputs_only(fn: ir.Function) -> bool:
+  """Prove that no input pointer is written, returned or passed on to another operation."""
+  params = {v.uid for v in fn.params if isinstance(v, ir.Var) and isinstance(v.type, BufType)}
+  if any(isinstance(v, ir.ArrayParam) for v in fn.params):
+    return False
+
+  def escapes(e: ir.Expr) -> bool:
+    if isinstance(e, ir.Load):
+      return escapes(e.index)
+    if isinstance(e, ir.Var):
+      return e.uid in params
+    return any(escapes(c) for c in ir.children(e))
+
+  if any(not isinstance(v, ir.Var) or v.uid in params for v in fn.results):
+    return False
+  for st in ir.walk_stmts(fn.body):
+    if any(v.uid in params for v in ir.stmt_defs(st)) or any(escapes(e) for e in ir.stmt_exprs(st)):
+      return False
+  return True
+
+
+def _runtime_calls_use_local_buffers(block: list[ir.Stmt]) -> bool:
+  """Only allow impure runtime calls on buffers allocated earlier in the same block."""
+  local: set[int] = set()
+  for st in block:
+    for expr in ir.stmt_exprs(st):
+      for e in ir.walk_expr(expr):
+        if isinstance(e, ir.RtCall) and not e.pure:
+          buffers = {v.uid for v in ir.walk_expr(e) if isinstance(v, ir.Var) and isinstance(v.type, BufType)}
+          if not buffers or not buffers <= local:
+            return False
+    for child in ir.sub_blocks(st):
+      if not _runtime_calls_use_local_buffers(child):
+        return False
+      local.difference_update(v.uid for sub in ir.walk_stmts(child) for v in ir.stmt_defs(sub))
+    local.difference_update(v.uid for v in ir.stmt_defs(st))
+    if isinstance(st, ir.Alloc):
+      local.add(st.var.uid)
+  return True
+
+
 class _Bufferizer:
   def __init__(self, ssa_fn: ssa.Function, *, preserve_stop_grad: bool = False, is_subfunction: bool = False) -> None:
     self.ssa_fn = ssa_fn
@@ -653,6 +694,7 @@ class _Bufferizer:
     self._sub_buf_params_abi: dict[int, tuple[ir.Expr, tuple[ir.Expr, ...], tuple[ir.Expr, ...], bool]] = {}
     self._bufferized_subs: list[ir.Function] = []
     self._top_sub_remap: dict[int, int] = {}
+    self._load_only_subs: dict[int, bool] = {}
     has_top_liveness_need = any(
       type(s) in (SetItem, SetSlice, ssa.Scatter, ssa.ForRange, ssa.While, ssa.If, ssa.BridgeToBuf)
       or (
@@ -1495,7 +1537,10 @@ class _Bufferizer:
       elif isinstance(st, (SetItem, SetSlice, ssa.Scatter, ssa.CallSub)):
         return True
       elif isinstance(st, ssa.LegacyStmt):
+        checked_calls = False
         for lst in ir.walk_stmts([st.stmt]):
+          if any(_may_alias_buf(v.uid) for v in ir.stmt_defs(lst) if isinstance(v.type, BufType)):
+            return True
           if isinstance(lst, ir.Store):
             if _may_alias_buf(lst.buf.uid):
               return True
@@ -1508,14 +1553,22 @@ class _Bufferizer:
           elif isinstance(lst, ir.Assign) and isinstance(lst.var.type, BufType):
             # Rebinding the live slot changes future reads. Copying its
             # pointer can also introduce a new name for a later write.
-            if lst.var.uid == buf_uid or any(
-              isinstance(e, ir.Var) and _may_alias_buf(e.uid) for e in ir.walk_expr(lst.value)
-            ):
+            if any(isinstance(e, ir.Var) and _may_alias_buf(e.uid) for e in ir.walk_expr(lst.value)):
               return True
-          elif isinstance(lst, ir.CallSub) or any(
+          elif isinstance(lst, ir.CallSub):
+            idx = lst.sub_idx
+            if not 0 <= idx < len(self._bufferized_subs):
+              return True
+            if idx not in self._load_only_subs:
+              self._load_only_subs[idx] = _loads_inputs_only(self._bufferized_subs[idx])
+            if not self._load_only_subs[idx]:
+              return True
+          if not checked_calls and any(
             isinstance(e, ir.RtCall) and not e.pure for expr in ir.stmt_exprs(lst) for e in ir.walk_expr(expr)
           ):
-            return True
+            checked_calls = True
+            if not _runtime_calls_use_local_buffers([st.stmt]):
+              return True
     return False
 
   def _export_tensor(

@@ -1945,3 +1945,38 @@ def test_checkpoint_export_accounts_for_writes_after_the_region(rewrite):
   lowered = verify_ir(bufferize_ssa_to_ir(fn))
   assert any(isinstance(s, ir.Assign) and s.var is dst for s in lowered.body) == (not rewrite)
   assert _compile_and_run_scalar_ir_fn(lowered) == 1.0
+
+
+def test_export_call_effects_distinguish_reads_writes_and_pointer_escapes():
+  from parakeet.ssa.bufferize import _Bufferizer
+
+  arg, out, buf = (ir.Var(name, BufType(Float64)) for name in ("arg", "out", "buf"))
+  read = ir.Load(arg, ops.ZERO)
+  call = ssa.LegacyStmt(ir.CallSub(0, (buf,), (out,)))
+  for extra, result, unsafe in [
+    ([], out, False),
+    ([ir.Store(arg, ops.ZERO, read)], out, True),
+    ([], arg, True),
+    ([ir.Assign(ir.Var("alias", arg.type), arg)], out, True),
+  ]:
+    lower = _Bufferizer(ssa.Function("caller", [], [], []))
+    body = [ir.Alloc(out, ops.ONE), ir.Store(out, ops.ZERO, read), *extra]
+    lower._bufferized_subs.append(ir.Function("callee", [arg], body, [result], ir.Scope("fn")))
+    assert lower._buf_may_be_written_in(buf.uid, [call]) == unsafe
+
+
+def test_export_runtime_call_needs_local_allocations_on_every_path():
+  from parakeet.ssa.bufferize import _Bufferizer
+
+  buf, tmp = (ir.Var(name, BufType(Float64)) for name in ("buf", "tmp"))
+  lower = _Bufferizer(ssa.Function("caller", [], [], []))
+  use = ir.Assign(ir.Var("status", Int64), ir.RtCall("update", (tmp,), Int64, pure=False))
+  alloc = ir.Alloc(tmp, ops.ONE)
+  for prefix, unsafe in [
+    ([alloc], False),
+    ([], True),
+    ([ir.If(ops.TRUE, [alloc], [])], True),
+    ([alloc, ir.Assign(tmp, buf)], True),
+  ]:
+    region = ssa.LegacyStmt(ir.If(ops.TRUE, [*prefix, use], []))
+    assert lower._buf_may_be_written_in(buf.uid, [region]) == unsafe
