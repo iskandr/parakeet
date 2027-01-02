@@ -135,7 +135,7 @@ Proven laws directly unlock parallel execution for custom [`par.reduce`](api.md#
 ### Checking a specialization
 
 Use [`par.inspect_algebraic_properties`](api.md#parakeet.inspect_algebraic_properties)
-to see which laws the compiler inferred. Use [`check`](https://github.com/iskandr/parakeet/blob/v2.6.0/parakeet/testing.py#L125)
+to see which laws the compiler inferred. Use [`check`](https://github.com/iskandr/parakeet/blob/v2.7.0/parakeet/testing.py#L125)
 to compare a specific call with Python on each selected backend.
 
 ```python
@@ -158,6 +158,11 @@ Subtraction fails associativity. For example, `(3 - 2) - 1` gives 0 and
 The check compares return types, values and changes to positional array
 arguments. It executes the function several times, so avoid external side
 effects. Repeat it for the shapes, dtypes and boundary cases that matter.
+
+For indexed updates, [the compiler checks the stored result](https://github.com/iskandr/parakeet/blob/v2.7.0/parakeet/lib/numpy_lib.py#L1961)
+including any conversion back to the destination dtype. A floating-point
+update to an integer array can lose a fraction at each store. Combining
+partial results in a different order can therefore change the answer.
 
 Fusion checks the actual combiner and its domain assumptions. For instance,
 factoring a fractional power requires evidence that its base is positive.

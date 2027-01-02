@@ -14,8 +14,7 @@ import math
 import threading
 from collections import Counter
 from collections.abc import Callable
-from dataclasses import dataclass, is_dataclass
-from dataclasses import fields as dc_fields
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -5366,36 +5365,16 @@ def _is_static_record_leaf(val: Any) -> bool:
 
 
 def _flatten_runtime_result(val: Any) -> list[Any]:
-  if isinstance(val, tuple):
-    out: list[Any] = []
-    for item in val:
-      out.extend(_flatten_runtime_result(item))
-    return out
-  if is_dataclass(val) and not isinstance(val, type):
-    out = []
-    for f in dc_fields(val):
-      fv = getattr(val, f.name)
-      if _is_static_record_leaf(fv):
-        continue
-      out.extend(_flatten_runtime_result(fv))
-    return out
-  return [val]
+  from ..tree import tree_leaves
+
+  return [v for v in tree_leaves(val) if not _is_static_record_leaf(v)]
 
 
 def _structure_template(val: Any) -> Any:
-  """Return a container skeleton (tuples/dataclasses) with runtime leaves replaced by `_LEAF_SLOT`
-  so retaining a template across streaming chunks never pins DeviceArray / GPU allocations while
-  preserving static metadata fields (like `RaggedArray.arrow_format`)."""
-  if isinstance(val, tuple):
-    return tuple(_structure_template(item) for item in val)
-  if is_dataclass(val) and not isinstance(val, type):
-    return type(val)(
-      *(
-        fv if _is_static_record_leaf(fv) else _structure_template(fv)
-        for fv in (getattr(val, f.name) for f in dc_fields(val))
-      )
-    )
-  return _LEAF_SLOT
+  """Capture the container types and metadata without retaining device buffers."""
+  from ..tree import tree_map
+
+  return tree_map(lambda x: x if _is_static_record_leaf(x) else _LEAF_SLOT, val)
 
 
 def _materialize_host_leaf(val: Any) -> Any:
@@ -5408,18 +5387,40 @@ def _materialize_host_leaf(val: Any) -> Any:
 
 
 def _unflatten_runtime_result(template: Any, leaves: list[Any]) -> Any:
+  from ..tree import tree_map
+
   it = iter(leaves)
+  return tree_map(lambda x: next(it) if x is _LEAF_SLOT else x, template)
 
-  def _rebuild(node: Any) -> Any:
-    if node is _LEAF_SLOT:
-      return next(it)
-    if isinstance(node, tuple):
-      return tuple(_rebuild(item) for item in node)
-    if is_dataclass(node) and not isinstance(node, type):
-      return type(node)(*(_rebuild(getattr(node, f.name)) for f in dc_fields(node)))
-    return node
 
-  return _rebuild(template)
+class _MapResultAssembler:
+  """Reassemble chunk outputs along the map axis in compiled result order."""
+
+  def __init__(self, axis: int, extent: int) -> None:
+    self.axis = axis
+    self.extent = extent
+    self.template = None
+    self.arrays: list[np.ndarray] | None = None
+
+  def flatten(self, part: Any) -> list[Any]:
+    if self.template is None:
+      self.template = _structure_template(part)
+    return _flatten_runtime_result(part)
+
+  def write(self, start: int, stop: int, leaves: list[Any]) -> None:
+    host = [np.asarray(x) for x in leaves]
+    axis = self.axis
+    if self.arrays is None:
+      self.arrays = [np.empty((*x.shape[:axis], self.extent, *x.shape[axis + 1 :]), dtype=x.dtype) for x in host]
+    region = (slice(None),) * axis + (slice(start, stop),)
+    for dst, leaf in zip(self.arrays, host, strict=True):
+      if dst[region].shape != leaf.shape or dst.dtype != leaf.dtype:
+        raise ValueError("Inconsistent chunk shape or dtype in streamed map result")
+      dst[region] = leaf
+
+  def result(self) -> Any:
+    assert self.arrays is not None
+    return _unflatten_runtime_result(self.template, self.arrays)
 
 
 def _run_chunk_direct(jfn, chunk_args: tuple, backend_name: str):
@@ -5606,9 +5607,7 @@ def _run_map_two_stream(
   if pipe is None:
     return False, None
 
-  out_arr: np.ndarray | None = None
-  out_tuple: list[np.ndarray] | None = None
-  is_tuple_out: list[bool | None] = [None]
+  assembler = _MapResultAssembler(out_ax, extent)
   slot_keepalive: list[list[np.ndarray]] = [[], []]
   cur_plan = exec_plan
   cur_chunk_sz = chunk_sz
@@ -5641,10 +5640,8 @@ def _run_map_two_stream(
       for k, arg_idx in enumerate(sliced_indices):
         c_args[arg_idx] = slot.input_pinned[k]
     part = _run_chunk_direct(jfn, tuple(c_args), backend_name)
-    if is_tuple_out[0] is None:
-      is_tuple_out[0] = isinstance(part, tuple)
-    part_leaves = list(part) if isinstance(part, tuple) else [part]
-    for k, (leaf, (_shp, dt, _is_sc)) in enumerate(zip(part_leaves, all_specs[i])):
+    part_leaves = assembler.flatten(part)
+    for k, (leaf, (_shp, dt, _is_sc)) in enumerate(zip(part_leaves, all_specs[i], strict=True)):
       _write_leaf_to_staging_dptr(
         pipe,
         leaf,
@@ -5657,23 +5654,9 @@ def _run_map_two_stream(
     del part_leaves, part
 
   def _on_output_ready(i: int, host_out: Any) -> None:
-    nonlocal out_arr, out_tuple, delivered_stop, cur_plan, cur_chunk_sz, cur_budget
+    nonlocal delivered_stop, cur_plan, cur_chunk_sz, cur_budget
     s0, s1 = starts[i], stops[i]
-    sl_write = (slice(None),) * out_ax + (slice(s0, s1),)
-    sp = all_specs[i]
-    host_leaves = [host_out] if len(sp) == 1 else list(host_out)
-    if is_tuple_out[0]:
-      if out_tuple is None:
-        out_tuple = [
-          np.empty((*hl.shape[:out_ax], extent, *hl.shape[out_ax + 1 :]), dtype=hl.dtype) for hl in host_leaves
-        ]
-      for dst, hl in zip(out_tuple, host_leaves, strict=True):
-        dst[sl_write] = hl
-    else:
-      hl0 = host_leaves[0]
-      if out_arr is None:
-        out_arr = np.empty((*hl0.shape[:out_ax], extent, *hl0.shape[out_ax + 1 :]), dtype=hl0.dtype)
-      out_arr[sl_write] = hl0
+    assembler.write(s0, s1, [host_out] if len(all_specs[i]) == 1 else list(host_out))
     delivered_stop = s1
 
     if auto_mode and delivered_stop < extent:
@@ -5736,29 +5719,14 @@ def _run_map_two_stream(
     while rem_start < extent:
       rem_stop = min(rem_start + rem_chunk_sz, extent)
       part = _run_chunk_direct(jfn, _slice_args_axes(args, slice_axes, rem_start, rem_stop), backend_name)
-      sl_write = (slice(None),) * out_ax + (slice(rem_start, rem_stop),)
-      if isinstance(part, tuple):
-        leaves_part = [np.asarray(p) for p in part]
-        if out_tuple is None:
-          out_tuple = [
-            np.empty((*lp.shape[:out_ax], extent, *lp.shape[out_ax + 1 :]), dtype=lp.dtype) for lp in leaves_part
-          ]
-        for dst, lp in zip(out_tuple, leaves_part, strict=True):
-          dst[sl_write] = lp
-        del leaves_part
-      else:
-        part_np = np.asarray(part)
-        if out_arr is None:
-          out_arr = np.empty((*part_np.shape[:out_ax], extent, *part_np.shape[out_ax + 1 :]), dtype=part_np.dtype)
-        out_arr[sl_write] = part_np
-        del part_np
+      assembler.write(rem_start, rem_stop, assembler.flatten(part))
       del part
       _maybe_release_cuda_arenas(backend_name)
       rem_start = rem_stop
       if rem_start < extent:
         rem_chunk_sz, rem_budget = adapt_chunk_sz_fn(rem_chunk_sz, rem_budget)
 
-  return True, (tuple(out_tuple) if out_tuple is not None else out_arr)
+  return True, assembler.result()
 
 
 def _run_reduce_two_stream(
@@ -7034,34 +7002,18 @@ def run_with_vram_budget(
         )
         if used_2s:
           return res_2s
-      out_arr = None
-      out_tuple: list[np.ndarray] | None = None
+      assembler = _MapResultAssembler(out_ax, extent)
       start = 0
       while start < extent:
         stop = min(start + chunk_sz, extent)
         part = _run_chunk_direct(jfn, _slice_args_axes(args, slice_axes, start, stop), backend_name)
-        sl_write = (slice(None),) * out_ax + (slice(start, stop),)
-        if isinstance(part, tuple):
-          leaves_part = [np.asarray(p) for p in part]
-          if out_tuple is None:
-            out_tuple = [
-              np.empty((*lp.shape[:out_ax], extent, *lp.shape[out_ax + 1 :]), dtype=lp.dtype) for lp in leaves_part
-            ]
-          for dst, lp in zip(out_tuple, leaves_part, strict=True):
-            dst[sl_write] = lp
-          del leaves_part
-        else:
-          part_np = np.asarray(part)
-          if out_arr is None:
-            out_arr = np.empty((*part_np.shape[:out_ax], extent, *part_np.shape[out_ax + 1 :]), dtype=part_np.dtype)
-          out_arr[sl_write] = part_np
-          del part_np
+        assembler.write(start, stop, assembler.flatten(part))
         del part
         _maybe_release_cuda_arenas(backend_name)
         start = stop
         if start < extent:
           chunk_sz, budget = _adapt_chunk_sz(chunk_sz, budget)
-      return tuple(out_tuple) if out_tuple is not None else out_arr
+      return assembler.result()
 
     if mode == "reduce":
       assert isinstance(plan, _ReduceStreamPlan)

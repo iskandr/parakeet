@@ -645,6 +645,47 @@ def _compute_last_use(fn: ssa.Function, ancestors: dict[int, set[int]]) -> dict[
 # ---------------------------------------------------------------------------
 
 
+def _loads_inputs_only(fn: ir.Function) -> bool:
+  """Prove that no input pointer is written, returned or passed on to another operation."""
+  params = {v.uid for v in fn.params if isinstance(v, ir.Var) and isinstance(v.type, BufType)}
+  if any(isinstance(v, ir.ArrayParam) for v in fn.params):
+    return False
+
+  def escapes(e: ir.Expr) -> bool:
+    if isinstance(e, ir.Load):
+      return escapes(e.index)
+    if isinstance(e, ir.Var):
+      return e.uid in params
+    return any(escapes(c) for c in ir.children(e))
+
+  if any(not isinstance(v, ir.Var) or v.uid in params for v in fn.results):
+    return False
+  for st in ir.walk_stmts(fn.body):
+    if any(v.uid in params for v in ir.stmt_defs(st)) or any(escapes(e) for e in ir.stmt_exprs(st)):
+      return False
+  return True
+
+
+def _runtime_calls_use_local_buffers(block: list[ir.Stmt]) -> bool:
+  """Only allow impure runtime calls on buffers allocated earlier in the same block."""
+  local: set[int] = set()
+  for st in block:
+    for expr in ir.stmt_exprs(st):
+      for e in ir.walk_expr(expr):
+        if isinstance(e, ir.RtCall) and not e.pure:
+          buffers = {v.uid for v in ir.walk_expr(e) if isinstance(v, ir.Var) and isinstance(v.type, BufType)}
+          if not buffers or not buffers <= local:
+            return False
+    for child in ir.sub_blocks(st):
+      if not _runtime_calls_use_local_buffers(child):
+        return False
+      local.difference_update(v.uid for sub in ir.walk_stmts(child) for v in ir.stmt_defs(sub))
+    local.difference_update(v.uid for v in ir.stmt_defs(st))
+    if isinstance(st, ir.Alloc):
+      local.add(st.var.uid)
+  return True
+
+
 class _Bufferizer:
   def __init__(self, ssa_fn: ssa.Function, *, preserve_stop_grad: bool = False, is_subfunction: bool = False) -> None:
     self.ssa_fn = ssa_fn
@@ -653,6 +694,7 @@ class _Bufferizer:
     self._sub_buf_params_abi: dict[int, tuple[ir.Expr, tuple[ir.Expr, ...], tuple[ir.Expr, ...], bool]] = {}
     self._bufferized_subs: list[ir.Function] = []
     self._top_sub_remap: dict[int, int] = {}
+    self._load_only_subs: dict[int, bool] = {}
     has_top_liveness_need = any(
       type(s) in (SetItem, SetSlice, ssa.Scatter, ssa.ForRange, ssa.While, ssa.If, ssa.BridgeToBuf)
       or (
@@ -1495,16 +1537,100 @@ class _Bufferizer:
       elif isinstance(st, (SetItem, SetSlice, ssa.Scatter, ssa.CallSub)):
         return True
       elif isinstance(st, ssa.LegacyStmt):
+        checked_calls = False
         for lst in ir.walk_stmts([st.stmt]):
+          if any(_may_alias_buf(v.uid) for v in ir.stmt_defs(lst) if isinstance(v.type, BufType)):
+            return True
           if isinstance(lst, ir.Store):
             if _may_alias_buf(lst.buf.uid):
               return True
           elif isinstance(lst, ir.IndexScatter):
             if any(_may_alias_buf(u.buf.uid) for u in lst.updates):
               return True
-          elif isinstance(lst, (ir.RtCall, ir.CallSub)):
-            return True
+          elif isinstance(lst, ir.IndexTile) and lst.monoidal_tile is not None:
+            if any(_may_alias_buf(v.uid) for v in lst.monoidal_tile.out_bufs.values()):
+              return True
+          elif isinstance(lst, ir.Assign) and isinstance(lst.var.type, BufType):
+            # Rebinding the live slot changes future reads. Copying its
+            # pointer can also introduce a new name for a later write.
+            if any(isinstance(e, ir.Var) and _may_alias_buf(e.uid) for e in ir.walk_expr(lst.value)):
+              return True
+          elif isinstance(lst, ir.CallSub):
+            idx = lst.sub_idx
+            if not 0 <= idx < len(self._bufferized_subs):
+              return True
+            if idx not in self._load_only_subs:
+              self._load_only_subs[idx] = _loads_inputs_only(self._bufferized_subs[idx])
+            if not self._load_only_subs[idx]:
+              return True
+          if not checked_calls and any(
+            isinstance(e, ir.RtCall) and not e.pure for expr in ir.stmt_exprs(lst) for e in ir.walk_expr(expr)
+          ):
+            checked_calls = True
+            if not _runtime_calls_use_local_buffers([st.stmt]):
+              return True
     return False
+
+  def _export_tensor(
+    self, export: ssa.BridgeToBuf, tail: list[ssa.Stmt] | None, scope: ir.Scope, out: list[ir.Stmt]
+  ) -> None:
+    """Choose between an identical read-only view and an independent strided copy."""
+    src = self.tensor_bindings[export.tensor.uid]
+    dst = export.buf
+    offset = ops.ZERO if export.offset is None else self._lower_expr(export.offset)
+    strides = (
+      _row_major_strides(src.shape) if export.strides is None else tuple(self._lower_expr(st) for st in export.strides)
+    )
+    same_layout = (
+      (_expr_eq(src.offset, offset) or (_is_const(src.offset, 0) and _is_const(offset, 0)))
+      and len(strides) == len(src.strides)
+      and all(_expr_eq(a, b) for a, b in zip(src.strides, strides))
+    )
+    if src.buf_var.uid == dst.uid:
+      if same_layout:
+        return
+      # Copy from a snapshot if the destination overlaps a differently strided source.
+      snapshot = ir.Var("export_snapshot", src.buf_var.type)
+      out.append(ir.Alloc(snapshot, _flat_size(src.shape), zero=False))
+      self._own_buf(scope, snapshot)
+      contiguous = _row_major_strides(src.shape)
+      self._emit_copy_tensor(src, snapshot, ops.ZERO, contiguous, scope, out)
+      src = _BufferBinding(snapshot, ops.ZERO, src.shape, contiguous, writable=False)
+    if export.define_buf and dst.uid not in self.allocated_buf_uids:
+      self.allocated_buf_uids.add(dst.uid)
+      if (
+        same_layout
+        and src.buf_var.type == dst.type
+        and tail is not None
+        and not self._buf_may_be_written_in(dst.uid, tail)
+        and not self._buf_may_be_written_in(src.buf_var.uid, tail)
+      ):
+        out.append(ir.Assign(dst, src.buf_var))
+        return
+      # One past the largest reachable offset, including gaps in padded layouts.
+      if export.strides is None:
+        extent = ops.iadd(offset, _flat_size(src.shape))
+      else:
+        extent = ops.iadd(offset, ops.ONE)
+        for dim, stride in zip(src.shape, strides, strict=True):
+          span = ops.imul(ops.imax(ops.ZERO, ops.isub(dim, ops.ONE)), ops.imax(ops.ZERO, stride))
+          extent = ops.iadd(extent, span)
+        extent = ops.select(ops.cmp("eq", _flat_size(src.shape), ops.ZERO), ops.ZERO, extent)
+      # A legacy loop may rebind the exported pointer and keep its new value
+      # alive in a separate refcount slot. Own the original allocation under
+      # a stable name so scope cleanup cannot release that later value twice.
+      rebound = tail is None or any(
+        isinstance(sub, ir.Assign) and sub.var.uid == dst.uid
+        for later in walk_ssa_stmts(tail)
+        if isinstance(later, ssa.LegacyStmt)
+        for sub in ir.walk_stmts([later.stmt])
+      )
+      storage = ir.Var("export_storage", dst.type) if rebound else dst
+      out.append(ir.Alloc(storage, extent, zero=False))
+      self._own_buf(scope, storage)
+      if rebound:
+        out.append(ir.Assign(dst, storage))
+    self._emit_copy_tensor(src, dst, offset, strides, scope, out)
 
   def _try_fuse_map_bridge_to_buf(
     self,
@@ -1592,7 +1718,17 @@ class _Bufferizer:
     block_last_use: dict[int, int] | None = None,
     block_exit_live: set[int] | None = None,
     idx_offset: int = 0,
+    continuation: list[ssa.Stmt] | None = None,
   ) -> list[ir.Stmt]:
+    def remaining(start: int) -> list[ssa.Stmt] | None:
+      # Single-execution regions share the caller's continuation. A loop
+      # may revisit earlier writes, so its local suffix is insufficient.
+      if top_level:
+        return self.ssa_fn.body[idx_offset + start :]
+      if continuation is not None:
+        return block[start:] + continuation
+      return None
+
     out: list[ir.Stmt] = []
     cur_last_use = self.last_use if top_level else block_last_use
     cur_exit_live = self.exit_live if top_level else block_exit_live
@@ -1617,47 +1753,7 @@ class _Bufferizer:
         )
 
       elif isinstance(s, ssa.BridgeToBuf):
-        src = self.tensor_bindings[s.tensor.uid]
-        if src.buf_var.uid != s.buf.uid:
-          dst_off = ops.ZERO if s.offset is None else self._lower_expr(s.offset)
-          src_rm = _row_major_strides(src.shape)
-          src_contig = len(src.strides) == len(src_rm) and all(_expr_eq(a, b) for a, b in zip(src.strides, src_rm))
-          off_ok = _is_const(src.offset, 0) or _expr_eq(src.offset, dst_off) or src.buf_var.uid in self._param_buf_uids
-          # Check whether `s.buf` is ever mutated later in this block (if read-only, we can zero-copy alias!)
-          buf_mutated = False
-          if s.define_buf and src_contig and off_ok:
-            for later in block[idx + 1 :]:
-              for sub_l in walk_ssa_stmts([later]):
-                if isinstance(sub_l, ssa.LegacyStmt):
-                  for ls in ir.walk_stmts([sub_l.stmt]):
-                    if isinstance(ls, ir.Store) and ls.buf.uid == s.buf.uid:
-                      buf_mutated = True
-                      break
-                    if isinstance(ls, ir.IndexScatter) and any(u.buf.uid == s.buf.uid for u in ls.updates):
-                      buf_mutated = True
-                      break
-                    if isinstance(ls, ir.IndexTile) and ls.monoidal_tile is not None:
-                      if any(v.uid == s.buf.uid for v in ls.monoidal_tile.out_bufs.values()):
-                        buf_mutated = True
-                        break
-                  if buf_mutated:
-                    break
-              if buf_mutated:
-                break
-          if s.define_buf and s.buf.uid not in self.allocated_buf_uids and not buf_mutated and src_contig and off_ok:
-            self.allocated_buf_uids.add(s.buf.uid)
-            out.append(ir.Assign(s.buf, src.buf_var))
-          else:
-            if s.strides is not None and len(s.strides) == len(src.shape):
-              dst_strides = tuple(self._lower_expr(st) for st in s.strides)
-            else:
-              dst_strides = src_rm
-            if s.define_buf and s.buf.uid not in self.allocated_buf_uids:
-              self.allocated_buf_uids.add(s.buf.uid)
-              alloc_sz = _flat_size(src.shape) if _is_const(dst_off, 0) else ops.iadd(dst_off, _flat_size(src.shape))
-              out.append(ir.Alloc(s.buf, alloc_sz, zero=False))
-              self._own_buf(scope, s.buf)
-            self._emit_copy_tensor(src, s.buf, dst_off, dst_strides, scope, out)
+        self._export_tensor(s, remaining(idx + 1), scope, out)
 
       elif isinstance(s, ssa.LiteralTensor):
         assert isinstance(s.result.ty, TensorType)
@@ -2394,7 +2490,7 @@ class _Bufferizer:
             out.append(ir.Assign(sv, val_e))
 
       elif isinstance(s, ssa.Checkpoint):
-        out.extend(self._lower_block(s.body, scope, top_level=False))
+        out.extend(self._lower_block(s.body, scope, continuation=remaining(idx + 1)))
         for r, y in zip(s.results, s.yields):
           if r.is_tensor:
             assert isinstance(y, ssa.Val)
@@ -2404,7 +2500,7 @@ class _Bufferizer:
             out.append(ir.Assign(sv, _cast_if_needed(self._lower_expr(y), r.dtype)))
 
       elif isinstance(s, ssa.CustomAD):
-        out.extend(self._lower_block(s.primal_body, scope, top_level=False))
+        out.extend(self._lower_block(s.primal_body, scope, continuation=remaining(idx + 1)))
         pairs_cad = list(zip((*s.outputs, *s.residuals), (*s.primal_yields, *s.residual_yields)))
         for r, y in pairs_cad:
           if not r.is_tensor:
@@ -3050,6 +3146,7 @@ class _Bufferizer:
       if (
         op_name == "fold"
         and lowered_fold is not None
+        and lowered_fold.b.type == db.buf_var.type.elt
         and lowered_fold.op in ("add", "mul", "min", "max", "bitand", "bitor", "bitxor", "and", "or", "xor")
         and not lowered_fold.combine
         and not lowered_fold.carries
@@ -3061,7 +3158,9 @@ class _Bufferizer:
       ir_updates.append(
         ir.ScatterUpdate(
           db.buf_var,
-          _cast_if_needed(self._lower_expr(u.value), db.buf_var.type.elt),
+          _cast_if_needed(
+            self._lower_expr(u.value), lowered_fold.b.type if lowered_fold is not None else db.buf_var.type.elt
+          ),
           op_name,
           lowered_fold,
           u.associative,

@@ -825,3 +825,25 @@ def test_vjp_split_ssa_direct():
   np.testing.assert_allclose(gk, rgk, rtol=1e-10, atol=1e-10)
   np.testing.assert_allclose(gv, rgv, rtol=1e-10, atol=1e-10)
   assert all(b.size <= T * D for b in sbufs3), f"Expected O(T) saved residuals, got {[b.shape for b in sbufs3]}"
+
+
+def test_split_residual_shape_uses_caller_dimensions():
+  from parakeet.syntax import ir, ops
+  from parakeet.transforms.vjp_split import _bind_result_dimensions
+
+  batch, length, rows, count = (ir.Var(name, ops.I) for name in ("batch", "length", "rows", "count"))
+  actual_batch, actual_length = ir.Var("b", ops.I), ir.Var("t", ops.I)
+  body = [ir.Assign(rows, ops.imul(batch, length)), ir.Assign(count, ops.iadd(rows, ops.ONE))]
+  sub = ir.Function("block", [batch, length], body, [], ir.Scope("function"))
+  args = {batch.uid: actual_batch, length.uid: actual_length}
+  bindings = args.copy()
+  _bind_result_dimensions(sub, bindings, [(count,)])
+  assert {v.uid for v in ir.walk_expr(bindings[count.uid]) if isinstance(v, ir.Var)} == {
+    actual_batch.uid,
+    actual_length.uid,
+  }
+  # A mutable intermediate cannot be substituted by its final definition.
+  body.append(ir.Assign(rows, ops.ZERO))
+  bindings = args.copy()
+  _bind_result_dimensions(sub, bindings, [(count,)])
+  assert count.uid not in bindings

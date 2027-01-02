@@ -32,6 +32,7 @@ import builtins
 import ctypes
 import dataclasses
 import dis
+import errno
 import functools
 import hashlib
 import importlib.metadata
@@ -50,6 +51,7 @@ import time
 import types as pytypes
 import zlib
 from collections.abc import Callable, Sequence
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -2778,16 +2780,13 @@ def _publish_idx_with_schema(
 ) -> None:
   """Serialize read-merge-replace updates to one `.idx` file across processes.
 
-  Uses a per-index lockfile next to `<key_hash>.idx` so concurrent writers for
-  the same index never clobber distinct specialization entries, while readers
-  remain lock-free via atomic rename and unrelated compilations never block
-  each other. Best-effort on I/O errors.
+  Writers and eviction use the same stable lock stripe. Readers use atomic
+  rename and remain lock-free. Cache writes are best-effort on I/O errors.
   """
   path = idx_path_for(key_hash)
-  lock_path = path.with_name(path.name + ".lock")
   entry_id = candidate[schema.entry_id_index]
   try:
-    with _BlockingFileLock(lock_path, timeout_s=_IDX_LOCK_TIMEOUT_S) as acquired:
+    with _index_lock(path, toolchain.user_cache_dir(), timeout_s=_IDX_LOCK_TIMEOUT_S) as acquired:
       if not acquired:
         return
       existing = reader(key_hash)
@@ -2830,140 +2829,64 @@ def publish_host_plan_spec(entry_id: str, envelope_bytes: bytes) -> Path:
 # ---------------------------------------------------------------------------
 
 
-class _BlockingFileLock:
-  """Cross-platform per-file exclusive lock with bounded retry wait."""
+_INDEX_LOCK_STRIPES = 64
 
-  def __init__(self, path: Path, *, timeout_s: float = _IDX_LOCK_TIMEOUT_S) -> None:
+
+def _index_lock(path: Path, user_dir: Path, *, timeout_s: float) -> _FileLock:
+  # Keep the same inode across shard and version cleanup. Python's hash is
+  # randomized per process, so use a deterministic stripe for each filename.
+  stripe = zlib.crc32(path.name.encode()) % _INDEX_LOCK_STRIPES
+  return _FileLock(user_dir / ".locks" / f"index-{stripe}.lock", timeout_s=timeout_s)
+
+
+class _FileLock:
+  """Try once, then retry only contention until the requested deadline."""
+
+  def __init__(self, path: Path, *, timeout_s: float = 0) -> None:
     self.path = path
-    self.timeout_s = max(0.0, float(timeout_s))
+    self.timeout_s = max(0.0, timeout_s)
     self._fd: int | None = None
-    self.acquired = False
 
   def __enter__(self) -> bool:
     try:
       self.path.parent.mkdir(parents=True, exist_ok=True)
       fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
-      self._fd = fd
-      deadline = time.monotonic() + self.timeout_s
-      sleep_s = 0.001
-      while True:
-        if os.name == "nt":
-          import msvcrt
-
-          try:
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            self.acquired = True
-            return True
-          except OSError:
-            pass
-        else:
-          import fcntl
-
-          try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.acquired = True
-            return True
-          except OSError:
-            pass
-        if time.monotonic() >= deadline:
-          return False
-        time.sleep(sleep_s)
-        sleep_s = min(sleep_s * 1.5, 0.025)
     except OSError:
-      self.acquired = False
       return False
-
-  def __exit__(self, exc_type, exc, tb) -> None:
-    fd = self._fd
-    self._fd = None
-    if fd is None:
-      return
-    try:
-      if self.acquired:
+    self._fd = fd
+    deadline = time.monotonic() + self.timeout_s
+    sleep_s = 0.001
+    while True:
+      try:
         if os.name == "nt":
           import msvcrt
 
-          try:
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-          except OSError:
-            pass
-        else:
-          import fcntl
-
-          try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-          except OSError:
-            pass
-    finally:
-      try:
-        os.close(fd)
-      except OSError:
-        pass
-
-
-class _NonBlockingFileLock:
-  """Non-blocking cross-platform single-sweeper file lock (zero waiting on contention)."""
-
-  def __init__(self, path: Path) -> None:
-    self.path = path
-    self._fd: int | None = None
-    self.acquired = False
-
-  def __enter__(self) -> bool:
-    try:
-      self.path.parent.mkdir(parents=True, exist_ok=True)
-      fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR, 0o600)
-      self._fd = fd
-      if os.name == "nt":
-        import msvcrt
-
-        try:
-          os.lseek(fd, 0, os.SEEK_SET)
           msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-          self.acquired = True
-        except OSError:
-          self.acquired = False
-      else:
-        import fcntl
-
-        try:
-          fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-          self.acquired = True
-        except OSError:
-          self.acquired = False
-    except OSError:
-      self.acquired = False
-    return self.acquired
-
-  def __exit__(self, exc_type, exc, tb) -> None:
-    fd = self._fd
-    self._fd = None
-    if fd is None:
-      return
-    try:
-      if self.acquired:
-        if os.name == "nt":
-          import msvcrt
-
-          try:
-            os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-          except OSError:
-            pass
         else:
           import fcntl
 
-          try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-          except OSError:
-            pass
-    finally:
+          fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+      except OSError as exc:
+        if os.name == "nt":
+          winerror = getattr(exc, "winerror", None)
+          busy = winerror == 33 if winerror is not None else exc.errno in (errno.EACCES, errno.EAGAIN)
+        else:
+          busy = exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK)
+        remaining = deadline - time.monotonic()
+        if not busy or remaining <= 0:
+          return False
+        time.sleep(min(remaining, sleep_s))
+        sleep_s = min(sleep_s * 1.5, 0.025)
+
+  def __exit__(self, exc_type, exc, tb) -> None:
+    # Closing the sole descriptor releases both flock and Windows byte locks.
+    if self._fd is not None:
       try:
-        os.close(fd)
+        os.close(self._fd)
       except OSError:
         pass
+      self._fd = None
 
 
 def _cleanup_orphaned_temps(user_dir: Path, now: float, *, orphan_age_s: float = _ORPHAN_TEMP_AGE_S) -> int:
@@ -3008,7 +2931,7 @@ def evict_user_cache(
     return {"acquired": 0, "evicted_files": 0, "evicted_bytes": 0, "orphans_removed": 0, "remaining_bytes": 0}
 
   lock_path = udir / ".evict.lock"
-  with _NonBlockingFileLock(lock_path) as acquired:
+  with _FileLock(lock_path) as acquired:
     if not acquired:
       return {"acquired": 0, "evicted_files": 0, "evicted_bytes": 0, "orphans_removed": 0, "remaining_bytes": 0}
 
@@ -3017,7 +2940,7 @@ def evict_user_cache(
 
     cur_spec_tag = specs_version_tag()
     specs_parent = udir / "specs"
-    files: list[tuple[int, float, int, Path]] = []
+    files: list[tuple[int, os.stat_result, Path]] = []
     total_bytes = 0
 
     for root, dirs, filenames in os.walk(udir):
@@ -3052,23 +2975,36 @@ def evict_user_cache(
         total_bytes += sz
         # Priority 0 = superseded compiler version specs (evicted first), 1 = active entries
         prio = 0 if is_superseded else 1
-        files.append((prio, float(st.st_mtime), sz, fp))
+        files.append((prio, st, fp))
 
     evicted_files = 0
     evicted_bytes = 0
     low_water = int(cap * 0.80)
     if total_bytes > cap:
-      files.sort(key=lambda item: (item[0], item[1]))
-      for _prio, mtime, sz, fp in files:
+      files.sort(key=lambda item: (item[0], item[1].st_mtime_ns))
+      for _prio, snapshot, fp in files:
         if total_bytes <= low_water:
           break
-        if now - mtime < min_age_s:
+        if now - snapshot.st_mtime < min_age_s:
           continue
+        guard = _index_lock(fp, udir, timeout_s=0) if fp.suffix == ".idx" else nullcontext(True)
         try:
-          fp.unlink()
-          evicted_files += 1
-          evicted_bytes += sz
-          total_bytes -= sz
+          with guard as acquired:
+            if not acquired:
+              continue
+            current = fp.stat()
+            if (
+              not os.path.samestat(snapshot, current)
+              or current.st_mtime_ns != snapshot.st_mtime_ns
+              or current.st_size != snapshot.st_size
+              or now - current.st_mtime < min_age_s
+            ):
+              total_bytes += current.st_size - snapshot.st_size
+              continue
+            fp.unlink()
+            evicted_files += 1
+            evicted_bytes += current.st_size
+            total_bytes -= current.st_size
         except (PermissionError, FileNotFoundError, OSError):
           # Windows PermissionError on loaded DLLs or concurrent unlink race: skip cleanly
           continue

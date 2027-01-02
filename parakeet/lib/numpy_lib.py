@@ -896,23 +896,9 @@ def repeat(el, a, repeats, axis=None):
       raise el.error(TypeInferenceError, f"repeat() array repeats must be 1-d integers, got {describe(rep)}")
     n = a.shape[k]
     if isinstance(rep.shape[0], Const) and rep.shape[0].value == 1:
-      r = el.tmp(cast(el.elem(rep, (ZERO,)), I), "rep")
-      el.check(cmp("ge", r, ZERO), "ValueError", "repeats may not contain negative values")
-      a = _use(el, a)
-      shape = tuple(el.tmp(imul(d, r), "n") if j == k else d for j, d in enumerate(a.shape))
+      return _repeat_scalar(el, a, k, cast(el.elem(rep, (ZERO,)), I))
 
-      def fn_s(idx):
-        return el.elem(a, tuple(ops.idiv(i, ops.imax(r, 1)) if j == k else i for j, i in enumerate(idx)))
-
-      return el.delayed(a.elt, shape, fn_s, roots=el.get_roots(a), cost=a.cost + 1)
-
-    el.check(
-      cmp("eq", rep.shape[0], n),
-      "ValueError",
-      "operands could not be broadcast together with shape ({0},) ({1},)",
-      n,
-      rep.shape[0],
-    )
+    rep = el.broadcast_to(rep, (n,), check=True, what="in repeat()")
     rep_c = el.as_concrete(rep) if rep.buf is None and rep.cost > CHEAP_COST else rep
     el.consume(rep_c)
     idx = Var("i", I)
@@ -940,42 +926,12 @@ def repeat(el, a, repeats, axis=None):
       el.consume(a_c)
       with el.in_block(emit_blk, emit_scope, loop=True, par=can_par, full_axes=((idx, n),)):
         ev = el.tmp(el.elem(a_c, (idx,)), "rv")
-      out_buf = Var("rep_v", BufType(a_c.elt))
-      el.scope.owned.append(out_buf)
-      el.emit(
-        IndexExpand(
-          n,
-          idx,
-          count_blk,
-          count_expr,
-          emit_k,
-          emit_blk,
-          [(out_buf, cast(ev, a_c.elt))],
-          offsets_buf,
-          total_var,
-          count_scope,
-          emit_scope,
-          can_par,
-          el.loc(),
-        )
-      )
-      out_arr = ArrayVal(
-        a_c.elt,
-        (total_var,),
-        buf=out_buf,
-        offset=ZERO,
-        strides=(ONE,),
-        roots=frozenset({Root(el.scope, out_buf.name)}),
-        contig=True,
-      )
-      out_arr.inj = True
-      return out_arr
-
-    # Higher-rank `a` along axis `k`: expand axis indices once and index `a` lazily.
-    with el.in_block(emit_blk, emit_scope, loop=True, par=can_par, full_axes=((idx, n),)):
-      pass
-    idx_buf = Var("rep_idx", BufType(Int64))
-    el.scope.owned.append(idx_buf)
+      payload = cast(ev, a_c.elt)
+    else:
+      # Expand the source coordinates once and index the remaining axes lazily.
+      payload = idx
+    out_buf = Var("rep_v" if a.rank == 1 else "rep_idx", BufType(payload.type))
+    el.scope.owned.append(out_buf)
     el.emit(
       IndexExpand(
         n,
@@ -984,7 +940,7 @@ def repeat(el, a, repeats, axis=None):
         count_expr,
         emit_k,
         emit_blk,
-        [(idx_buf, idx)],
+        [(out_buf, payload)],
         offsets_buf,
         total_var,
         count_scope,
@@ -994,15 +950,17 @@ def repeat(el, a, repeats, axis=None):
       )
     )
     idx_arr = ArrayVal(
-      Int64,
+      payload.type,
       (total_var,),
-      buf=idx_buf,
+      buf=out_buf,
       offset=ZERO,
       strides=(ONE,),
-      roots=frozenset({Root(el.scope, idx_buf.name)}),
+      roots=frozenset({Root(el.scope, out_buf.name)}),
       contig=True,
     )
     idx_arr.inj = True
+    if a.rank == 1:
+      return idx_arr
     a = _use(el, a)
     shape = tuple(total_var if j == k else d for j, d in enumerate(a.shape))
 
@@ -1012,7 +970,11 @@ def repeat(el, a, repeats, axis=None):
 
     return el.delayed(a.elt, shape, fn_nd, roots=el.get_roots(a) | el.get_roots(idx_arr), cost=a.cost + 2)
 
-  r = el.tmp(el.as_index(repeats, "repeats"))
+  return _repeat_scalar(el, a, k, el.as_index(repeats, "repeats"))
+
+
+def _repeat_scalar(el, a, k, count):
+  r = el.tmp(count, "rep")
   el.check(cmp("ge", r, 0), "ValueError", "repeats may not contain negative values")
   a = _use(el, a)
   shape = tuple(el.tmp(imul(d, r), "n") if j == k else d for j, d in enumerate(a.shape))
@@ -1996,27 +1958,43 @@ def _emit_scatter_add(
   )
 
 
-_NATIVE_UFUNC_AT_OPS = {
-  "add": "add",
-  "multiply": "mul",
-  "mul": "mul",
-  "minimum": "min",
-  "min": "min",
-  "maximum": "max",
-  "max": "max",
-  "bitwise_and": "bitand",
-  "bitand": "bitand",
-  "bitwise_or": "bitor",
-  "bitor": "bitor",
-  "bitwise_xor": "bitxor",
-  "bitxor": "bitxor",
-  "logical_and": "and",
-  "and": "and",
-  "logical_or": "or",
-  "or": "or",
-  "logical_xor": "xor",
-  "xor": "xor",
-}
+def _ufunc_at_transition(el, ufunc, acc_type, update_type):
+  """Analyze the typed update, including conversion on each store."""
+  from ..syntax import ir
+  from ..transforms.algebraic_properties import analyze_combiner_ir
+  from .adverbs import _SCATTER_NATIVE_OPS, _const_from_inferred_identity
+
+  acc, incoming = Var("acc", acc_type), Var("val", update_type)
+  body = []
+  with el.in_block(body, loop=True):
+    result = el.as_scalar(el.call(ufunc, [acc, incoming]), "ufunc.at combiner result")
+    stored = cast(result, acc_type)
+  laws = analyze_combiner_ir(body, [acc], [incoming], [stored])
+  law = laws[0] if len(laws) == 1 else None
+  # Merging partial accumulators requires a closed operation. Mixed inputs
+  # have a distinct update domain and must observe each intermediate store.
+  closed = acc_type == update_type and result.type.strong == acc_type
+  assoc = bool(closed and law and law.associative)
+  comm = bool(closed and law and law.commutative)
+  if assoc and comm and law is not None:
+    native = law.canonical_op
+    pure = all(isinstance(st, (ir.Assign, ir.If, ir.Comment)) for st in ir.walk_stmts(body))
+    if pure and native in _SCATTER_NATIVE_OPS and acc_type.kind != "b":
+      return native, None, assoc, comm
+    if pure and acc_type.kind == "b" and native in ("and", "or", "xor"):
+      return native, None, assoc, comm
+  identity = law.identity[0] if assoc and comm and law and law.identity else None
+  fold = ir.Fold(
+    result=Var("uf_res", acc_type),
+    value=Const(False if update_type.kind == "b" else 0, update_type),
+    a=acc,
+    b=incoming,
+    combine=body,
+    combined=stored,
+    init=_const_from_inferred_identity(identity, acc_type),
+    op="structured" if assoc else None,
+  )
+  return "fold", fold, assoc, comm
 
 
 def ufunc_at(el, op: str, a, indices, b=None, *, ufunc=None):
@@ -2027,9 +2005,6 @@ def ufunc_at(el, op: str, a, indices, b=None, *, ufunc=None):
   for both indices and values, native hardware-accelerated combiners, and
   arbitrary binary ufuncs analyzed via `analyze_combiner_ir`.
   """
-  from ..syntax import ir
-  from ..transforms.algebraic_properties import analyze_combiner_ir
-
   out = _arr(el, a)
   if out.buf is None:
     raise el.error(UnsupportedError, f"np.{op}.at() requires a concrete destination array")
@@ -2039,70 +2014,6 @@ def ufunc_at(el, op: str, a, indices, b=None, *, ufunc=None):
     raise el.error(TypeInferenceError, f"np.{op}.at() destination array is read-only")
   if b is None:
     raise el.error(TypeInferenceError, f"{op}.at() requires a third argument 'b'")
-
-  scatter_op = _NATIVE_UFUNC_AT_OPS.get(op)
-  fold_obj = None
-  associative = True
-  commutative = True
-
-  if scatter_op is not None:
-    if scatter_op in ("add", "mul", "min", "max") and out.elt.kind == "b":
-      raise el.error(TypeInferenceError, f"np.{op}.at() does not support boolean destination arrays")
-    if scatter_op in ("bitand", "bitor", "bitxor") and out.elt.kind not in "iu":
-      raise el.error(TypeInferenceError, f"np.{op}.at() requires an integer destination array, got {out.elt}")
-    if scatter_op in ("and", "or", "xor") and out.elt.kind != "b":
-      raise el.error(TypeInferenceError, f"np.{op}.at() requires a boolean destination array, got {out.elt}")
-  else:
-    if ufunc is None:
-      raise el.error(UnsupportedError, f"np.{op}.at() is not supported without a binary ufunc combiner")
-    # General binary ufunc path: elaborate `(acc, val) -> cast(ufunc(acc, val), out.elt)`
-    # and infer algebraic properties via `analyze_combiner_ir`.
-    from .adverbs import _const_from_inferred_identity
-
-    acc_var = Var("acc", out.elt)
-    val_var = Var("val", out.elt)
-    c_body: list = []
-    with el.in_block(c_body, loop=True):
-      res = el.call(ufunc, [acc_var, val_var])
-      if not isinstance(res, Expr):
-        raise el.error(
-          TypeInferenceError,
-          f"np.{op}.at() combiner must return a scalar, got {describe(res)}",
-        )
-      res_c = cast(res, out.elt)
-    laws = analyze_combiner_ir(c_body, [acc_var], [val_var], [res_c])
-    law = laws[0] if len(laws) == 1 else None
-    assoc = bool(law is not None and law.associative)
-    comm = bool(law is not None and law.commutative)
-    canon_op = law.canonical_op if (law is not None and assoc and comm) else None
-    pure_combine = all(isinstance(st, (ir.Assign, ir.If, ir.Comment)) for st in ir.walk_stmts(c_body))
-    if (
-      canon_op in ("add", "mul", "min", "max", "bitand", "bitor", "bitxor", "and", "or", "xor")
-      and pure_combine
-      and (canon_op not in ("add", "mul", "min", "max") or out.elt.kind != "b")
-    ):
-      scatter_op = canon_op
-      fold_obj = None
-      associative = True
-      commutative = True
-    else:
-      proven_id_raw = (
-        law.identity[0] if (law is not None and assoc and comm and law.identity and len(law.identity) == 1) else None
-      )
-      proven_id = _const_from_inferred_identity(proven_id_raw, out.elt)
-      fold_obj = ir.Fold(
-        result=Var("uf_res", out.elt),
-        value=Const(False if out.elt.kind == "b" else 0, out.elt),
-        a=acc_var,
-        b=val_var,
-        combine=c_body,
-        combined=res_c,
-        init=proven_id,
-        op="structured" if assoc else None,
-      )
-      scatter_op = "fold"
-      associative = assoc
-      commutative = comm
 
   # Normalize indices: scalar, array, or tuple of scalars/arrays/full slices (`:`).
   raw_items = indices if isinstance(indices, tuple) else (indices,)
@@ -2187,6 +2098,7 @@ def ufunc_at(el, op: str, a, indices, b=None, *, ufunc=None):
     val_arr = el.delayed(val_s.type.strong, iter_shape, lambda _: val_s, cost=0)
 
   val_c = el.as_concrete(val_arr) if val_arr.buf is None and val_arr.cost > CHEAP_COST else val_arr
+  scatter_op, fold_obj, associative, commutative = _ufunc_at_transition(el, ufunc, out.elt, val_c.elt)
   el.consume(val_c)
 
   ivs = tuple(Var("i" if len(iter_shape) == 1 else f"i{k}", I) for k in range(len(iter_shape)))
@@ -2234,7 +2146,7 @@ def ufunc_at(el, op: str, a, indices, b=None, *, ufunc=None):
     dest_coords_list.extend(tail_ivs)
     dest_coords = tuple(dest_coords_list)
     dest_pos = el.tmp(el.index_expr(out, dest_coords), "dpos")
-    val = cast(el.tmp(el.elem(val_c, ivs), "val"), out.elt)
+    val = el.tmp(el.elem(val_c, ivs), "val")
     updates.append(
       ScatterUpdate(
         out.buf,

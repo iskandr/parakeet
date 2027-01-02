@@ -18,6 +18,7 @@ from ..errors import StaticValueError, TypeInferenceError, UnsupportedError
 from ..frontend import byte_keys, local_dicts, local_groups, local_sets
 from ..index import FrozenHashTable, SortedIndex
 from ..ndtypes import Bool, WeakBool, WeakFloat, WeakInt
+from ..packed import _slice_plan
 from ..ragged import RaggedArray
 from ..record_array import RecordArray, _record_cls_field_names
 from ..syntax import ops
@@ -416,6 +417,12 @@ def _list(el, x=()):
     if None in ranks or len(ranks) != 1:
       return ListVal(list(x), loop_depth=el.loop_depth, branch_depth=len(el.if_stack))
   return el.as_array(x, "argument of list()")
+
+
+@register(_slice_plan)
+def _packed_slice_plan(el, bounds, size):
+  start, step, count = el.slice_params(bounds, size)
+  return start, step, count, Const(isinstance(step, Const) and step.value == 1, Bool)
 
 
 @register(slice)

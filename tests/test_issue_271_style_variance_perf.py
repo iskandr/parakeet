@@ -623,3 +623,21 @@ def test_cpu_blas_flash_monoid_outer_parallel_law5_and_edge_cases():
     else:
       assert np.all(np.isfinite(got_big))
       np.testing.assert_allclose(got_big, ref_big, rtol=1e-5, atol=0.0)
+
+
+def test_attention_examples_respect_rectangular_masks_and_empty_keys():
+  from examples import algebraic_gallery as gallery
+
+  q = np.ones((1, 1, 3, 1), dtype=np.float32)
+  k = np.array([-2e9, 0], dtype=np.float32).reshape(1, 1, 2, 1)
+  v = np.array([2, 7], dtype=np.float32).reshape(1, 1, 2, 1)
+  for fn in (
+    gallery.causal_attention_numpy,
+    gallery.causal_attention_comp,
+    gallery.causal_attention_helpers,
+    gallery.causal_attention_loop,
+    gallery.causal_attention_par,
+  ):
+    for backend in ("python", "multicore"):
+      np.testing.assert_allclose(fn(q, k, v, _backend=backend).ravel(), [2, 7, 7])
+      np.testing.assert_array_equal(fn(q, k[:, :, :0], v[:, :, :0], _backend=backend), np.zeros_like(q))

@@ -5000,7 +5000,7 @@ def _verify_identity_candidate(
   right_vars: list[ir.Var],
   out_exprs: list[ir.Expr],
   cand: tuple[Any, ...],
-  test_xs: list[tuple[list[Any], list[Any], list[Any]]],
+  id_probes: list[list[Any]],
   exact_fracs: dict[int, Fraction] | None = None,
   positive_fields: frozenset[int] = frozenset(),
   nonneg_fields: frozenset[int] = frozenset(),
@@ -5013,7 +5013,6 @@ def _verify_identity_candidate(
     return None
 
   # 1. Exact concrete verification in the payload dtype (zero tolerance!)
-  id_probes = _identity_probe_states(types, positive_fields, nonneg_fields)
   try:
     for x in id_probes:
       env_l = {v.uid: c for v, c in zip(left_vars, cast_cand, strict=True)}
@@ -5167,7 +5166,23 @@ def _synthesize_identity(
     return (float("-inf"),)
 
   types = [v.type for v in left_vars]
-  test_xs = _sample_state_triples(types, include_signed=False)[:3]
+  probes = None
+
+  def verify(cand: tuple[Any, ...], exact_fracs: dict[int, Fraction] | None = None) -> tuple[Any, ...] | None:
+    nonlocal probes
+    if probes is None:
+      probes = _identity_probe_states(types, positive_fields, nonneg_fields)
+    return _verify_identity_candidate(
+      block,
+      left_vars,
+      right_vars,
+      out_exprs,
+      cand,
+      probes,
+      exact_fracs=exact_fracs,
+      positive_fields=positive_fields,
+      nonneg_fields=nonneg_fields,
+    )
 
   def _try_solve_with_known(known: dict[int, Any], known_fracs: dict[int, Fraction]) -> tuple[Any, ...] | None:
     """Given already-determined field values `known`, solve remaining fields symbolically."""
@@ -5242,17 +5257,7 @@ def _synthesize_identity(
           unconstrained.append(i)
       if not valid:
         continue
-      verified = _verify_identity_candidate(
-        block,
-        left_vars,
-        right_vars,
-        out_exprs,
-        tuple(cand_list),
-        test_xs,
-        exact_fracs=merged_fracs,
-        positive_fields=positive_fields,
-        nonneg_fields=nonneg_fields,
-      )
+      verified = verify(tuple(cand_list), merged_fracs)
       if verified is not None:
         return verified
       # If default values for unconstrained fields failed (rare), try 1/True on small unconstrained subsets
@@ -5265,17 +5270,7 @@ def _synthesize_identity(
           trial = list(cand_list)
           for idx_u, val_u in zip(unconstrained, combo, strict=True):
             trial[idx_u] = val_u
-          verified = _verify_identity_candidate(
-            block,
-            left_vars,
-            right_vars,
-            out_exprs,
-            tuple(trial),
-            test_xs,
-            exact_fracs=merged_fracs,
-            positive_fields=positive_fields,
-            nonneg_fields=nonneg_fields,
-          )
+          verified = verify(tuple(trial), merged_fracs)
           if verified is not None:
             return verified
     return None
@@ -5348,16 +5343,7 @@ def _synthesize_identity(
       return None
 
   for cand in itertools.product(*cand_per_field):
-    verified = _verify_identity_candidate(
-      block,
-      left_vars,
-      right_vars,
-      out_exprs,
-      cand,
-      test_xs,
-      positive_fields=positive_fields,
-      nonneg_fields=nonneg_fields,
-    )
+    verified = verify(cand)
     if verified is not None:
       return verified
   return None

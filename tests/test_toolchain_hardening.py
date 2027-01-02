@@ -538,3 +538,57 @@ def test_portable_mode_isolates_jit_specializations_and_prewarm_o0_pch(tmp_path,
   with par.options(portable=False):
     spec_nat_3 = plus_one_885.specialize(x)
     assert spec_nat_3 is spec_nat_1
+
+
+def test_darwin_openmp_reuses_loaded_runtime(monkeypatch, tmp_path):
+  from types import SimpleNamespace
+
+  lib = tmp_path / "wheel" / "lib" / "libomp.dylib"
+  header = lib.parent.parent / "include" / "omp.h"
+  header.parent.mkdir(parents=True)
+  header.touch()
+  monkeypatch.setattr(sys, "platform", "darwin")
+  images = ["", "/tmp/libother.dylib", str(lib), str(lib)]
+  monkeypatch.setattr(toolchain, "_darwin_images", lambda: images)
+  compiler = SimpleNamespace(kind="clang")
+  (flags,) = toolchain._openmp_flags(compiler)
+  assert str(lib) in flags and f"-I{header.parent}" in flags
+  assert "-lomp" not in flags
+  images.append(str(tmp_path / "libiomp5.dylib"))
+  with pytest.raises(BackendUnavailable, match="multiple OpenMP runtimes"):
+    toolchain._openmp_flags(compiler)
+  images.clear()
+  assert ("-fopenmp",) in toolchain._openmp_flags(compiler)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS OpenMP loader")
+def test_darwin_backend_discovery_after_torch(tmp_path):
+  import importlib.util
+  import os
+  import subprocess
+
+  if importlib.util.find_spec("torch") is None:
+    pytest.skip("requires torch")
+  # Discovery tries every backend. In a fresh process Torch can load its
+  # bundled OpenMP library before Parakeet probes a Homebrew installation.
+  script = """
+import torch
+import parakeet as par
+from parakeet.backends import toolchain
+
+assert torch.get_num_threads() > 0
+before = toolchain._darwin_loaded_openmp()
+backends = par.available_backends()
+assert backends["c"] == "ok"
+if before is not None:
+    assert toolchain._darwin_loaded_openmp() == before
+    if (before.parent.parent / "include/omp.h").is_file() and toolchain.get_toolchain().kind == "clang":
+        assert backends["openmp"] == "ok", backends
+assert torch.arange(8).sum().item() == 28
+"""
+  subprocess.run(
+    [sys.executable, "-c", script],
+    env={**os.environ, "PARAKEET_CACHE_DIR": str(tmp_path), "OMP_NUM_THREADS": "2"},
+    check=True,
+    timeout=120,
+  )

@@ -5950,7 +5950,7 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
         assert u.fold is not None
         n_carries = len(u.fold.carries)
         if n_carries == 0:
-          val = cast(cl.expr(u.value), elt)
+          val = cast(cl.expr(u.value), u.fold.b.type)
           if atomic:
             stores.append(Store(dst, spos, val, atomic="fold", atomic_fold=cl.fold(u.fold)))
           else:
@@ -5968,7 +5968,7 @@ def lower_scatter(lp: Loops, s: ir.IndexScatter, target=None) -> None:
               cur_v = Var("sc_cur", elt)
               stores.append(Assign(cur_v, Load(dst, spos)))
               ccl_map[u.fold.a.uid] = cur_v
-            rhs_v = Var("sc_rhs", elt)
+            rhs_v = Var("sc_rhs", u.fold.b.type)
             stores.append(Assign(rhs_v, val))
             ccl_map[u.fold.b.uid] = rhs_v
             ccl = Cloner(ccl_map)

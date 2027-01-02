@@ -149,6 +149,10 @@ def test_nested_segmented_ir_zero_copy_and_simd_interchange():
   with par.options(backend="multicore", num_threads=2):
     spec = _vg_nested_sum.specialize(scores, groups, batches)
     # Zero input residual copies, zero g0 cotangent buffer, zero backward d_seg_log buffer
+    # The input buffers should be borrowed even across a custom derivative.
+    # Counting all allocations would also include reduction partials.
+    for name in ("scores", "groups", "batches"):
+      assert f"] = {name}_" in spec.ir
     assert "co_" not in spec.ir
     assert "g0_co" not in spec.ir
     assert "d_seg_log" not in spec.ir

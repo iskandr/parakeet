@@ -817,3 +817,22 @@ def test_modular_subfn_prunes_dead_scalar_cotangents_and_absorbs_residuals():
   assert len(arr_opt) == len(arr_ref) and arr_opt
   for a, b in zip(arr_opt, arr_ref, strict=True):
     np.testing.assert_allclose(a, b, rtol=1e-4, atol=1e-4)
+
+
+def test_repeated_conditional_consumer_preserves_deferred_gather_bounds():
+  def reduce_rows(x, first):
+    if first:
+      return np.sum(x[0])
+    return np.sum(x)
+
+  @par.jit
+  def caller(a, indices, first):
+    selected = a[indices]
+    return reduce_rows(selected, first) + reduce_rows(selected, first)
+
+  a = np.arange(12.0).reshape(4, 3)
+  for first in (True, False):
+    indices = np.array([1, 2])
+    assert caller(a, indices, first) == 2 * reduce_rows(a[indices], first)
+    with pytest.raises(IndexError):
+      caller(a, np.array([1, 4]), first)
